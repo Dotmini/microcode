@@ -147,3 +147,7 @@ google-services.json
 .netrc
 id_rsa*
 id_ed25519*
+
+# Private research notes (contain personal chat data / security details) — keep local only
+docs/research/2026-11-21-agent-intelligence.md
+docs/research/*-private.md
