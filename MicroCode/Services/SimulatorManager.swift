@@ -402,6 +402,7 @@ class SimulatorManager {
         let handle = pipe.fileHandleForReading
         handle.readabilityHandler = { fileHandle in
             let data = fileHandle.availableData
+            if data.isEmpty { fileHandle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if let text = String(data: data, encoding: .utf8) {
                 output += text
             }

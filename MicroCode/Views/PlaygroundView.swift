@@ -1908,6 +1908,7 @@ struct PlaygroundView: View {
 
             stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
+                if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
                 if !data.isEmpty, let text = String(data: data, encoding: .utf8) {
                     DispatchQueue.main.async {
                         self.guiProcessOutput += text
@@ -1917,6 +1918,7 @@ struct PlaygroundView: View {
 
             stderrPipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
+                if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
                 if !data.isEmpty, let text = String(data: data, encoding: .utf8) {
                     DispatchQueue.main.async {
                         self.guiProcessOutput += text

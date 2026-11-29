@@ -113,6 +113,7 @@ final class ExtensionHostService: ObservableObject {
         output = stdout.fileHandleForReading
         output?.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !data.isEmpty else {
                 handle.readabilityHandler = nil
                 return

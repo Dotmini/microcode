@@ -8355,6 +8355,7 @@ final class AIClient: ObservableObject {
 
                 outPipe.fileHandleForReading.readabilityHandler = { handle in
                     let chunk = handle.availableData
+                    if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
                     guard !chunk.isEmpty else { return }
                     let objs = ndjson.feed(chunk)
                     if objs.isEmpty, let plain = String(data: chunk, encoding: .utf8), !plain.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {

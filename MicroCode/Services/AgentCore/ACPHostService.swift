@@ -25,6 +25,7 @@ final class ACPManagedTerminal {
         self.pipe = pipe
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
             self?.appendOutput(chunk)
         }
@@ -320,6 +321,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
         // Handle stdout — NDJSON stream
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if data.isEmpty {
                 handle.readabilityHandler = nil
                 return
@@ -333,6 +335,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
         // Handle stderr — debug/error output
         stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if data.isEmpty {
                 handle.readabilityHandler = nil
                 return

@@ -515,6 +515,7 @@ public class ShadowWorkspace: ObservableObject {
 
             pipe.fileHandleForReading.readabilityHandler = { handle in
                 let available = handle.availableData
+                if available.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
                 if available.isEmpty {
                     handle.readabilityHandler = nil
                     return

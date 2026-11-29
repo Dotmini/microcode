@@ -373,6 +373,7 @@ class PythonEnvManager: ObservableObject {
                 process.standardError = pipe
                 pipe.fileHandleForReading.readabilityHandler = { handle in
                     let data = handle.availableData
+                    if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
                     if let text = String(data: data, encoding: .utf8), !text.isEmpty {
                         DispatchQueue.main.async { self.output += text }
                     }
@@ -641,6 +642,7 @@ class PythonEnvManager: ObservableObject {
                 // Set up streaming
                 outputPipe.fileHandleForReading.readabilityHandler = { handle in
                     let data = handle.availableData
+                    if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
                     if data.isEmpty {
                         handle.readabilityHandler = nil
                         return
@@ -652,6 +654,7 @@ class PythonEnvManager: ObservableObject {
                 
                 errorPipe.fileHandleForReading.readabilityHandler = { handle in
                     let data = handle.availableData
+                    if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
                     if data.isEmpty {
                         handle.readabilityHandler = nil
                         return

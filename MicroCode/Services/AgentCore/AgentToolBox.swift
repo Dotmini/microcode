@@ -4664,6 +4664,7 @@ struct ShellCommandTool: AgentTool {
         
         stdoutHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
                 return
@@ -4675,6 +4676,7 @@ struct ShellCommandTool: AgentTool {
         
         stderrHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
                 return
@@ -4761,6 +4763,7 @@ struct ShellCommandTool: AgentTool {
         // and auto-sync delayed port readiness banners (e.g. Next.js / Go / Cargo / Flutter) straight to Preview & Mobile Connect!
         stdoutHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
                 return
@@ -4774,6 +4777,7 @@ struct ShellCommandTool: AgentTool {
         }
         stderrHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
                 return
@@ -4833,6 +4837,7 @@ struct ShellCommandTool: AgentTool {
         
         stdoutHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
             } else {
@@ -4842,6 +4847,7 @@ struct ShellCommandTool: AgentTool {
         
         stderrHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
             } else {
@@ -5795,6 +5801,7 @@ class MCPClient: ObservableObject {
         
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !data.isEmpty else {
                 handle.readabilityHandler = nil
                 return

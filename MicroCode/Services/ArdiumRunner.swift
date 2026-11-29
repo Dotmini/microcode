@@ -168,8 +168,8 @@ class ArdiumRunner {
             process.standardError = stderrPipe
             let stdoutData = LockedData()
             let stderrData = LockedData()
-            stdoutPipe.fileHandleForReading.readabilityHandler = { stdoutData.append($0.availableData) }
-            stderrPipe.fileHandleForReading.readabilityHandler = { stderrData.append($0.availableData) }
+            stdoutPipe.fileHandleForReading.readabilityHandler = { handle in let chunk = handle.availableData; if chunk.isEmpty { handle.readabilityHandler = nil } else { stdoutData.append(chunk) } }
+            stderrPipe.fileHandleForReading.readabilityHandler = { handle in let chunk = handle.availableData; if chunk.isEmpty { handle.readabilityHandler = nil } else { stderrData.append(chunk) } }
 
             let state = ArdiumRunState()
             let timeoutWork = DispatchWorkItem {

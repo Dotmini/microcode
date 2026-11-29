@@ -1134,7 +1134,9 @@ private final class TrafficLightsHoverSensorView: NSView {
 final class WindowTrafficLightsController: ObservableObject {
     static let shared = WindowTrafficLightsController()
 
-    private static let storageKey = "autoHideWindowTrafficLights"
+    /// v2: the close / minimize / zoom buttons are always shown by default (auto-hide is opt-in). The key changed so
+    /// installs that had the old default (hidden) start with the buttons visible too.
+    private static let storageKey = "autoHideWindowTrafficLights.v2"
 
     @Published var autoHideEnabled: Bool {
         didSet {
@@ -1144,6 +1146,9 @@ final class WindowTrafficLightsController: ObservableObject {
             if !autoHideEnabled {
                 stopKeepAliveTimer()
                 isHoverRevealed = false
+                removeMouseMonitor()
+            } else {
+                installMonitorsIfNeeded()
             }
             syncAllWindows(animated: true)
         }
@@ -1184,8 +1189,9 @@ final class WindowTrafficLightsController: ObservableObject {
         if let stored = UserDefaults.standard.object(forKey: Self.storageKey) as? Bool {
             self.autoHideEnabled = stored
         } else {
-            self.autoHideEnabled = true
+            self.autoHideEnabled = false
         }
+        UserDefaults.standard.removeObject(forKey: "autoHideWindowTrafficLights")
     }
 
     func register(window: NSWindow) {
@@ -1260,7 +1266,9 @@ final class WindowTrafficLightsController: ObservableObject {
             }
         }
 
-        if localMouseMonitor == nil {
+        // The mouse monitor is only needed for hover-reveal; with the buttons always shown (the default) it would run
+        // a Task on every mouse move for nothing.
+        if autoHideEnabled && localMouseMonitor == nil {
             localMouseMonitor = NSEvent.addLocalMonitorForEvents(
                 matching: [.mouseMoved, .mouseEntered, .leftMouseDragged, .leftMouseDown, .mouseExited]
             ) { [weak self] event in
@@ -1269,6 +1277,13 @@ final class WindowTrafficLightsController: ObservableObject {
                 }
                 return event
             }
+        }
+    }
+
+    private func removeMouseMonitor() {
+        if let monitor = localMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            localMouseMonitor = nil
         }
     }
 

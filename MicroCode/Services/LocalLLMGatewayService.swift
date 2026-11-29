@@ -405,6 +405,7 @@ final class LocalLLMGatewayService: ObservableObject {
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
             if let range = text.range(of: #"https://[a-zA-Z0-9-]+\.trycloudflare\.com"#, options: .regularExpression) {
                 let publicURL = String(text[range])
@@ -456,6 +457,7 @@ final class LocalLLMGatewayService: ObservableObject {
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
             if let range = text.range(of: #"https://[a-zA-Z0-9-]+\.lhr\.life"#, options: .regularExpression) {
                 let publicURL = String(text[range])

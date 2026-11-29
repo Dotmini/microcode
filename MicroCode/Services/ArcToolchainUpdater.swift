@@ -90,7 +90,7 @@ enum ArcProcess {
         process.standardOutput = pipe
         process.standardError = pipe
         let collected = LockedData()
-        pipe.fileHandleForReading.readabilityHandler = { collected.append($0.availableData) }
+        pipe.fileHandleForReading.readabilityHandler = { handle in let chunk = handle.availableData; if chunk.isEmpty { handle.readabilityHandler = nil } else { collected.append(chunk) } }
         let done = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in done.signal() }
         do {

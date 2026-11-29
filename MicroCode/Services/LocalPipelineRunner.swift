@@ -315,6 +315,7 @@ class LocalPipelineRunner: ObservableObject {
             let outHandle = pipe.fileHandleForReading
             outHandle.readabilityHandler = { [weak self] handle in
                 let data = handle.availableData
+                if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
                 if let str = String(data: data, encoding: .utf8), !str.isEmpty {
                     DispatchQueue.main.async {
                         for line in str.components(separatedBy: "\n") where !line.isEmpty {
@@ -327,6 +328,7 @@ class LocalPipelineRunner: ObservableObject {
             let errHandle = errorPipe.fileHandleForReading
             errHandle.readabilityHandler = { [weak self] handle in
                 let data = handle.availableData
+                if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
                 if let str = String(data: data, encoding: .utf8), !str.isEmpty {
                     DispatchQueue.main.async {
                         for line in str.components(separatedBy: "\n") where !line.isEmpty {

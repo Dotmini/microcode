@@ -235,6 +235,7 @@ final class RemoteGPUService: ObservableObject {
         jp.standardError = jpPipe
         jpPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !d.isEmpty, let s = String(data: d, encoding: .utf8) else { return }
             Task { @MainActor in
                 guard let self else { return }
@@ -272,6 +273,7 @@ final class RemoteGPUService: ObservableObject {
         tp.standardError = tpPipe
         tpPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !d.isEmpty, let s = String(data: d, encoding: .utf8) else { return }
             Task { @MainActor in self?.append("[tunnel] \(s)"); self?.checkAuthFailure(s) }
         }

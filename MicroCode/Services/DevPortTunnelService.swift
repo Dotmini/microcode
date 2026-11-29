@@ -168,6 +168,7 @@ final class DevPortTunnelService: ObservableObject {
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if data.isEmpty {
                 handle.readabilityHandler = nil
                 return
@@ -237,6 +238,7 @@ final class DevPortTunnelService: ObservableObject {
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if data.isEmpty {
                 handle.readabilityHandler = nil
                 return

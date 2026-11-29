@@ -445,6 +445,7 @@ public final class EmbeddedEnvManager: ObservableObject {
         let fileHandle = pipe.fileHandleForReading
         fileHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if let str = String(data: chunk, encoding: .utf8), !str.isEmpty {
                 onOutput(str)
             }
@@ -498,6 +499,7 @@ public final class EmbeddedEnvManager: ObservableObject {
         let fileHandle = pipe.fileHandleForReading
         fileHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             if let str = String(data: chunk, encoding: .utf8), !str.isEmpty {
                 onOutput(str)
             }
@@ -875,6 +877,7 @@ public final class EmbeddedEnvManager: ObservableObject {
             let fileHandle = pipe.fileHandleForReading
             fileHandle.readabilityHandler = { handle in
                 let chunk = handle.availableData
+                if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
                 if let str = String(data: chunk, encoding: .utf8), !str.isEmpty {
                     DispatchQueue.main.async {
                         self?.appendLog(str)

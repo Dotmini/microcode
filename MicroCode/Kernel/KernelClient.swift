@@ -402,12 +402,14 @@ final class LocalPersistentPythonKernel {
 
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
             let chunk = fh.availableData
+            if chunk.isEmpty { fh.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !chunk.isEmpty else { return }
             self?.consumeStdoutData(chunk)
         }
 
         errPipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
             let chunk = fh.availableData
+            if chunk.isEmpty { fh.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !chunk.isEmpty else { return }
             if let str = String(data: chunk, encoding: .utf8) {
                 self?.appendUserStreamText(str)
@@ -1389,10 +1391,14 @@ final class PolyglotStreamingAndCacheEngine {
         proc.standardError = errPipe
 
         outPipe.fileHandleForReading.readabilityHandler = { fh in
-            ingest(fh.availableData)
+            let chunk = fh.availableData
+            if chunk.isEmpty { fh.readabilityHandler = nil; return }
+            ingest(chunk)
         }
         errPipe.fileHandleForReading.readabilityHandler = { fh in
-            ingest(fh.availableData)
+            let chunk = fh.availableData
+            if chunk.isEmpty { fh.readabilityHandler = nil; return }
+            ingest(chunk)
         }
 
         activeProcessesLock.lock()
@@ -1735,11 +1741,13 @@ final class LocalPersistentJuliaWorker {
 
         outP.fileHandleForReading.readabilityHandler = { [weak self] fh in
             let d = fh.availableData
+            if d.isEmpty { fh.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !d.isEmpty else { return }
             self?.consumeStdout(d)
         }
         errP.fileHandleForReading.readabilityHandler = { [weak self] fh in
             let d = fh.availableData
+            if d.isEmpty { fh.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !d.isEmpty, let s = String(data: d, encoding: .utf8) else { return }
             self?.emitUser(s)
         }

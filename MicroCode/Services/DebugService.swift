@@ -245,6 +245,7 @@ class DebugService: ObservableObject {
         
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !data.isEmpty else { return }
             Task { @MainActor [weak self] in
                 self?.consumeDAPStdout(data)
@@ -253,6 +254,7 @@ class DebugService: ObservableObject {
         
         errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
             Task { @MainActor [weak self] in
                 self?.appendDebugLog(text)

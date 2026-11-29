@@ -1,0 +1,149 @@
+# Optimize Phase (Full System) — เบาและเร็วกว่า Zed โดยฟีเจอร์ไม่ลดลง
+
+วันที่: 2026-11-29 · ขอบเขต: MicroCode macOS 2.5.43 (build 40) ทั้งระบบ — launch, idle, editor, agent transcript, console/notebook,
+memory, binary, background services · เทียบกับ Zed (stable 1.30.2, ติดตั้งในเครื่องนี้เป็น Zed Preview 1.18)
+
+วิธีทำ: วัดแอปที่รันจริงบนเครื่องนี้ (`top`, `footprint`, `vmmap`, `heap`, `sample`, `lsof`, `otool`) + audit โค้ดแบบ read-only 4 ด้าน
+(startup/background, SwiftUI invalidation, editor/transcript, memory/binary) + research สถาปัตยกรรมและตัวเลขของ Zed จากแหล่งต้นทาง
+ทุกข้อในเอกสารนี้อ้าง file:line ในรายงาน audit; ตัวเลข "คาดว่า" ยังต้องยืนยันด้วย benchmark ใน Phase 0
+
+---
+
+## 1. สรุป
+
+1. **ตอนนี้ MicroCode หนักเพราะ "ของที่ไม่ได้ใช้" ไม่ใช่เพราะฟีเจอร์เยอะ** — แทบทุก port, process ลูก, timer และ framework เริ่มเองตอนเปิดแอป
+   และไม่หยุดตอนซ่อนหน้าต่าง ทั้งที่ผู้ใช้ยังไม่ได้เปิดฟีเจอร์นั้นเลย → ทำ lazy ได้โดยไม่ตัดฟีเจอร์
+2. **บั๊กใหญ่สุด: idle CPU ~105%** — `FileHandle.readabilityHandler` วนไม่หยุดหลัง EOF (1.5 ล้านครั้ง / 2 วินาที) ✅ แก้แล้ว 53 จุด
+3. **แอปที่ติดตั้งเป็น Debug build (-Onone)** — binary 117 MB, `__text` 96 MB; Release = 20 MB (เล็กกว่า 4.8 เท่า) และ SwiftUI เร็วกว่า 2–5 เท่า
+4. **AppState เป็นคอขวดของ UI** — 137 `@Published`, 147 view ผูกกับทั้งก้อน, root `NSHostingView.rootView` ถูก set ใหม่ทุก publish →
+   console 1 บรรทัด / token 1 ก้อน / เฟรม Android mirror 1 เฟรม = ประเมินทั้งหน้าต่างใหม่; SwiftUI graph กิน ~70 MB
+5. **Editor ทำงาน O(ขนาดไฟล์) หลายรอบต่อ 1 keystroke บน main thread** (copy string 2–3 รอบ, bracket scan ทั้งไฟล์, hash ทั้งไฟล์ใน LSP,
+   ส่งทั้งไฟล์ไป LSP, rebuild line index, spawn `git diff`) และไฟล์ > 384 KB ถูกตัดเป็น plain text (ไม่มี highlight, LSP, เลขบรรทัด)
+6. **Zed ไม่ได้ไร้จุดอ่อน** — ไฟล์ใหญ่ (29 MB ใช้ 1.83 GB, 145 MB ใช้ 13.5 GB), memory โตตามเวลา, agent/ACP leak หลาย GB, idle CPU regression
+   บน Apple Silicon และ typing latency ไม่ได้ดีกว่า Sublime → เป็นจุดที่ MicroCode ชนะได้ชัดถ้าทำตามแผน
+
+## 2. Baseline ที่วัดได้จริง (MicroCode ที่รันอยู่, uptime 3.5 วัน)
+
+| ตัวชี้วัด | MicroCode ตอนนี้ | Zed (อ้างอิง) |
+|---|---|---|
+| Idle CPU | **~105%** (1 core เต็ม จาก EOF spin) | ไม่มีตัวเลขทางการ; มีรายงาน regression 15–260% |
+| Physical footprint | 461 MB (peak 543 MB) — resident จริง 146 MB, 347 MB ถูก compress/swap | ~80 MiB ตอนเปิด, 220–840 MB เมื่อเปิดโปรเจกต์ (user reports) |
+| Mach ports / threads | 925 / 13 | — |
+| Port ที่เปิดค้าง | 5 (macLLM, MCP bridge, Phone Companion ×2, LLM gateway) + Rust backend | — |
+| Process ลูกตอน idle | Dart MCP, node MCP, StudioMCP, Python kernels ×2, `zsh -l`, `mcp-server.py`, Rust backend | LSP เท่านั้น |
+| Image ที่โหลดใน process | 1,286 (รวม CreateML, WebKit/JSC, CoreImage filters, OpenGL) | — |
+| Binary / bundle | 117 MB (Debug) / 137 MB | DMG 88 MB, ติดตั้ง 404 MB (Preview) |
+| Typing latency (sqlite3.c, 60 Hz) | ยังไม่วัด | median 28.6 ms, p95 38.2 ms (Peeknext; คู่แข่งวัด) |
+| ไฟล์ 1M บรรทัด (29 MB) | เปิดได้แบบ plain text (ไม่มี highlight) | 1.83 GB, p95 typing 165 ms |
+
+## 3. เป้าหมาย (ต้องชนะ Zed ที่วัดบนเครื่องเดียวกัน ด้วยวิธีเดียวกัน)
+
+| ตัวชี้วัด | เป้า MicroCode |
+|---|---|
+| Idle CPU หลัง 30 s | ≤ 0.1% เฉลี่ย, ≤ 5 wakeups/s, ไม่วาดเฟรมตอน idle |
+| Footprint หน้าต่างว่าง (ทั้ง process tree) | ≤ 100 MB |
+| Footprint โปรเจกต์ขนาดกลาง ไม่มี LSP | ≤ 0.75× Zed |
+| Warm launch → พิมพ์ได้ | ≤ 300 ms และเร็วกว่า Zed ≥ 20%; cold ≤ 700 ms |
+| Typing latency sqlite3.c @60 Hz | median ≤ 20 ms, p95 ≤ 30 ms (@120 Hz median ≤ 12 ms) |
+| Scroll | p99 frame ≤ 8.3 ms บน ProMotion, hitch < 1% |
+| ไฟล์ 29 MB / 145 MB | ≤ 350 MB / ≤ 1.5 GB และยังพิมพ์ได้ (highlight แบบ viewport) |
+| Soak 8 ชม. / เปิด-ปิด agent 50 รอบ | โต ≤ 5% / กลับมาภายใน ±10% |
+| ขนาดแอป | ≤ 250 MB ติดตั้ง, DMG ≤ 80 MB (runtime/โมเดลดาวน์โหลดเมื่อใช้) |
+
+### กฎเหล็ก "ห้ามแย่กว่าเดิม"
+- ทุก PR ต้องผ่าน **perf budget** (ตัวเลขข้างบน) และ **feature checklist** เดิมทุกข้อ — ภาพอ้างอิง 74 หน้าจอใน
+  `docs/windows-port/screenshots/` ใช้เป็นรายการตรวจ UI ได้
+- ของที่เปลี่ยนเป็น lazy ต้อง **เริ่มทันทีเมื่อผู้ใช้ใช้ฟีเจอร์** และต้องมี saved flag สำหรับคนที่พึ่งพาแบบเปิดตลอด (เช่น macLLM, LLM gateway)
+- ห้ามลบข้อมูลที่ผู้ใช้เห็น (ตอนนี้ IdleStateCompactor ตัด console/gitDiff ทิ้ง — ต้องเลิก)
+- วัดก่อน-หลังทุกครั้งด้วย harness เดียวกัน (Phase 0) — ไม่เดา
+
+## 4. ต้นเหตุ จัดกลุ่ม
+
+| กลุ่ม | ต้นเหตุหลัก | ผลกระทบ |
+|---|---|---|
+| A. Build | ติดตั้ง Debug (-Onone); release ใช้ `-no-whole-module-optimization`; ไม่มี `-Osize`; ลิงก์ `-framework Virtualization` โดยไม่ใช้ | binary 117 MB, SwiftUI ช้า 2–5× |
+| B. Idle spin & timers | EOF spin ✅; timer 2 s Phone, 1.5 s macLLM, 1.5 s hot-reload watcher, 6 s PNS heartbeat (สร้าง `URLSession` ใหม่ทุกรอบไม่ invalidate → น่าจะเป็นต้นเหตุ Mach ports 925), 120 s telemetry; ไม่มีตัวหยุดเมื่อซ่อนหน้าต่าง; ปิดหน้าต่างแค่ `orderOut` | CPU/พลังงาน/ports รั่ว |
+| C. Eager startup | MCP servers ภายนอกถูก spawn เพื่อ probe ทุกครั้ง (fail cache อยู่ใน memory); `mcp-server.py` warm; macLLM (Metal + GPU benchmark + HTTP server); Phone Companion + Bonjour เปิดเป็นค่าเริ่มต้น; Rust backend; `zsh -l` ของ terminal ที่ยังไม่เปิด; catalog refresh 3 รอบ; `--version` ทุก runtime ทุกครั้ง; Keychain/loadChats/ACP 200 stat บน main | launch ช้า, memory ข้าม process หลายร้อย MB |
+| D. Frameworks | CreateML (+MPS/Espresso/CoreML/Vision), WebKit/JSC (chat HTML block, dead `PDFGenerator`), CoreImage filters + OpenGL software renderer (QR ของ Phone Companion), SceneKit, Speech, AVKit โหลดตั้งแต่ dyld | dirty `__DATA`, launch time |
+| E. SwiftUI invalidation | AppState 137 `@Published`; root rootView ถูก set ทุก publish; transcript `.equatable()` ใช้ไม่ได้เพราะ `@EnvironmentObject AppState`; console/Android frame/collab mouse/compactor publish ถี่ | CPU ตอนใช้งาน, graph ~70 MB |
+| F. Editor | O(n) ต่อ keystroke ×6+ (ดูตาราง per-keystroke ในรายงาน); LSP ส่งทั้งไฟล์; gutter spawn `git diff`/`git blame`; lexer เดิน `Character` (grapheme) | latency ไฟล์ใหญ่, จำกัดที่ 384 KB |
+| G. Transcript | cache key เป็นข้อความเต็ม → O(n²) memory ตอน stream; parse ทั้งข้อความทุก flush; root `AIAgentView` observe 15 stores; row ไม่ถูก recycle | chat ยาวช้า/กิน RAM |
+| H. Console/notebook | `consoleOutput +=` ต่อ chunk + `Text(ทั้งก้อน)`; kernel stream buffer O(n²); notebook cell เป็น `VStack` ไม่ lazy | build/run log ทำ UI กระตุก |
+| I. Memory hygiene | buffer ไม่มีขีดจำกัด 11 ตัว; compression คืนหน่วยความจำไม่ได้จริง (`bytesNoCopy` เต็มขนาด) และ republish `openFiles` ทุก 8 s / ทุกครั้งสลับแอป; idle pass decompress แท็บที่บีบแล้ว | memory โตตามเวลา |
+
+## 5. แผนเป็น Phase
+
+แต่ละข้อ = สิ่งที่เปลี่ยน · ผลที่คาด · ความเสี่ยง · ฟีเจอร์ยังอยู่ครบเพราะอะไร
+
+### Phase 0 — เครื่องวัด (ต้องมาก่อนทุกอย่าง)
+- Harness สคริปต์เดียว: launch→first frame→first key (os_signpost + external pixel probe), `footprint` ทั้ง process tree, idle CPU/wakeups
+  (`powermetrics`), typing latency (Typometer-style), scroll hitch, เปิดไฟล์ 1M/5M บรรทัด, soak 8 ชม., agent 50 รอบ — รันกับ MicroCode และ Zed Preview
+  บนเครื่องนี้ สลับ A B A B ≥ 10 รอบ
+- ขยาย `PerfPublishRateMonitor` ให้วัด AgentService, CollaborationService, DeviceRuntimeService, ProjectManager, PreviewDock, LSPManager
+- ทำ dev build ที่มี symbol (หา hot loop ได้ทันที) + perf budget ใน CI
+
+### Phase 1 — Quick wins ความเสี่ยงต่ำ (คาดว่าได้ผลมากสุดต่อแรงที่ใช้)
+1. ✅ EOF readabilityHandler 53 จุด (−1 core idle)
+2. ✅ Traffic-light mouse monitor ติดตั้งเฉพาะตอนเปิด auto-hide (ไม่สร้าง Task ทุกครั้งที่ขยับเมาส์)
+3. ติดตั้ง Release (WMO) เป็นค่าเริ่มต้นสำหรับใช้งานจริง; เอา `-framework Virtualization` ออก; ลบไฟล์ซ้ำใน bundle (~4.5 MB)
+4. PNS heartbeat: ใช้ `URLSession` ตัวเดียว + poll เฉพาะเมื่อมี daemon/เปิด dashboard
+5. Window governor: occlusion/hide/resignActive → หยุด timer ทั้งหมดที่ไม่ใช่งาน AI ที่กำลังรัน
+6. IdleStateCompactor: ทำงานตอน memory pressure + idle นาน, เลิกตัด console/gitDiff, เลิก republish `openFiles`, แก้ bug decompress
+7. QR สร้างเฉพาะตอนแสดง + cache; เลิก `.useSoftwareRenderer` (ไม่โหลด CoreImage plugins/OpenGL ตอน idle)
+8. ลบ dead code ที่สร้าง WKWebView (`PDFGenerator`, `WebEngine.warmUp`)
+
+### Phase 2 — Lazy ทุกอย่างที่ผู้ใช้ยังไม่ได้ใช้
+- External MCP: ไม่ probe ตอนเปิดแอป → probe ตอนเปิดแผง MCP หรือ agent turn แรก (ขนานกับ model call); fail cache ลงดิสก์; process group + `kill(-pgid)`
+- ไม่ warm `mcp-server.py` ใน `setWorkspace` (มี warm ตอนรันอยู่แล้ว)
+- macLLM: start เมื่อเลือก local provider/เปิดการ์ด; benchmark ตอน request แรก; saved flag สำหรับผู้ใช้ภายนอก
+- Phone Companion: เปิด listener/Bonjour เมื่อมีอุปกรณ์ที่จับคู่แล้วหรือเปิดหน้า Mobile Connect; timer 2 s → event-driven
+- Terminal PTY: mount เมื่อเลือกแท็บ Terminal ครั้งแรก แล้วค้างไว้
+- Rust backend: start เมื่อเรียกครั้งแรก; PID file แทน `sh/lsof/ps`; watchdog ใช้ kqueue แทน loop 2 s
+- Catalog refresh รวมเป็น 1 in-flight + TTL ข้ามการเปิดแอป; runtime detection cache ลงดิสก์ (mtime)
+- LLM gateway เปิดเมื่อใช้
+- Launch I/O ออกจาก main (Keychain, `loadChats`, ACP stat)
+- Framework แยกเป็น bundle โหลดเมื่อใช้: CreateML/Charts (AI Trainer), SceneKit (Science), Speech (Voice), AVKit, ScreenCaptureKit, WebKit users
+
+### Phase 3 — UI invalidation
+- `NativeSidebarSplitContainer.updateNSView` set `rootView` เฉพาะเมื่อ input เปลี่ยน
+- `AppCommands`/scene ไม่ observe AppState ทั้งก้อน
+- แยก store: Console (ring buffer + NSTextView append), Completion, EditorDocuments, Git, Appearance, Presentation — คง computed facade เดิมไว้
+- Android mirror frame → CALayer ตรง; collab presence throttle ก่อน publish
+- Transcript: เอา AppState ออกจาก row/markdown view (ส่ง appearance เป็นค่า) → `.equatable()` ใช้ได้จริง; เทียบ `version` แทนข้อความเต็ม
+- แยก composer ออกจาก `AIAgentView` root
+- `Process.waitUntilExit` บน main ~12 จุด → async
+
+### Phase 4 — Editor engine
+- Document model เดียว (NSTextStorage + version + delta stream) แทนการ copy `.string` ทุก keystroke
+- LSP incremental `didChange` + version แทน hash, ออกจาก `@MainActor`, แก้ cache ไม่มีขีดจำกัด
+- Bracket depth / document symbols / line offsets แบบ incremental ใน `CompactLine` (ใช้ร่วมกับ gutter)
+- Semantic tokens แบบ range/viewport
+- Gutter: diff ในหน่วยความจำกับ HEAD blob (แสดง unsaved ได้ถูกต้องขึ้น) แทน spawn `git diff`
+- Lexer fast path (UTF-16/bytes, ไม่ allocate `text` ต่อ token) — คาด 3–10×
+- ยกเลิก cutoff 384 KB เมื่อทุกข้อบนเสร็จ → ไฟล์ใหญ่ยังมี highlight (viewport), LSP, เลขบรรทัด = **ดีกว่าเดิม**
+
+### Phase 5 — Transcript, console, notebook
+- Streaming: parse เฉพาะ tail, cache key เป็น (hash, length) + LRU ตามไบต์
+- Transcript virtualized (row recycle, cache ความสูง, page out ประวัติเก่า)
+- Kernel stream buffer append-only + cap; notebook cell list lazy; output view cache flag ต่อ version
+
+### Phase 6 — ไฟล์ใหญ่ระดับที่ Zed ล้ม
+- Rope + tree-sitter ใน `microcode_core` (Rust, ผ่าน UniFFI) ป้อน view เฉพาะ viewport — เป้า 145 MB ≤ 1.5 GB และยังพิมพ์ได้
+- ตัดสินใจหลัง Phase 4 ด้วยตัวเลขจริง (ถ้า Phase 4 ผ่านเป้า 29 MB แล้ว Phase 6 ทำเฉพาะช่วงไฟล์ยักษ์)
+
+### Phase 7 — Benchmark เทียบ Zed และเผยแพร่
+- รัน protocol เต็มชุด (A plain / B +LSP เดียวกัน / C +agent) ทั้ง 60 Hz และ 120 Hz, รายงาน median/p95/p99 + raw data
+
+## 6. ทำแล้วในรอบนี้
+
+| อะไร | ไฟล์ | สถานะ |
+|---|---|---|
+| ปุ่มหน้าต่าง 3 ปุ่มแสดงตลอด (auto-hide เป็น opt-in, key ใหม่ `.v2` เพื่อรีเซ็ตค่าเดิม) | `MicroCodeApp.swift` | build ผ่าน, ยังไม่ติดตั้ง |
+| EOF readabilityHandler 53 จุดใน 26 ไฟล์ | หลายไฟล์ | build ผ่าน; ทดสอบแยกแล้ว: ก่อน 1,520,854 calls/2 s (100% core) → หลัง 2 calls (0%) |
+| Mouse monitor เฉพาะตอน auto-hide | `MicroCodeApp.swift` | build รอบล่าสุด |
+
+## 7. ความเสี่ยง / สิ่งที่ยังไม่ยืนยัน
+- ต้นเหตุ Mach ports 925 (PNS URLSession) และต้นทุน Metal ของ macLLM มาจากการอ่านโค้ด — ยืนยันด้วย `lsmp`/Instruments ใน Phase 0
+- Release WMO อาจเผย race ที่ซ่อนอยู่ภายใต้ `-strict-concurrency=minimal` → smoke test 45 s + เทสต์ทั้งหมดก่อนติดตั้ง
+- การแยก AppState เป็นงานใหญ่ → ทำทีละ cluster คง API เดิมผ่าน computed property
+- ตัวเลขของ Zed ส่วนใหญ่เป็น claim หรือคู่แข่งวัด → เป้าสุดท้ายต้องมาจากการวัด Zed บนเครื่องนี้เอง

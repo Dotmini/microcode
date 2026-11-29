@@ -153,6 +153,7 @@ class ExternalMCPConnection: ObservableObject, Identifiable {
         // Handle stdout (JSON-RPC responses)
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !data.isEmpty else {
                 handle.readabilityHandler = nil
                 return
@@ -165,6 +166,7 @@ class ExternalMCPConnection: ObservableObject, Identifiable {
         // Handle stderr (debug/error logs)
         stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             guard !data.isEmpty else {
                 handle.readabilityHandler = nil
                 return
