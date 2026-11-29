@@ -213,6 +213,11 @@ final class LocalLLMGatewayService: ObservableObject {
     }
 
     func regenerateQRCode() {
+        guard qrCodeViewerCount > 0 else {
+            if qrCodeImage != nil { qrCodeImage = nil }
+            lastGeneratedQRURL = ""
+            return
+        }
         let urlString = activePairingURL
         guard !urlString.isEmpty else {
             lastGeneratedQRURL = ""
@@ -223,22 +228,20 @@ final class LocalLLMGatewayService: ObservableObject {
             return
         }
         lastGeneratedQRURL = urlString
+        qrCodeImage = QRCodeRenderer.image(for: urlString, correctionLevel: "M", moduleScale: 10)
+    }
 
-        let context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(urlString.utf8)
-        filter.correctionLevel = "M"
-        guard let outputImage = filter.outputImage else {
-            qrCodeImage = nil
-            return
-        }
-        let transformed = outputImage.transformed(by: CGAffineTransform(scaleX: 10.0, y: 10.0))
-        if let cgImage = context.createCGImage(transformed, from: transformed.extent) {
-            qrCodeImage = NSImage(
-                cgImage: cgImage,
-                size: NSSize(width: transformed.extent.width, height: transformed.extent.height)
-            )
-        }
+    /// QR views currently on screen. The QR is only rendered while one is visible; state changes in between just
+    /// drop the stale image, and the next `qrCodeViewDidAppear()` renders the current URL.
+    private var qrCodeViewerCount = 0
+
+    func qrCodeViewDidAppear() {
+        qrCodeViewerCount += 1
+        regenerateQRCode()
+    }
+
+    func qrCodeViewDidDisappear() {
+        qrCodeViewerCount = max(0, qrCodeViewerCount - 1)
     }
 
     // MARK: - Network Interfaces

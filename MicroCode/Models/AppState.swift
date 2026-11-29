@@ -3269,37 +3269,29 @@ class AppState: ObservableObject {
     // MARK: - State Compression & Idle Memory Compaction
 
     /// Compresses inactive open file tabs and trims bloated logs during idle to maintain <= 50MB RAM footprint.
+    ///
+    /// Only inactive tab buffers are compressed (they decompress transparently on access). Console output and the
+    /// git diff are never trimmed here: idle compaction must not change what the user sees.
+    /// `openFiles` is written once, and only when a tab actually changed, so an idle pass does not re-render the
+    /// editor or every view observing the tab list.
     @MainActor
     func compressInactiveFiles() -> Int {
         var savedBytes = 0
         let currentIndex = self.currentFileIndex
-        for i in 0..<openFiles.count {
-            if i != currentIndex {
-                let uncompressedCount = openFiles[i].content.utf8.count
-                if uncompressedCount > 256 && !openFiles[i].isCompressed {
-                    openFiles[i].compress()
-                    let compressedCount = openFiles[i].compressedByteSize
-                    savedBytes += max(0, uncompressedCount - compressedCount)
-                }
-            } else {
-                openFiles[i].decompress()
+        var updated = openFiles
+        var changed = false
+        for i in updated.indices where i != currentIndex && !updated[i].isCompressed {
+            let uncompressedCount = updated[i].uncompressedUTF8ByteCount
+            guard uncompressedCount > 256 else { continue }
+            updated[i].compress()
+            if updated[i].isCompressed {
+                savedBytes += max(0, uncompressedCount - updated[i].compressedByteSize)
+                changed = true
             }
         }
-        
-        // Compact console output if long
-        if consoleOutput.count > 10_000 {
-            let keep = String(consoleOutput.suffix(3_000))
-            savedBytes += (consoleOutput.count - keep.count)
-            consoleOutput = "[Earlier logs compacted during idle]...\n" + keep
+        if changed {
+            openFiles = updated
         }
-        
-        // Compact cached git diff if oversized
-        if gitDiff.count > 20_000 {
-            let keep = String(gitDiff.prefix(5_000))
-            savedBytes += (gitDiff.count - keep.count)
-            gitDiff = keep + "\n\n... [Diff preview compacted for performance]"
-        }
-        
         return savedBytes
     }
 
@@ -3307,10 +3299,11 @@ class AppState: ObservableObject {
     @MainActor
     func decompressActiveFile() {
         let index = currentFileIndex
-        if index >= 0 && index < openFiles.count {
-            openFiles[index].decompress()
-            currentFile = openFiles[index]
-        }
+        // The active tab is normally never compressed; touching `openFiles`/`currentFile` when nothing changed
+        // republished both and re-rendered the editor on every wake-up.
+        guard index >= 0 && index < openFiles.count, openFiles[index].isCompressed else { return }
+        openFiles[index].decompress()
+        currentFile = openFiles[index]
     }
 
     func closeFile(_ file: CodeFile) {
@@ -5996,6 +5989,8 @@ struct CodeFile: Identifiable, Equatable {
     var path: String
     private var _content: String
     private var _compressedData: Data?
+    /// UTF-8 length of the content while compressed, so decompression allocates the right buffer in one pass.
+    private var _uncompressedByteCount: Int = 0
     var language: String
     var isUnsaved: Bool
     var isReadOnly: Bool = false
@@ -6016,7 +6011,8 @@ struct CodeFile: Identifiable, Equatable {
             if !_content.isEmpty {
                 return _content
             }
-            if let data = _compressedData, let decompressed = StateCompressionEngine.decompressString(data) {
+            if let data = _compressedData,
+               let decompressed = StateCompressionEngine.decompressString(data, originalLength: _uncompressedByteCount + 1) {
                 return decompressed
             }
             return _content
@@ -6058,8 +6054,10 @@ struct CodeFile: Identifiable, Equatable {
 
     mutating func compress() {
         guard !_content.isEmpty, _content.utf8.count > 256 else { return }
+        let byteCount = _content.utf8.count
         if let compressed = StateCompressionEngine.compressString(_content) {
             _compressedData = compressed
+            _uncompressedByteCount = byteCount
             _content = ""
         }
     }
@@ -6067,14 +6065,16 @@ struct CodeFile: Identifiable, Equatable {
     mutating func applyPrecompressedData(_ data: Data, expectedByteCount: Int) {
         guard !_content.isEmpty, _content.utf8.count == expectedByteCount else { return }
         _compressedData = data
+        _uncompressedByteCount = expectedByteCount
         _content = ""
     }
 
     mutating func decompress() {
         guard let data = _compressedData else { return }
-        if let decompressed = StateCompressionEngine.decompressString(data) {
+        if let decompressed = StateCompressionEngine.decompressString(data, originalLength: _uncompressedByteCount + 1) {
             _content = decompressed
             _compressedData = nil
+            _uncompressedByteCount = 0
         }
     }
 

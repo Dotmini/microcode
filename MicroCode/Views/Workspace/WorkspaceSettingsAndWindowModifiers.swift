@@ -2214,6 +2214,10 @@ struct SettingsView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08), lineWidth: 1))
         .onAppear {
             macLLMServer.startIfNeeded(preferredPort: 11436)
+            macLLMServer.telemetryViewDidAppear()
+        }
+        .onDisappear {
+            macLLMServer.telemetryViewDidDisappear()
         }
     }
     
@@ -2504,6 +2508,10 @@ struct SettingsView: View {
             if llmGateway.isEnabled {
                 llmGateway.startServerIfNeeded()
             }
+            llmGateway.qrCodeViewDidAppear()
+        }
+        .onDisappear {
+            llmGateway.qrCodeViewDidDisappear()
         }
     }
     

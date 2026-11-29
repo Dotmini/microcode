@@ -85,12 +85,23 @@ memory, binary, background services · เทียบกับ Zed (stable 1.30
 ### Phase 1 — Quick wins ความเสี่ยงต่ำ (คาดว่าได้ผลมากสุดต่อแรงที่ใช้)
 1. ✅ EOF readabilityHandler 53 จุด (−1 core idle)
 2. ✅ Traffic-light mouse monitor ติดตั้งเฉพาะตอนเปิด auto-hide (ไม่สร้าง Task ทุกครั้งที่ขยับเมาส์)
-3. ติดตั้ง Release (WMO) เป็นค่าเริ่มต้นสำหรับใช้งานจริง; เอา `-framework Virtualization` ออก; ลบไฟล์ซ้ำใน bundle (~4.5 MB)
-4. PNS heartbeat: ใช้ `URLSession` ตัวเดียว + poll เฉพาะเมื่อมี daemon/เปิด dashboard
-5. Window governor: occlusion/hide/resignActive → หยุด timer ทั้งหมดที่ไม่ใช่งาน AI ที่กำลังรัน
-6. IdleStateCompactor: ทำงานตอน memory pressure + idle นาน, เลิกตัด console/gitDiff, เลิก republish `openFiles`, แก้ bug decompress
-7. QR สร้างเฉพาะตอนแสดง + cache; เลิก `.useSoftwareRenderer` (ไม่โหลด CoreImage plugins/OpenGL ตอน idle)
-8. ลบ dead code ที่สร้าง WKWebView (`PDFGenerator`, `WebEngine.warmUp`)
+3. ✅ Release build (`./build_dev.sh --release`, `-O`): binary 117 → 43 MB, `__text` 96 → 30 MB, bundle 142 → 72 MB;
+   เอา `-framework Virtualization` ออก (binary ไม่ได้ import symbol ใดจาก framework นี้เลย). WMO ยังปิดไว้ตามเหตุผลเดิมใน
+   build script (กัน swap เต็มบนดิสก์ที่เหลือน้อย). ไฟล์ซ้ำใน bundle วัดจริงแค่ 0.55 MB และทั้งสองชุดถูกใช้ (CLI อ่าน `bin/`,
+   FFI อ่าน `lib/`) → คงไว้
+4. ✅ PNS: `URLSession` ตัวเดียวต่อ process; GUI poll daemon เฉพาะเมื่อ daemon เคย online / มี LaunchAgent / มี PID file /
+   เปิด dashboard อยู่; homeostasis metrics publish เฉพาะเมื่อค่าเปลี่ยน
+5. ✅ วัด idle ด้วย `sample` 10 s: งานที่ตื่นจริงมีแค่ macLLM telemetry (1.5 s) กับ Phone push monitor (2 s).
+   macLLM telemetry → เดินเฉพาะตอนการ์ด macLLM แสดงอยู่ + publish เฉพาะเมื่อ stats เปลี่ยน. Phone monitor คงไว้
+   (ต้องส่ง push ตอนผู้ใช้ไม่อยู่หน้าจอ — ปิดไปคือฟีเจอร์แย่ลง); ย้ายเป็น event-driven ใน Phase 2
+6. ✅ IdleStateCompactor: full pass หนึ่งครั้งหลังเปิดแอป 3.2 s (คงไว้ — build ที่ถอดออกวัด footprint 1–5 นาทีแรกได้ 128–144 MB; คืนค่าแล้วเหลือ 60–65 MB),
+   จากนั้นเฉพาะหลัง idle 180 s หรือ memory pressure (เดิม 8 s + ทุกครั้งสลับแอป — ทิ้ง cache ที่ผู้ใช้ต้องใช้ทันที);
+   เลิกตัด console/gitDiff; เขียน `openFiles` ครั้งเดียวและเฉพาะเมื่อมีแท็บเปลี่ยน; `decompressActiveFile` ไม่ publish ถ้าไม่ได้บีบอัด;
+   LZFSE เก็บเฉพาะเมื่อเล็กลง ≥ 10% และ copy ขนาดพอดี (เดิม `bytesNoCopy` ถือ buffer เท่าต้นฉบับ); decompress รอบเดียวด้วยความยาวจริง
+7. ✅ QR ทั้ง 4 จุดใช้ `QRCodeRenderer` (CIContext ตัวเดียว, Metal, สร้างเมื่อวาด QR ครั้งแรก, cache ตามข้อความ);
+   Phone / LLM gateway สร้าง QR เฉพาะตอนหน้าที่แสดง QR เปิดอยู่. หมายเหตุ: OpenGL ยังถูกโหลดตอน dyld เพราะ SceneKit
+   (ลิงก์ตรง) depend on OpenGL — เอาออกได้เมื่อแยก SceneKit เป็น bundle โหลดเมื่อใช้ (Phase 2)
+8. ✅ ลบ `PDFGenerator` และ `WebEngine.warmUp()` (ไม่มีผู้เรียก)
 
 ### Phase 2 — Lazy ทุกอย่างที่ผู้ใช้ยังไม่ได้ใช้
 - External MCP: ไม่ probe ตอนเปิดแอป → probe ตอนเปิดแผง MCP หรือ agent turn แรก (ขนานกับ model call); fail cache ลงดิสก์; process group + `kill(-pgid)`
@@ -138,9 +149,23 @@ memory, binary, background services · เทียบกับ Zed (stable 1.30
 
 | อะไร | ไฟล์ | สถานะ |
 |---|---|---|
-| ปุ่มหน้าต่าง 3 ปุ่มแสดงตลอด (auto-hide เป็น opt-in, key ใหม่ `.v2` เพื่อรีเซ็ตค่าเดิม) | `MicroCodeApp.swift` | build ผ่าน, ยังไม่ติดตั้ง |
-| EOF readabilityHandler 53 จุดใน 26 ไฟล์ | หลายไฟล์ | build ผ่าน; ทดสอบแยกแล้ว: ก่อน 1,520,854 calls/2 s (100% core) → หลัง 2 calls (0%) |
-| Mouse monitor เฉพาะตอน auto-hide | `MicroCodeApp.swift` | build รอบล่าสุด |
+| ปุ่มหน้าต่าง 3 ปุ่มแสดงตลอด (auto-hide เป็น opt-in, key ใหม่ `.v2` เพื่อรีเซ็ตค่าเดิม) | `MicroCodeApp.swift` | ติดตั้งแล้ว |
+| EOF readabilityHandler 53 จุดใน 26 ไฟล์ | หลายไฟล์ | ติดตั้งแล้ว: idle CPU 104–124% → 0.1–0.4% |
+| Mouse monitor เฉพาะตอน auto-hide | `MicroCodeApp.swift` | ติดตั้งแล้ว |
+| Phase 1 ข้อ 3–8 (Release, PNS, macLLM telemetry, compactor, QR, dead code) | ดู Phase 1 | ติดตั้งแล้ว (ผลด้านล่าง) |
+
+ผลหลัง Phase 1 (เครื่องเดียวกัน, workspace เดียวกัน, ไม่ได้ใช้งาน; Debug = build ที่มี EOF fix อย่างเดียว):
+
+| ตัวชี้วัด | ก่อนเริ่ม (Debug เดิม) | Debug + EOF fix | Release + Phase 1 |
+|---|---|---|---|
+| Idle CPU | 104–124% | 0.0–0.8% | 0.0–0.3% (มีช่วงสั้น ~25 s ที่ 2–4% ราวนาทีที่ 3) |
+| งานของ MicroCode ใน `sample` 10 s ตอน idle | EOF spin | macLLM telemetry + Phone monitor | ไม่มี (main thread รอ event อย่างเดียว) |
+| Footprint | 460 MB (uptime 3.5 วัน) | 83 MB @1.5 นาที, 73 MB @7 ชม. | 60–65 MB @15 s–4.5 นาที (peak 91 MB) |
+| Malloc Small (dirty) | — | — | 43 MB |
+| Process ลูก | 7 | 2 | 1 |
+| Binary / bundle | 117 / 142 MB | 117 / 142 MB | 43 / 72 MB |
+| เปิดแอป → หน้าต่างแรก | — | — | 4.9–5.2 s (ครั้งแรกหลังติดตั้ง; ยังไม่ได้วัด warm/A-B) |
+| Port ที่เปิดค้าง | 5 | 5 | 5 (Phase 2) |
 
 ## 7. ความเสี่ยง / สิ่งที่ยังไม่ยืนยัน
 - ต้นเหตุ Mach ports 925 (PNS URLSession) และต้นทุน Metal ของ macLLM มาจากการอ่านโค้ด — ยืนยันด้วย `lsmp`/Instruments ใน Phase 0

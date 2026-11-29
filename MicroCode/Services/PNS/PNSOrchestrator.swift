@@ -75,6 +75,18 @@ public final class PNSOrchestrator: ObservableObject {
     private var runningMissionTasks: [String: Task<Void, Never>] = [:]
     private var rateLimitPressure: Double = 0.0
     private var pendingPersistenceTask: Task<Void, Never>?
+    /// Open PNS dashboards. While one is visible the GUI keeps polling the daemon even if none is expected yet.
+    private var dashboardObserverCount = 0
+
+    /// One session for every daemon IPC call. A new `URLSession` per request (never invalidated) leaked its
+    /// connection pool and Mach ports on every heartbeat.
+    private lazy var daemonIPCSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 1.5
+        config.timeoutIntervalForResource = 3.0
+        config.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: config)
+    }()
 
     // MARK: - Durable PNS Storage Paths (`~/.microcode/pns/`)
 
@@ -363,8 +375,8 @@ public final class PNSOrchestrator: ObservableObject {
     public func pollRemoteDaemonOnce() async -> Bool {
         if isRunningAsHeadlessDaemon { return true }
         guard let data = try? await sendDaemonIPC(method: "GET", path: "/pns/status", body: nil) else {
-            remoteDaemonOnline = false
-            remoteDaemonPID = 0
+            if remoteDaemonOnline { remoteDaemonOnline = false }
+            if remoteDaemonPID != 0 { remoteDaemonPID = 0 }
             return false
         }
         let decoder = JSONDecoder()
@@ -388,10 +400,7 @@ public final class PNSOrchestrator: ObservableObject {
         guard let url = URL(string: "http://127.0.0.1:\(daemonPort)\(path)") else {
             throw URLError(.badURL)
         }
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 1.5
-        config.timeoutIntervalForResource = 3.0
-        let session = URLSession(configuration: config)
+        let session = daemonIPCSession
 
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -410,7 +419,8 @@ public final class PNSOrchestrator: ObservableObject {
     // MARK: - macOS `launchd` 24/7 Keep-Alive Agent (`~/Library/LaunchAgents`)
 
     public func refreshLaunchAgentStatus() {
-        isLaunchAgentInstalled = FileManager.default.fileExists(atPath: launchAgentPlistURL.path)
+        let installed = FileManager.default.fileExists(atPath: launchAgentPlistURL.path)
+        if installed != isLaunchAgentInstalled { isLaunchAgentInstalled = installed }
     }
 
     @discardableResult
@@ -495,47 +505,73 @@ public final class PNSOrchestrator: ObservableObject {
                             salience: 0.45
                         )
                     }
-                } else {
+                } else if self.shouldPollRemoteDaemon {
                     _ = await self.pollRemoteDaemonOnce()
                 }
             }
         }
     }
 
+    /// The GUI only talks to `pnsd` when one can exist: it was seen online, launchd keeps one alive, a PID file
+    /// says one was started, or a dashboard is open. Otherwise there is nothing to poll and the heartbeat stays local.
+    private var shouldPollRemoteDaemon: Bool {
+        remoteDaemonOnline
+            || isLaunchAgentInstalled
+            || dashboardObserverCount > 0
+            || FileManager.default.fileExists(atPath: pidURL.path)
+    }
+
+    public func dashboardDidAppear() {
+        dashboardObserverCount += 1
+        refreshLaunchAgentStatus()
+    }
+
+    public func dashboardDidDisappear() {
+        dashboardObserverCount = max(0, dashboardObserverCount - 1)
+    }
+
     public func updateHomeostasisMetrics() {
         let thermal = ProcessInfo.processInfo.thermalState
         let thermalFactor: Double
+        let label: String
         switch thermal {
         case .nominal:
             thermalFactor = 1.0
-            thermalStateLabel = "Nominal"
+            label = "Nominal"
         case .fair:
             thermalFactor = 0.84
-            thermalStateLabel = "Fair"
+            label = "Fair"
         case .serious:
             thermalFactor = 0.48
-            thermalStateLabel = "Serious (Throttling)"
+            label = "Serious (Throttling)"
         case .critical:
             thermalFactor = 0.22
-            thermalStateLabel = "Critical (Cool-Down)"
+            label = "Critical (Cool-Down)"
         @unknown default:
             thermalFactor = 0.90
-            thermalStateLabel = "Nominal"
+            label = "Nominal"
         }
 
-        // Decay transient rate-limit pressure smoothly
-        rateLimitPressure = max(0.0, rateLimitPressure * 0.88)
+        // Decay transient rate-limit pressure smoothly; snap to zero so an idle app reaches a steady state.
+        let decayed = rateLimitPressure * 0.88
+        rateLimitPressure = decayed < 0.001 ? 0.0 : decayed
         let rawIndex = thermalFactor * (1.0 - min(0.65, rateLimitPressure))
-        metabolicBudgetIndex = min(1.0, max(0.10, rawIndex))
+        let budget = min(1.0, max(0.10, rawIndex))
 
+        let mode: PNSAutonomicMode
         switch autonomicMode {
         case .sympathetic:
-            effectiveAutonomicMode = thermal == .critical ? .parasympathetic : .sympathetic
+            mode = thermal == .critical ? .parasympathetic : .sympathetic
         case .parasympathetic:
-            effectiveAutonomicMode = .parasympathetic
+            mode = .parasympathetic
         case .autoHomeostasis:
-            effectiveAutonomicMode = (metabolicBudgetIndex >= 0.58) ? .sympathetic : .parasympathetic
+            mode = (budget >= 0.58) ? .sympathetic : .parasympathetic
         }
+
+        // Assign only on change: every @Published write invalidates observing views even when the value is equal.
+        if thermalStateLabel != label { thermalStateLabel = label }
+        if abs(metabolicBudgetIndex - budget) > 0.0005 { metabolicBudgetIndex = budget }
+        if effectiveAutonomicMode != mode { effectiveAutonomicMode = mode }
     }
 
     public var maxConcurrentMotorFibers: Int {

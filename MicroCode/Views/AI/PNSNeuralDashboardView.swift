@@ -72,8 +72,11 @@ struct PNSNeuralDashboardView: View {
         }
         .onAppear {
             PNSGanglionRouter.shared.syncManifestsFromExternalMCP()
-            pns.refreshLaunchAgentStatus()
+            pns.dashboardDidAppear()
             Task { _ = await pns.pollRemoteDaemonOnce() }
+        }
+        .onDisappear {
+            pns.dashboardDidDisappear()
         }
     }
 

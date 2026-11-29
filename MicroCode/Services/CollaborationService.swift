@@ -5318,13 +5318,7 @@ final class CollaborationService: ObservableObject {
             qrCodeImage = nil
             return
         }
-        let context = CIContext()
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(urlStr.utf8)
-        filter.correctionLevel = "M"
-        guard let output = filter.outputImage else { return }
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        if let cgImg = context.createCGImage(scaled, from: scaled.extent) {
+        if let cgImg = QRCodeRenderer.cgImage(for: urlStr, correctionLevel: "M", moduleScale: 8) {
             qrCodeImage = NSImage(cgImage: cgImg, size: NSSize(width: 160, height: 160))
         }
     }

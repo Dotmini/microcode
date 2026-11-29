@@ -887,7 +887,7 @@ final class MacLLMScheduler: @unchecked Sendable {
 
 // MARK: - 5. macLLM Engine Telemetry Snapshot
 
-struct MacLLMEngineStats: Codable, Sendable {
+struct MacLLMEngineStats: Codable, Sendable, Equatable {
     var engine: String
     var version: String
     var isRunning: Bool
@@ -936,6 +936,9 @@ final class MacLLMServer: ObservableObject {
     private var listener: NWListener?
     private let listenerQueue = DispatchQueue(label: "com.dotmini.macllm.server", qos: .userInteractive, attributes: .concurrent)
     private var telemetryTimer: Timer?
+    /// Views showing live `stats`. The 1.5 s telemetry refresh only runs while one is on screen; HTTP endpoints
+    /// build their own snapshot, so nothing else depends on the timer.
+    private var telemetryViewerCount = 0
 
     private nonisolated let backendSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -1034,12 +1037,34 @@ final class MacLLMServer: ObservableObject {
         self.listeningPort = port
         self.isRunning = true
         self.refreshTelemetry()
+        updateTelemetryTimer()
+    }
 
-        telemetryTimer?.invalidate()
-        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshTelemetry()
+    func telemetryViewDidAppear() {
+        telemetryViewerCount += 1
+        refreshTelemetry()
+        updateTelemetryTimer()
+    }
+
+    func telemetryViewDidDisappear() {
+        telemetryViewerCount = max(0, telemetryViewerCount - 1)
+        updateTelemetryTimer()
+    }
+
+    private func updateTelemetryTimer() {
+        let wanted = isRunning && telemetryViewerCount > 0
+        if wanted, telemetryTimer == nil {
+            let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshTelemetry()
+                }
             }
+            timer.tolerance = 0.3
+            RunLoop.main.add(timer, forMode: .common)
+            telemetryTimer = timer
+        } else if !wanted, let timer = telemetryTimer {
+            timer.invalidate()
+            telemetryTimer = nil
         }
     }
 
@@ -1054,7 +1079,10 @@ final class MacLLMServer: ObservableObject {
 
     func refreshTelemetry() {
         let currentStats = buildStatsSnapshot(port: Int(listeningPort), running: isRunning)
-        self.stats = currentStats
+        // Publishing an unchanged snapshot would still invalidate every observing view.
+        if currentStats != stats {
+            self.stats = currentStats
+        }
     }
 
     func runFullBenchmark() async {

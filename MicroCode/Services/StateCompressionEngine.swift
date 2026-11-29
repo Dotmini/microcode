@@ -37,20 +37,13 @@ public final class StateCompressionEngine: Sendable {
             )
         }
         
-        guard compressedSize > 0 else {
-            destinationBuffer.deallocate()
+        defer { destinationBuffer.deallocate() }
+        // Not worth it: keeping a compressed copy only pays off when it is clearly smaller than the source.
+        // (Handing over `destinationBuffer` with bytesNoCopy kept an allocation as large as the original.)
+        guard compressedSize > 0, compressedSize < data.count - data.count / 10 else {
             return nil
         }
-        // Shrink-to-fit only if compressed buffer is significantly smaller than source capacity;
-        // otherwise transfer pointer ownership directly with zero copy.
-        if compressedSize * 2 < data.count {
-            defer { destinationBuffer.deallocate() }
-            return Data(bytes: destinationBuffer, count: compressedSize)
-        } else {
-            return Data(bytesNoCopy: destinationBuffer, count: compressedSize, deallocator: .custom { ptr, _ in
-                ptr.deallocate()
-            })
-        }
+        return Data(bytes: destinationBuffer, count: compressedSize)
     }
     
     /// Decompresses LZFSE-encoded Data back to its original bytes.

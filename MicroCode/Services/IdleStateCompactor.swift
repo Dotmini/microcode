@@ -32,7 +32,10 @@ public final class IdleStateCompactor: ObservableObject {
     private var lastUserActivity: Date = .distantPast
     private var eventMonitor: Any?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
-    private let defaultIdleThreshold: TimeInterval = 8.0 // Inactivity threshold for aggressive RAM return
+    /// Full compaction (compress inactive tabs, drop highlight / diff / markdown caches) only after a real break.
+    /// Running it after a few seconds, or on every app switch, threw away caches the user needed again moments later
+    /// and paid to rebuild them. Memory pressure from the kernel still triggers it immediately.
+    private let defaultIdleThreshold: TimeInterval = 180.0
     private var isMonitoringStarted: Bool = false
     
     private init() {}
@@ -47,7 +50,9 @@ public final class IdleStateCompactor: ObservableObject {
         setupKernelMemoryPressureMonitor()
         resetIdleTimer(delay: defaultIdleThreshold)
         
-        // Immediately return startup allocator fragmentation (~50MB) back to the macOS kernel
+        // Return startup allocator fragmentation back to the kernel, then one full pass once launch has settled:
+        // it drops the caches and heap garbage built while restoring the workspace.
+        // After this, full passes only run after a real idle break or under memory pressure.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             self?.performAIWorkloadCompaction()
         }
@@ -106,8 +111,12 @@ public final class IdleStateCompactor: ObservableObject {
             forName: NSApplication.didResignActiveNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            self?.performIdleCompaction()
+        ) { _ in
+            // Switching apps is not idleness: only hand free heap pages back. The idle timer keeps running and
+            // does the full pass if the user really stays away.
+            Task.detached(priority: .background) {
+                Self.relieveAllMallocZones()
+            }
         }
         
         NotificationCenter.default.addObserver(
@@ -123,7 +132,7 @@ public final class IdleStateCompactor: ObservableObject {
     public func performIdleCompaction() {
         guard !isCompacting else { return }
         isCompacting = true
-        currentState = .idleCompressed
+        if currentState != .idleCompressed { currentState = .idleCompressed }
         
         Task.detached(priority: .background) {
             var bytesSaved = 0

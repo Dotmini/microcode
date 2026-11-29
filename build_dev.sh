@@ -123,7 +123,6 @@ if ! swift build -c "$SWIFT_CONFIG" --scratch-path "$SWIFT_SCRATCH_PATH" \
     -Xlinker -llzma \
     -Xlinker -lz \
     -Xlinker -liconv \
-    -Xlinker -framework -Xlinker Virtualization \
     -Xlinker -framework -Xlinker SystemConfiguration \
     -Xlinker -framework -Xlinker Security \
     -Xlinker -framework -Xlinker CoreFoundation \

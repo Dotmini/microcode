@@ -107,7 +107,10 @@ struct PhoneCompanionSettingsView: View {
                     companion.startOnlineTunnel()
                 }
             }
-            companion.regenerateQRCode()
+            companion.qrCodeViewDidAppear()
+        }
+        .onDisappear {
+            companion.qrCodeViewDidDisappear()
         }
     }
 

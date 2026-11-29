@@ -43,14 +43,7 @@ class WebEngine: ObservableObject {
             print("🧹 WebEngine Kernel: Cache & Cookies Cleared")
         }
     }
-    
-    /// Pre-warm the engine
-    func warmUp() {
-        // Create a dummy webview to initialize WebKit sub-processes
-        DispatchQueue.main.async {
-            let _ = WKWebView(frame: .zero, configuration: self.createConfiguration())
-        }
-    }
+
 }
 
 // MARK: - Hardware-Clipped WebKit Container View

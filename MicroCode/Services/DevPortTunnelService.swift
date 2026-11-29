@@ -90,16 +90,7 @@ final class DevPortTunnelService: ObservableObject {
             return cached
         }
 
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(trimmed.utf8)
-        filter.correctionLevel = "M"
-        guard let outputImage = filter.outputImage else { return nil }
-
-        let ciContext = CIContext(options: [
-            .useSoftwareRenderer: true,
-            .cacheIntermediates: false
-        ])
-        guard let rawCGImage = ciContext.createCGImage(outputImage, from: outputImage.extent) else {
+        guard let rawCGImage = QRCodeRenderer.cgImage(for: trimmed, correctionLevel: "M") else {
             return nil
         }
 
