@@ -63,10 +63,35 @@ final class LocalEcosystemDiscovery: ObservableObject {
     private let legacyCacheKeyV5 = "microcode_ecosystem_discovered_models_v5"
     private let launchDate = Date()
     private var loadedFromPersistedCache = false
+    /// Last successful live model query per engine (`agy models`, `opencode models`).
+    private var lastLiveQuery: [String: Date] = [:]
+    /// Live CLI model lists are re-queried after this long (picker opens within it reuse the result).
+    private let liveQueryTTL: TimeInterval = 60
+    /// Boot window during which non-forced scans never spawn the (slow, Electron-based) model CLIs.
+    private let bootQuietPeriod: TimeInterval = 20
+    private var liveRefreshTasks: [String: Task<Void, Never>] = [:]
+
+    /// Model lists an agent reported itself over ACP (`session/new` → models / configOptions). These replace
+    /// discovery lists for that engine, so its picker shows exactly the agent's models.
+    private struct AgentReportedModels: Codable {
+        let models: [AIModelDefinition]
+        let currentModelId: String?
+        let reportedAt: Date
+    }
+    private var agentReportedModels: [String: AgentReportedModels] = [:]
+    private let agentReportedCacheKey = "microcode_acp_agent_reported_models_v1"
     
     private init() {
         UserDefaults.standard.removeObject(forKey: legacyCacheKeyV5)
+        if let data = UserDefaults.standard.data(forKey: agentReportedCacheKey),
+           let stored = try? JSONDecoder().decode([String: AgentReportedModels].self, from: data) {
+            agentReportedModels = stored
+        }
         loadCachedEngines()
+        engines = applyingAgentReportedModels(to: engines)
+        for engine in engines where !engine.models.isEmpty {
+            ACPLiveModelRegistry.set(engine.models.map(\.id), for: engine.id)
+        }
         if !loadedFromPersistedCache {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -124,10 +149,103 @@ final class LocalEcosystemDiscovery: ObservableObject {
             zedEngine
         ]
         
-        self.engines = discovered
+        let merged = applyingAgentReportedModels(to: discovered)
+        self.engines = merged
         self.lastScanDate = Date()
         saveCachedEngines(discovered)
-        AIModelCatalog.shared.integrateEcosystemEngines(discovered)
+        for engine in merged where !engine.models.isEmpty {
+            ACPLiveModelRegistry.set(engine.models.map(\.id), for: engine.id)
+        }
+        AIModelCatalog.shared.integrateEcosystemEngines(merged)
+    }
+
+    /// Whether a CLI that can list its models should be queried now (forced, cold cache, or TTL expired
+    /// after the boot quiet period — so picker opens get fresh lists without slowing app launch).
+    private func shouldQueryLiveModels(engineId: String, force: Bool, hasCachedModels: Bool) -> Bool {
+        if force || !loadedFromPersistedCache || !hasCachedModels { return true }
+        guard Date().timeIntervalSince(launchDate) > bootQuietPeriod else { return false }
+        guard let last = lastLiveQuery[engineId] else { return true }
+        return Date().timeIntervalSince(last) > liveQueryTTL
+    }
+
+    /// Live-queries one engine's model list (`agy models`, `opencode models`) — call when that agent's model
+    /// picker opens. Results younger than `liveQueryTTL` are reused; concurrent calls share one query.
+    /// Engines that cannot list models (or get them from the agent over ACP) return immediately.
+    func refreshLiveModels(for engineId: String, force: Bool = false) async {
+        guard engineId == "agy" || engineId == "opencode" else { return }
+        if !force, let last = lastLiveQuery[engineId], Date().timeIntervalSince(last) < liveQueryTTL { return }
+        if let running = liveRefreshTasks[engineId] {
+            await running.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let refreshed: EcosystemEngineInfo
+            if engineId == "agy" {
+                refreshed = await self.discoverAGY(force: true)
+            } else {
+                refreshed = await self.discoverOpenCode(force: true)
+            }
+            var updated = self.engines
+            if let idx = updated.firstIndex(where: { $0.id == engineId }) {
+                updated[idx] = refreshed
+            } else {
+                updated.append(refreshed)
+            }
+            let merged = self.applyingAgentReportedModels(to: updated)
+            self.engines = merged
+            if let engine = merged.first(where: { $0.id == engineId }), !engine.models.isEmpty {
+                ACPLiveModelRegistry.set(engine.models.map(\.id), for: engineId)
+            }
+            AIModelCatalog.shared.integrateEcosystemEngines(merged)
+        }
+        liveRefreshTasks[engineId] = task
+        await task.value
+        liveRefreshTasks[engineId] = nil
+    }
+
+    /// Records the model list an agent reported over ACP and shows it in that engine's picker right away.
+    func applyAgentReportedModels(engineId: String, models: [AIModelDefinition], currentModelId: String?) {
+        guard !models.isEmpty else { return }
+        if let existing = agentReportedModels[engineId], existing.models == models, existing.currentModelId == currentModelId {
+            return
+        }
+        agentReportedModels[engineId] = AgentReportedModels(models: models, currentModelId: currentModelId, reportedAt: Date())
+        if let data = try? JSONEncoder().encode(agentReportedModels) {
+            UserDefaults.standard.set(data, forKey: agentReportedCacheKey)
+        }
+        let merged = applyingAgentReportedModels(to: engines)
+        engines = merged
+        AIModelCatalog.shared.integrateEcosystemEngines(merged)
+    }
+
+    /// Replaces an engine's discovered list with the agent's own ACP list, unless that agent is known to
+    /// run headless now (its ACP adapter was removed), in which case the discovery list applies.
+    private func applyingAgentReportedModels(to list: [EcosystemEngineInfo]) -> [EcosystemEngineInfo] {
+        guard !agentReportedModels.isEmpty else { return list }
+        return list.map { engine in
+            guard let reported = agentReportedModels[engine.id], !reported.models.isEmpty, engine.isInstalled else { return engine }
+            if let type = ACPAgentType.allCases.first(where: { $0.engineId == engine.id }),
+               let resolution = ACPHostService.shared.adapterResolutions[type], !resolution.usesACP {
+                return engine
+            }
+            return EcosystemEngineInfo(
+                id: engine.id,
+                name: engine.name,
+                icon: engine.icon,
+                binaryPath: engine.binaryPath,
+                isInstalled: engine.isInstalled,
+                isAuthenticated: engine.isAuthenticated,
+                activeModel: reported.currentModelId ?? reported.models.first?.id,
+                models: reported.models,
+                details: "Models reported live by the agent over ACP (\(reported.models.count) models)"
+            )
+        }
+    }
+
+    /// Hard-coded lists are only a fallback; label them so they never pass as live provider data.
+    static func markedAsFallback(_ models: [AIModelDefinition]) -> [AIModelDefinition] {
+        models.map { AIModelDefinition(id: $0.id, name: $0.name, provider: $0.provider, badge: "FALLBACK") }
     }
     
     // MARK: - 1. Antigravity (AGY) Discovery
@@ -141,21 +259,25 @@ final class LocalEcosystemDiscovery: ObservableObject {
             return !lower.contains("4-6") && !lower.hasSuffix("-thinking")
         }
 
-        if let path = path, (force || !loadedFromPersistedCache || cachedModels.isEmpty) {
-            // Execute `agy models` via CLI only on explicit refresh or cold cache (avoids spawning Electron CLI on every app boot)
+        var source = "live"
+        if let path = path, shouldQueryLiveModels(engineId: "agy", force: force, hasCachedModels: !cachedModels.isEmpty) {
+            // `agy models` is spawned on explicit refresh, cold cache, or (after boot) when the cached list is older than the TTL.
             let cliOutput = await runCommand(executable: path, arguments: ["models"], timeoutSeconds: 25.0)
             let parsed = parseAGYModelsOutput(cliOutput)
             if !parsed.isEmpty {
                 models = parsed
+                lastLiveQuery["agy"] = Date()
             }
         }
 
         // Preserve previously discovered AGY models from cache
         if models.isEmpty, !cachedModels.isEmpty {
             models = cachedModels
+            source = "cached"
         }
         if models.isEmpty && isInstalled {
-            models = Self.defaultAGYModels
+            models = Self.markedAsFallback(Self.defaultAGYModels)
+            source = "fallback"
         }
         
         let active = models.first?.id
@@ -171,7 +293,11 @@ final class LocalEcosystemDiscovery: ObservableObject {
             models: models,
             details: models.isEmpty
                 ? (isInstalled ? "Run `agy models` or `agy auth login` to fetch live models" : "Antigravity CLI (`agy`) not installed")
-                : "Live models fetched via `agy models` (\(models.count) models)"
+                : (source == "live"
+                    ? "Live models fetched via `agy models` (\(models.count) models)"
+                    : (source == "cached"
+                        ? "Cached `agy models` list (\(models.count) models)"
+                        : "Built-in fallback list — `agy models` returned nothing (\(models.count) models)"))
         )
     }
     
@@ -278,7 +404,8 @@ final class LocalEcosystemDiscovery: ObservableObject {
         let cachedModels = (engines.first(where: { $0.id == "opencode" })?.models ?? []).filter {
             !ACPAgentSession.retiredOpenCodeModels.contains($0.id.lowercased())
         }
-        if isInstalled, let path = path, (force || !loadedFromPersistedCache || cachedModels.isEmpty) {
+        var source = "live"
+        if isInstalled, let path = path, shouldQueryLiveModels(engineId: "opencode", force: force, hasCachedModels: !cachedModels.isEmpty) {
             let cliOutput = await runCommand(executable: path, arguments: ["models"], timeoutSeconds: 15.0)
             let ansiPattern = #"\u{001B}\[[0-9;]*[a-zA-Z]"#
             let cleanOutput = cliOutput.replacingOccurrences(of: ansiPattern, with: "", options: .regularExpression)
@@ -310,8 +437,11 @@ final class LocalEcosystemDiscovery: ObservableObject {
             }
         }
         
-        if models.isEmpty, !cachedModels.isEmpty {
+        if !models.isEmpty {
+            lastLiveQuery["opencode"] = Date()
+        } else if !cachedModels.isEmpty {
             models = cachedModels
+            source = "cached"
         }
         if models.isEmpty && isInstalled {
             models = [
@@ -319,9 +449,10 @@ final class LocalEcosystemDiscovery: ObservableObject {
                     id: ACPAgentSession.fallbackOpenCodeFreeModel,
                     name: "MiMo V2.6 Flash (Free)",
                     provider: "opencode",
-                    badge: "FREE"
+                    badge: "FALLBACK"
                 )
             ]
+            source = "fallback"
         }
         
         // Sort: verified primary free model first, then other free models, then authenticated models
@@ -348,7 +479,11 @@ final class LocalEcosystemDiscovery: ObservableObject {
             activeModel: defaultModel,
             models: models,
             details: isInstalled
-                ? "Live models fetched via `opencode models` (\(models.count) models)"
+                ? (source == "live"
+                    ? "Live models fetched via `opencode models` (\(models.count) models)"
+                    : (source == "cached"
+                        ? "Cached `opencode models` list (\(models.count) models)"
+                        : "Built-in fallback model — `opencode models` returned nothing"))
                 : "OpenCode CLI not installed"
         )
     }
@@ -470,15 +605,16 @@ final class LocalEcosystemDiscovery: ObservableObject {
             }
         }
         
-        // 2. Include standard Anthropic Claude Code concrete models when installed
-        for (modelId, label, badge) in Self.defaultClaudeCodeModels {
+        // 2. Built-in fallback Claude models (used only until Anthropic live models or the ACP adapter's own list are known)
+        let hasLiveAnthropicModels = !models.isEmpty
+        for (modelId, label, _) in Self.defaultClaudeCodeModels where !hasLiveAnthropicModels {
             if !seen.contains(modelId) {
                 seen.insert(modelId)
                 models.append(AIModelDefinition(
                     id: modelId,
                     name: label,
                     provider: "claude_code",
-                    badge: modelId == activeModel ? "ACTIVE • \(badge)" : badge
+                    badge: modelId == activeModel ? "ACTIVE • FALLBACK" : "FALLBACK"
                 ))
             }
         }
@@ -527,7 +663,9 @@ final class LocalEcosystemDiscovery: ObservableObject {
             activeModel: models.first?.id ?? activeModel,
             models: models,
             details: isInstalled
-                ? "Claude Code CLI with \(models.count) live models (active: '\(models.first?.id ?? activeModel ?? "default")')"
+                ? (hasLiveAnthropicModels
+                    ? "Claude Code CLI with \(models.count) models from the Anthropic API (active: '\(models.first?.id ?? activeModel ?? "default")')"
+                    : "Claude Code CLI — built-in fallback list and CLI aliases (connect over ACP for the agent's own list)")
                 : "Claude Code CLI not installed"
         )
     }
@@ -618,12 +756,12 @@ final class LocalEcosystemDiscovery: ObservableObject {
            let m = json["model"] as? String, !m.isEmpty {
             activeModel = m
         }
-        let models: [AIModelDefinition] = isInstalled ? [
+        let models: [AIModelDefinition] = isInstalled ? Self.markedAsFallback([
             AIModelDefinition(id: "gemini-2.5-pro", name: "Gemini 2.5 Pro (Gemini CLI)", provider: "gemini_cli", badge: "FLAGSHIP"),
             AIModelDefinition(id: "gemini-3.1-pro-preview", name: "Gemini 3.1 Pro Preview (Gemini CLI)", provider: "gemini_cli", badge: "PRO"),
             AIModelDefinition(id: "gemini-3.8-flash", name: "Gemini 3.8 Flash (Gemini CLI)", provider: "gemini_cli", badge: "FAST"),
             AIModelDefinition(id: "gemini-2.5-flash", name: "Gemini 2.5 Flash (Gemini CLI)", provider: "gemini_cli", badge: "FAST")
-        ] : []
+        ]) : []
         return EcosystemEngineInfo(
             id: "gemini_cli",
             name: "Google Gemini CLI",
@@ -634,7 +772,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
             activeModel: activeModel,
             models: models,
             details: isInstalled
-                ? "Google Gemini CLI (`@google/gemini-cli`) installed at \(path ?? "")"
+                ? "Google Gemini CLI (`@google/gemini-cli`) at \(path ?? "") — built-in fallback list until the agent reports its models over ACP"
                 : "Install via `npm install -g @google/gemini-cli`"
         )
     }
@@ -642,11 +780,11 @@ final class LocalEcosystemDiscovery: ObservableObject {
     private func discoverCursorAgent() -> EcosystemEngineInfo {
         let path = resolveBinary("cursor-agent") ?? resolveBinaryFast("cursor-agent")
         let isInstalled = path != nil
-        let models: [AIModelDefinition] = isInstalled ? [
+        let models: [AIModelDefinition] = isInstalled ? Self.markedAsFallback([
             AIModelDefinition(id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6 (Cursor)", provider: "cursor", badge: "CURSOR PRO"),
             AIModelDefinition(id: "gpt-5.4", name: "GPT-5.4 (Cursor)", provider: "cursor", badge: "FLAGSHIP"),
             AIModelDefinition(id: "cursor-fast", name: "Cursor Fast", provider: "cursor", badge: "FAST")
-        ] : []
+        ]) : []
         return EcosystemEngineInfo(
             id: "cursor",
             name: "Cursor Agent CLI",
@@ -657,7 +795,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
             activeModel: models.first?.id,
             models: models,
             details: isInstalled
-                ? "Cursor Agent CLI (`cursor-agent`) ready"
+                ? "Cursor Agent CLI (`cursor-agent`) ready — built-in fallback model list"
                 : "Cursor Agent CLI (`cursor-agent`) not installed"
         )
     }
@@ -666,11 +804,11 @@ final class LocalEcosystemDiscovery: ObservableObject {
         let path = ACPHostService.resolveAgentBinary(for: .githubCopilot)
         let isInstalled = path != nil
         let hasGH = (resolveBinaryFast("gh") ?? resolveBinary("gh")) != nil
-        let models: [AIModelDefinition] = isInstalled ? [
+        let models: [AIModelDefinition] = isInstalled ? Self.markedAsFallback([
             AIModelDefinition(id: "claude-sonnet-4.6", name: "Claude Sonnet 4.6 (Copilot)", provider: "copilot", badge: "COPILOT PRO"),
             AIModelDefinition(id: "gpt-5.4", name: "GPT-5.4 (Copilot)", provider: "copilot", badge: "COPILOT"),
             AIModelDefinition(id: "gemini-2.5-pro", name: "Gemini 2.5 Pro (Copilot)", provider: "copilot", badge: "COPILOT")
-        ] : []
+        ]) : []
         return EcosystemEngineInfo(
             id: "copilot",
             name: "GitHub Copilot CLI",
@@ -691,10 +829,10 @@ final class LocalEcosystemDiscovery: ObservableObject {
     private func discoverGoose() -> EcosystemEngineInfo {
         let path = resolveBinary("goose") ?? resolveBinaryFast("goose")
         let isInstalled = path != nil
-        let models: [AIModelDefinition] = isInstalled ? [
+        let models: [AIModelDefinition] = isInstalled ? Self.markedAsFallback([
             AIModelDefinition(id: "claude-sonnet-4-6", name: "Goose ACP (Claude Sonnet 4.6)", provider: "goose", badge: "ACP NATIVE"),
             AIModelDefinition(id: "gpt-4.1", name: "Goose ACP (GPT-4.1)", provider: "goose", badge: "ACP NATIVE")
-        ] : []
+        ]) : []
         return EcosystemEngineInfo(
             id: "goose",
             name: "Block Goose (ACP)",
@@ -705,7 +843,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
             activeModel: models.first?.id,
             models: models,
             details: isInstalled
-                ? "Block Goose CLI (`goose acp`) native ACP v1 agent"
+                ? "Block Goose CLI (`goose acp`) native ACP v1 agent — built-in fallback list until the agent reports its models"
                 : "Install via `brew install block-goose-cli`"
         )
     }
@@ -713,10 +851,10 @@ final class LocalEcosystemDiscovery: ObservableObject {
     private func discoverCline() -> EcosystemEngineInfo {
         let path = resolveBinary("cline") ?? resolveBinaryFast("cline")
         let isInstalled = path != nil
-        let models: [AIModelDefinition] = isInstalled ? [
+        let models: [AIModelDefinition] = isInstalled ? Self.markedAsFallback([
             AIModelDefinition(id: "claude-sonnet-4-6", name: "Cline (Claude Sonnet 4.6)", provider: "cline", badge: "CLINE"),
             AIModelDefinition(id: "deepseek-r1", name: "Cline (DeepSeek R1)", provider: "cline", badge: "REASONING")
-        ] : []
+        ]) : []
         return EcosystemEngineInfo(
             id: "cline",
             name: "Cline CLI",
@@ -727,7 +865,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
             activeModel: models.first?.id,
             models: models,
             details: isInstalled
-                ? "Cline CLI (`cline`) autonomous coding harness"
+                ? "Cline CLI (`cline`) autonomous coding harness — built-in fallback model list"
                 : "Install via `npm install -g cline`"
         )
     }
@@ -735,10 +873,10 @@ final class LocalEcosystemDiscovery: ObservableObject {
     private func discoverQwenCode() -> EcosystemEngineInfo {
         let path = resolveBinary("qwen") ?? resolveBinaryFast("qwen")
         let isInstalled = path != nil
-        let models: [AIModelDefinition] = isInstalled ? [
+        let models: [AIModelDefinition] = isInstalled ? Self.markedAsFallback([
             AIModelDefinition(id: "qwen3-coder-plus", name: "Qwen3 Coder Plus", provider: "qwen", badge: "CODING"),
             AIModelDefinition(id: "qwen-max", name: "Qwen Max", provider: "qwen", badge: "FLAGSHIP")
-        ] : []
+        ]) : []
         return EcosystemEngineInfo(
             id: "qwen",
             name: "Alibaba Qwen Code",
@@ -749,7 +887,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
             activeModel: models.first?.id,
             models: models,
             details: isInstalled
-                ? "Qwen Code CLI (`@qwen-code/qwen-code`) detected"
+                ? "Qwen Code CLI (`@qwen-code/qwen-code`) detected — built-in fallback list until the agent reports its models over ACP"
                 : "Install via `npm install -g @qwen-code/qwen-code`"
         )
     }
@@ -757,11 +895,11 @@ final class LocalEcosystemDiscovery: ObservableObject {
     private func discoverAider() -> EcosystemEngineInfo {
         let path = resolveBinary("aider") ?? resolveBinaryFast("aider")
         let isInstalled = path != nil
-        let models: [AIModelDefinition] = isInstalled ? [
+        let models: [AIModelDefinition] = isInstalled ? Self.markedAsFallback([
             AIModelDefinition(id: "sonnet", name: "Aider Architect (Claude Sonnet)", provider: "aider", badge: "ARCHITECT"),
             AIModelDefinition(id: "deepseek", name: "Aider Architect (DeepSeek V3)", provider: "aider", badge: "FAST"),
             AIModelDefinition(id: "o3-mini", name: "Aider Architect (o3-mini)", provider: "aider", badge: "REASONING")
-        ] : []
+        ]) : []
         return EcosystemEngineInfo(
             id: "aider",
             name: "Aider Architect",
@@ -772,7 +910,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
             activeModel: models.first?.id,
             models: models,
             details: isInstalled
-                ? "Aider AI Pair Programmer (`aider`) ready"
+                ? "Aider AI Pair Programmer (`aider`) ready — built-in fallback model list"
                 : "Install via `pipx install aider-chat` or `brew install aider`"
         )
     }
@@ -783,54 +921,20 @@ final class LocalEcosystemDiscovery: ObservableObject {
         return ACPHostService.resolveExecutablePath(name)
     }
     
+    /// Runs a model-listing CLI off the main thread: stdout and stderr are both drained (a chatty stderr can
+    /// no longer block the child), the timeout holds even when grandchildren keep the pipes open, and the
+    /// whole process group is SIGKILLed on timeout. Returns stdout.
     private func runCommand(executable: String, arguments: [String], timeoutSeconds: Double = 25.0) async -> String {
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                let pipe = Pipe()
-                process.executableURL = URL(fileURLWithPath: executable)
-                process.arguments = arguments
-                process.standardOutput = pipe
-                process.standardError = Pipe()
-                
-                var env = ProcessInfo.processInfo.environment
-                let home = FileManager.default.homeDirectoryForCurrentUser.path
-                let extraPaths = [
-                    "\(home)/.local/bin",
-                    "\(home)/.opencode/bin",
-                    "/opt/homebrew/bin",
-                    "/usr/local/bin",
-                    "\(home)/.cargo/bin",
-                    "\(home)/.bun/bin",
-                    "\(home)/.npm-global/bin",
-                    "/usr/bin",
-                    "/bin"
-                ].joined(separator: ":")
-                if let existingPath = env["PATH"], !existingPath.isEmpty {
-                    env["PATH"] = "\(extraPaths):\(existingPath)"
-                } else {
-                    env["PATH"] = extraPaths
-                }
-                env["NO_COLOR"] = "1"
-                env.removeValue(forKey: "MICROCODE_LOCAL_API_TOKEN")
-                process.environment = env
-                
-                do {
-                    try process.run()
-                    DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds) {
-                        if process.isRunning {
-                            process.terminate()
-                        }
-                    }
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    process.waitUntilExit()
-                    let output = String(data: data, encoding: .utf8) ?? ""
-                    continuation.resume(returning: output)
-                } catch {
-                    continuation.resume(returning: "")
-                }
-            }
+        let result = await ACPProcessRunner.run(
+            executable: executable,
+            arguments: arguments,
+            environment: ACPToolEnvironment.environment(forExecutable: executable),
+            timeout: timeoutSeconds
+        )
+        if result.timedOut {
+            print("[Ecosystem] `\(URL(fileURLWithPath: executable).lastPathComponent) \(arguments.joined(separator: " "))` timed out after \(Int(timeoutSeconds)) s")
         }
+        return result.stdout
     }
     
     private func stripJSONCComments(_ input: String) -> String {
@@ -912,7 +1016,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
                         let lower = $0.id.lowercased()
                         return !lower.contains("4-6") && !lower.hasSuffix("-thinking")
                     }
-                    let finalModels = validModels.isEmpty && eng.isInstalled ? Self.defaultAGYModels : validModels
+                    let finalModels = validModels.isEmpty && eng.isInstalled ? Self.markedAsFallback(Self.defaultAGYModels) : validModels
                     return EcosystemEngineInfo(
                         id: eng.id, name: eng.name, icon: eng.icon, binaryPath: eng.binaryPath,
                         isInstalled: eng.isInstalled, isAuthenticated: eng.isInstalled && !finalModels.isEmpty,
@@ -951,14 +1055,14 @@ final class LocalEcosystemDiscovery: ObservableObject {
         let claudeBin = resolveBinaryFast("claude")
         let openCodeBin = resolveBinaryFast("opencode")
         let initialClaudeModels: [AIModelDefinition] = claudeBin != nil
-            ? Self.defaultClaudeCodeModels.map { AIModelDefinition(id: $0.0, name: $0.1, provider: "claude_code", badge: $0.2) } + [
+            ? Self.defaultClaudeCodeModels.map { AIModelDefinition(id: $0.0, name: $0.1, provider: "claude_code", badge: "FALLBACK") } + [
                 AIModelDefinition(id: "opus", name: "Claude Opus (Latest Alias)", provider: "claude_code", badge: "OPUS"),
                 AIModelDefinition(id: "sonnet", name: "Claude Sonnet (Latest Alias)", provider: "claude_code", badge: "SONNET"),
                 AIModelDefinition(id: "haiku", name: "Claude Haiku (Latest Alias)", provider: "claude_code", badge: "HAIKU")
             ]
             : []
         let initialOpenCodeModels: [AIModelDefinition] = openCodeBin != nil
-            ? [AIModelDefinition(id: ACPAgentSession.fallbackOpenCodeFreeModel, name: "MiMo V2.6 Flash (Free)", provider: "opencode", badge: "FREE")]
+            ? [AIModelDefinition(id: ACPAgentSession.fallbackOpenCodeFreeModel, name: "MiMo V2.6 Flash (Free)", provider: "opencode", badge: "FALLBACK")]
             : []
         self.engines = [
             EcosystemEngineInfo(
@@ -969,8 +1073,8 @@ final class LocalEcosystemDiscovery: ObservableObject {
                 isInstalled: agyBin != nil,
                 isAuthenticated: agyBin != nil,
                 activeModel: agyBin != nil ? Self.defaultAGYModels.first?.id : nil,
-                models: agyBin != nil ? Self.defaultAGYModels : [],
-                details: "Live models from `agy models`"
+                models: agyBin != nil ? Self.markedAsFallback(Self.defaultAGYModels) : [],
+                details: "Built-in fallback list — fetching live models from `agy models`…"
             ),
             EcosystemEngineInfo(
                 id: "claude_code",

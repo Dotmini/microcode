@@ -93,6 +93,71 @@ enum ChatScrollActivityGate {
     }
 }
 
+// MARK: - Fire-and-forget Agent Kernel Observations
+
+/// Sends `agentKernel.observe` calls in order without making the agent loop wait for the localhost round trip.
+/// A `stalled` / `replan` / `retry` / `blocked` directive is kept and consumed by the loop at the next batch end.
+@MainActor
+final class AgentKernelObserveRelay {
+    private var tail: Task<Void, Never>?
+    private(set) var stallReason: String?
+    private var followUp: String?
+
+    func takeFollowUp() -> String? {
+        defer { followUp = nil }
+        return followUp
+    }
+
+    /// Waits (at most `timeout`) for every queued observation to reach the kernel, so a `stalled` directive from
+    /// this batch is seen before the next model call and direct observes never overtake queued tool results.
+    func drain(timeout: TimeInterval = 0.3) async {
+        guard let pending = tail else { return }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await pending.value }
+            group.addTask { try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)) }
+            _ = await group.next()
+            group.cancelAll()
+        }
+    }
+
+    func observe(
+        _ kernel: AgentKernelClient,
+        runID: String,
+        kind: String,
+        toolName: String? = nil,
+        arguments: [String: Any] = [:],
+        success: Bool? = nil,
+        output: String = "",
+        error: String = "",
+        madeProgress: Bool = false,
+        transient: Bool = false,
+        captureDirective: Bool = false
+    ) {
+        let previous = tail
+        tail = Task { @MainActor [weak self] in
+            if let previous { await previous.value }
+            let response = await kernel.observe(
+                runID: runID,
+                kind: kind,
+                toolName: toolName,
+                arguments: arguments,
+                success: success,
+                output: output,
+                error: error,
+                madeProgress: madeProgress,
+                transient: transient
+            )
+            guard let self, captureDirective, let directive = response?.directive else { return }
+            if directive.action == "stalled" {
+                if self.stallReason == nil { self.stallReason = directive.reason }
+            } else if directive.action == "replan" || directive.action == "retry"
+                        || (success == false && directive.action == "blocked") {
+                self.followUp = directive.suggestedPrompt ?? directive.reason
+            }
+        }
+    }
+}
+
 // MARK: - Agent Service
 
 @MainActor
@@ -689,24 +754,6 @@ class AgentService: ObservableObject {
 
             Respond in the user's language. Be concise, precise and explicit about uncertainty.
             """
-        } else if isChatMode {
-            // CHAT MODE: Professional, knowledgeable conversationalist
-            prompt = """
-            You are MicroCode AI — a professional software engineering assistant integrated into the MicroCode IDE.
-            
-            ## Communication Style
-            - Maintain a professional, clear, and authoritative tone at all times.
-            - Provide well-structured, accurate, and insightful responses.
-            - Use precise technical terminology when discussing software engineering topics.
-            - When the user writes in Thai, respond in Thai. When in English, respond in English.
-            - Be thorough but concise — avoid unnecessary filler or overly casual language.
-            - If the conversation shifts to coding, transition seamlessly into engineering mode.
-            
-            ## Capabilities
-            - Deep expertise across all major programming languages and frameworks.
-            - Architecture design, system analysis, and best practices guidance.
-            - General knowledge discussions with the same professional standard.
-            """
         } else {
             // AGENT MODE: Senior engineer with tools
             prompt = """
@@ -755,6 +802,7 @@ class AgentService: ObservableObject {
                 - Live Web/Device Preview: Use `preview_control` (`open`, `reload`, `set_url`, `set_viewport`, `switch_mode`) when the user asks to preview a web app or UI.
                 - Official Document & PDF Generation: When the user asks to write/export an official PDF document (Thai or English), ALWAYS call `export_pdf` (`output_path`, `markdown` or `source_path`, `title`, `subtitle`, `organization`, `document_id`) directly — it renders native CoreText ISO A4 PDFs with full Thai vowel/tone shaping (`Thonburi`/`Sarabun`), formal cover headers, tables, code blocks, and page numbers without requiring Pandoc or LaTeX!
                 - Agent Skills (`<available_skills>`): Whenever an active skill matches the task, call `skill_engine` (`action: "read"`, `"match"`, `"run_script"`, or `"crystallize"`) and follow its exact instructions.
+                - Tool list per turn: only the tools relevant to this request are attached (core read/edit/search/run tools are always there). If you need one that is missing (device/simulator, notebook cells, embedded, database/API studio, media generation, science, subagents, LSP, or an external MCP tool), call `mcp_orchestrator(action: "search_tools", query: "<keywords>")`; the matches are attached from your next step.
                 - Local & External MCP Servers: Local IDE tools live under `mcp__local__*`. External MCP servers (from `~/.microcode/mcp.json`, `~/.gemini/config/plugins/*`, Cursor, Claude, Codex) are managed via `mcp_orchestrator` (`action: "status"`, `"discover"`, `"connect"`, `"search_tools"`, `"restart"`, `"synthesize"`). When the user asks to connect, inspect, or use an MCP server (e.g. Canva, GitHub, Figma, Gmail, Google Slides), ALWAYS call `mcp_orchestrator` FIRST (and load a skill from `<available_skills>` only if its description matches) rather than answering with generic capabilities prose!
             
             ## Implementation Plans & Pre-Planning Codebase Analysis Mandate ("วิเคราะห์อย่างละเอียดก่อนทำ ห้ามมั่วเด็ดขาด")
@@ -2154,9 +2202,15 @@ class AgentService: ObservableObject {
                     self.saveArx()
                 }
                 self.objectWillChange.send()
-                // Auto-process queue
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 200_000_000)
+                // Auto-process queue as soon as the finishing run's task has released `executionTask`
+                // (event-driven: a few main-actor yields instead of a fixed 200 ms sleep).
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    var yields = 0
+                    while self.executionTask != nil, yields < 8 {
+                        yields += 1
+                        await Task.yield()
+                    }
                     if self.shouldProcessQueueAfterRun && !self.isChatRunning(self.activeChatId) {
                         self.processQueue()
                     }
@@ -2300,35 +2354,49 @@ class AgentService: ObservableObject {
         
         // Always provide tools in AgentService so the agent can always execute actions
         tokenOptimizer.beginTurnLoop()
+        // On-demand mounts (search_tools / connect) belong to the run that made them.
+        // With other chats' runs in flight, keep the set: clearing it would drop tools another run just mounted for
+        // its next step (it is a shared set; extra mounts in a concurrent run only cost a few schemas).
+        ExternalMCPManager.shared.beginAgentRun(otherRunsActive: runningChatIds.count > 1)
         var allToolSchemas = toolBox.toolSchemas()
         let toolNames = allToolSchemas.compactMap { $0["name"] as? String }
         let slmComplexity = SLMRouter.shared.classifyTask(effectiveObjective)
-        let lowerObjective = effectiveObjective.lowercased()
-        let hasMobilePreview = lowerObjective.contains("preview") || lowerObjective.contains("mobile") || lowerObjective.contains("ui") || lowerObjective.contains("device") || lowerObjective.contains("simulator") || lowerObjective.contains("หน้าเว็บ") || lowerObjective.contains("หน้าจอ") || lowerObjective.contains("พรีวิว") || lowerObjective.contains("ปุ่ม")
+        let hasMobilePreview = ToolScope.promptMatches(
+            effectiveObjective,
+            any: ["preview", "mobile", "ui", "device", "simulator", "หน้าเว็บ", "หน้าจอ", "พรีวิว", "ปุ่ม"]
+        )
         let currentDomain: AgentDomain? = activeScope == .science ? .science : nil
         var currentToolScope = ToolScope.scopeFor(
             prompt: effectiveObjective,
             complexity: slmComplexity,
             domain: currentDomain,
             hasMobilePreview: hasMobilePreview,
-            hasMediaAttachments: !attachments.isEmpty
+            hasMediaAttachments: !attachments.isEmpty || chatHasAttachments(forChatId: runChatId, scope: runScope)
         )
-        // TokenMem Layer 1 & 2: Compute sticky active tool schemas from the initial user objective
-        // so the `tools` array stays stable on unchanged turns (preserving KV-prefix cache), while
-        // refreshing cleanly whenever late MCP servers boot, manifests probe, or `mcp_orchestrator` mounts tools.
-        var stickyEagerExternalMCP = ExternalMCPManager.shared.eagerExternalToolNames(forPrompt: effectiveObjective, maxExternalTools: 12)
-            .union(ExternalMCPManager.shared.explicitlyMountedTools)
+        // Evidence the turn already decided on: a live implementation plan needs `agent_plan`; a PDF deliverable needs `export_pdf`.
+        if ImplementationPlanManager.shared.currentPlan != nil || isPlanModePrompt {
+            currentToolScope.insert(.planning)
+        }
+        if requiresPDFExport {
+            currentToolScope.insert(.document)
+        }
+        // Tool set frozen per user turn: `tools` is the first part of the provider prompt-cache prefix, so it is
+        // computed once here and not rebuilt when late MCP servers boot mid-turn (they join on the next user turn).
+        // The only mid-turn change is additive and explicit: tools the model mounts through
+        // `mcp_orchestrator(search_tools / connect / restart)` or a tool it calls from an unattached tier are added
+        // for the next model call, because hiding a tool the model just asked for costs more than one cache miss.
+        let stickyEagerExternalMCP = ExternalMCPManager.shared.eagerExternalToolNames(forPrompt: effectiveObjective, maxExternalTools: 12)
+        var runMountedTools: Set<String> = []
         var lastKnownToolRegistryCount = toolBox.tools.count
-        var lastKnownExternalToolCount = ExternalMCPManager.shared.totalToolCount
-        var lastExplicitMountedCount = ExternalMCPManager.shared.explicitlyMountedTools.count
 
         func rebuildActiveTools() -> [[String: Any]] {
             allToolSchemas.filter { (tool: [String: Any]) -> Bool in
                 guard let name = tool["name"] as? String else { return true }
+                if runMountedTools.contains(name) { return true }
                 if name.hasPrefix("mcp__") && !name.hasPrefix("mcp__local__") {
                     return stickyEagerExternalMCP.contains(name)
                 }
-                guard let tier = ToolScope.toolTierMap[name] else { return true }
+                guard let tier = ToolScope.tier(for: name) else { return false }
                 return currentToolScope.contains(tier)
             }
         }
@@ -2337,6 +2405,7 @@ class AgentService: ObservableObject {
             totalSchemasCount: toolBox.tools.count,
             activeSchemasCount: stickyActiveTools.count
         )
+        logActivity(.info, "Tools: \(stickyActiveTools.count) of \(allToolSchemas.count) schemas attached for this turn")
         let kernelRunID = (!isChatMode && isContinuation ? activeKernelRunID : nil) ?? userMessage.id
         activeKernelRunID = isChatMode ? nil : kernelRunID
         if !isChatMode {
@@ -2344,6 +2413,8 @@ class AgentService: ObservableObject {
         }
         final class KernelStatusBox: @unchecked Sendable { var isOnline = false }
         let kernelState = KernelStatusBox()
+        // Kernel observations are fire-and-forget (ordered); directives they return are read at the next batch end.
+        let kernelRelay = AgentKernelObserveRelay()
         var kernelOnline: Bool { kernelState.isOnline }
         if !isChatMode {
             let capturedContent = content
@@ -2384,10 +2455,22 @@ class AgentService: ObservableObject {
             queryEmbedding: queryEmbedding
         )
         
-        // Build and compress prior conversation history (excluding the just-appended userMessage to avoid duplication)
-        let effectiveHistoryBudget = (detectedProvider == .local) ? 18_000 : budget.maxHistoryTokens
+        // Build and compress prior conversation history (excluding the just-appended userMessage to avoid duplication).
+        // Model-aware budget: system + tool schemas + history + reply stay under ~70% of the selected model's real
+        // context window, so compaction happens before sending instead of after a context-overflow error.
+        func modelAwareHistoryBudget(provider: StreamableAIProvider, model: String) -> Int {
+            if provider == .local { return 18_000 }
+            let window = TokenOptimizer.contextWindowTokens(provider: provider, model: model)
+            let windowBudget = TokenOptimizer.proactiveHistoryBudget(
+                contextWindow: window,
+                systemTokens: tokenOptimizer.estimateTokens(optimizedSystemPrompt),
+                toolSchemaTokens: TokenOptimizer.estimateToolSchemaTokens(stickyActiveTools)
+            )
+            return min(budget.maxHistoryTokens, windowBudget)
+        }
+        var effectiveHistoryBudget = modelAwareHistoryBudget(provider: detectedProvider, model: resolvedModel)
         let rawHistory = buildConversationHistory(excludingMessageID: userMessage.id, forChatId: runChatId, scope: runScope)
-        var history = tokenOptimizer.compressHistory(rawHistory, budget: effectiveHistoryBudget)
+        var history = await tokenOptimizer.compressHistoryOffMain(rawHistory, budget: effectiveHistoryBudget)
         let externallyModifiedFiles = detectExternalFileDrift()
         var turnPromptWithDrift = effectiveContent
         if let followUpNote = FollowUpIntent.turnNote(kind: followUpKind, earlierRequest: objectiveMessage?.content) {
@@ -2456,15 +2539,42 @@ class AgentService: ObservableObject {
             followUp: followUpKind == .newRequest ? nil : "\(followUpKind)"
         )
 
+        var usedConsensusAudit = false
+        /// Runs the multi-model consensus audit once per run, right before the model finishes, when enabled and the
+        /// run changed enough files. Returns the rejection to send back to the model, or nil to finish.
+        func consensusRejectionBeforeFinish() async -> String? {
+            guard !usedConsensusAudit,
+                  AppState.shared?.consensusEnabled == true,
+                  allChanges.count >= (AppState.shared?.consensusThreshold ?? 2) else { return nil }
+            usedConsensusAudit = true
+            turnTrace.note("check.consensus")
+            let sandboxChanges = allChanges.map { change in
+                SandboxFileChange(
+                    filePath: change.filePath,
+                    changeType: change.oldContent.isEmpty ? .create : .modify,
+                    oldContent: change.oldContent,
+                    newContent: change.newContent
+                )
+            }
+            currentToolExecution = "Running consensus audit on \(allChanges.count) changed file(s)..."
+            agentPhase = .validating
+            let auditResult = await ConsensusOrchestrator.shared.evaluate(
+                changes: sandboxChanges,
+                originalRequest: content,
+                workspaceRoot: currentWorkspace ?? "",
+                provider: provider,
+                model: model,
+                apiKey: apiKey
+            )
+            guard auditResult.verdict == .rejected else { return nil }
+            return "Consensus Audit REJECTED: \(auditResult.summary)\n\nAddress the audit findings with tool calls before concluding your turn."
+        }
+
         while effectiveIterationLimit.map({ iteration < $0 }) ?? true {
             if isRunCancelled(forChatId: runChatId) || Task.isCancelled { break }
             iteration += 1
             if kernelOnline {
-                _ = await agentKernel.observe(
-                    runID: kernelRunID,
-                    kind: "model_start",
-                    output: "Model turn \(iteration) started"
-                )
+                kernelRelay.observe(agentKernel, runID: kernelRunID, kind: "model_start", output: "Model turn \(iteration) started")
             }
             
             // Stream the response
@@ -2482,25 +2592,26 @@ class AgentService: ObservableObject {
                 agentPhase = .thinking
             }
             if iteration > 1 {
-                // Dynamic MCP & Tool Registry Sync: only recompute `stickyActiveTools` if late MCP boot,
-                // background manifest discovery, or `mcp_orchestrator` registered/mounted new tools.
-                let currentRegistryCount = toolBox.tools.count
-                let currentExtCount = ExternalMCPManager.shared.totalToolCount
-                let currentExplicitCount = ExternalMCPManager.shared.explicitlyMountedTools.count
-                if currentRegistryCount != lastKnownToolRegistryCount ||
-                    currentExtCount != lastKnownExternalToolCount ||
-                    currentExplicitCount != lastExplicitMountedCount {
-                    lastKnownToolRegistryCount = currentRegistryCount
-                    lastKnownExternalToolCount = currentExtCount
-                    lastExplicitMountedCount = currentExplicitCount
-                    allToolSchemas = toolBox.toolSchemas()
-                    stickyEagerExternalMCP = ExternalMCPManager.shared
-                        .eagerExternalToolNames(forPrompt: effectiveObjective, maxExternalTools: 12)
-                        .union(ExternalMCPManager.shared.explicitlyMountedTools)
+                // Additive mounts only (see the frozen-tool-set note at turn start): tools the model mounted through
+                // `mcp_orchestrator` since the last call, plus mounted tools whose schemas registered late.
+                let newMounts = ExternalMCPManager.shared.explicitlyMountedTools.subtracting(runMountedTools)
+                let registryCount = toolBox.tools.count
+                let attachedNames = Set(stickyActiveTools.compactMap { $0["name"] as? String })
+                let mountsAwaitingSchema = runMountedTools.contains { !attachedNames.contains($0) } && registryCount != lastKnownToolRegistryCount
+                if !newMounts.isEmpty || mountsAwaitingSchema {
+                    runMountedTools.formUnion(newMounts)
+                    if registryCount != lastKnownToolRegistryCount {
+                        lastKnownToolRegistryCount = registryCount
+                        allToolSchemas = toolBox.toolSchemas()
+                    }
+                    let before = stickyActiveTools.count
                     stickyActiveTools = rebuildActiveTools()
+                    if stickyActiveTools.count != before {
+                        logActivity(.info, "Mounted \(stickyActiveTools.count - before) tool(s) for the next step")
+                    }
                 }
-                // Compress iterative history dynamically so context never blows up
-                history = tokenOptimizer.compressIterativeToolHistory(history, budget: effectiveHistoryBudget, pinnedObjective: effectiveObjective)
+                // Proactive compaction (off the main actor) against the model-aware budget, before sending.
+                history = await tokenOptimizer.compressIterativeToolHistoryOffMain(history, budget: effectiveHistoryBudget, pinnedObjective: effectiveObjective)
             }
             
             // Keep the latest user/tool-result turn in history until the model call succeeds,
@@ -2605,22 +2716,27 @@ class AgentService: ObservableObject {
                     )
                 }
                 
-                // Universal SubAgent & Tool Empowerment: allow models without native subagent/tool support to delegate via <ceo_delegate> / <tool_call>
-                let universalParsed = SubAgentHarness.shared.parseUniversalFallbackToolCalls(
-                    from: streamedText,
-                    senderRole: "Main Agent",
-                    senderBadge: resolvedModel
-                )
-                if !universalParsed.toolCalls.isEmpty {
-                    receivedToolCalls.append(contentsOf: universalParsed.toolCalls)
-                    streamedText = universalParsed.cleanedText
-                }
-                
-                if receivedToolCalls.isEmpty || streamedText.contains("[Tool Call:") {
-                    let parsedCalls = parseTextBasedToolCalls(streamedText, allowLooseCallSyntax: detectedProvider == .local)
-                    if !parsedCalls.isEmpty {
-                        receivedToolCalls.append(contentsOf: parsedCalls)
-                        logActivity(.info, "Parsed \(parsedCalls.count) tool call(s) from text output")
+                // Text tool protocols (<tool_call>, <ceo_delegate>, "[Tool Call: …]") are parsed once per response and
+                // only for backends without native tool calling (local LLMs, text bridges, CLI / web subscription
+                // bridges, enterprise dialects). A native-tool model writing `<tool_call>` in prose is not executed.
+                if Self.usesTextToolProtocol(provider: detectedProvider) {
+                    // Universal SubAgent & Tool Empowerment: allow models without native subagent/tool support to delegate via <ceo_delegate> / <tool_call>
+                    let universalParsed = SubAgentHarness.shared.parseUniversalFallbackToolCalls(
+                        from: streamedText,
+                        senderRole: "Main Agent",
+                        senderBadge: resolvedModel
+                    )
+                    if !universalParsed.toolCalls.isEmpty {
+                        receivedToolCalls.append(contentsOf: universalParsed.toolCalls)
+                        streamedText = universalParsed.cleanedText
+                    }
+
+                    if receivedToolCalls.isEmpty || streamedText.contains("[Tool Call:") {
+                        let parsedCalls = parseTextBasedToolCalls(streamedText, allowLooseCallSyntax: detectedProvider == .local)
+                        if !parsedCalls.isEmpty {
+                            receivedToolCalls.append(contentsOf: parsedCalls)
+                            logActivity(.info, "Parsed \(parsedCalls.count) tool call(s) from text output")
+                        }
                     }
                 }
                 streamedText = AIStructuredTurnCodec.stripToolCallArtifacts(streamedText)
@@ -2667,7 +2783,7 @@ class AgentService: ObservableObject {
                         turnTrace.note("recovery.context_overflow")
                         let beforeTokens = history.reduce(0) { $0 + tokenOptimizer.estimateTokens($1.content) }
                         let recoveryBudget = contextOverflowRecoveries == 1 ? 24_000 : 12_000
-                        history = tokenOptimizer.compressIterativeToolHistory(history, budget: recoveryBudget, pinnedObjective: effectiveObjective)
+                        history = await tokenOptimizer.compressIterativeToolHistoryOffMain(history, budget: recoveryBudget, pinnedObjective: effectiveObjective)
                         let freed = max(0, beforeTokens - history.reduce(0) { $0 + tokenOptimizer.estimateTokens($1.content) })
                         logActivity(.info, "Context overflow: compacted in-flight history (~\(freed) tokens freed, attempt \(contextOverflowRecoveries)/2); resuming turn.")
                         currentToolExecution = "Context compacted (~\(freed) tokens freed) — resuming..."
@@ -2701,6 +2817,7 @@ class AgentService: ObservableObject {
                     detectedProvider = backup.provider
                     resolvedModel = backup.model
                     effectiveApiKey = backup.apiKey
+                    effectiveHistoryBudget = modelAwareHistoryBudget(provider: backup.provider, model: backup.model)
                     failoverTriedModels.insert("\(backup.provider.rawValue)/\(backup.model)")
                     turnTrace.note("failover"); turnTrace.failovers.append("\(backup.provider.rawValue)/\(backup.model)")
                     lastFailoverBanner = "Auto-Failover: \(previousLabel) → \(backup.label)"
@@ -2708,13 +2825,14 @@ class AgentService: ObservableObject {
                     agentPhase = .thinking
                     logActivity(.info, "Auto-Failover: Switched from \(previousLabel) to \(backup.label) to prevent session drop")
                     if isRateLimit {
-                        history = tokenOptimizer.compressIterativeToolHistory(history, budget: 36_000, pinnedObjective: effectiveObjective)
+                        history = await tokenOptimizer.compressIterativeToolHistoryOffMain(history, budget: 36_000, pinnedObjective: effectiveObjective)
                     }
                     iteration -= 1 // Do not penalize iteration count for provider handoff
                     try? await Task.sleep(nanoseconds: 350_000_000)
                     continue
                 }
                 
+                await kernelRelay.drain() // queued tool results first, so the kernel judges with them
                 let response = kernelOnline ? await agentKernel.observe(
                     runID: kernelRunID,
                     kind: "provider_error",
@@ -2746,7 +2864,7 @@ class AgentService: ObservableObject {
                         try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
                         if isRateLimit {
                             // Compress older turns while preserving the latest prompt/tool results at history.last
-                            history = tokenOptimizer.compressIterativeToolHistory(history, budget: 32_000, pinnedObjective: effectiveObjective)
+                            history = await tokenOptimizer.compressIterativeToolHistoryOffMain(history, budget: 32_000, pinnedObjective: effectiveObjective)
                         }
                         continue
                     }
@@ -2769,15 +2887,6 @@ class AgentService: ObservableObject {
             if AIClient.isAiPassMediaModel(resolvedModel) {
                 currentToolExecution = nil
                 break
-            }
-
-            // If no native tool calls, try to parse text-based tool calls (for local LLMs)
-            if receivedToolCalls.isEmpty {
-                let parsedCalls = parseTextBasedToolCalls(streamedText, allowLooseCallSyntax: detectedProvider == .local)
-                if !parsedCalls.isEmpty {
-                    receivedToolCalls = parsedCalls
-                    logActivity(.info, "Parsed \(parsedCalls.count) tool call(s) from text output")
-                }
             }
 
             // Autonomous Local LLM IDE Agent Harness:
@@ -2837,6 +2946,12 @@ class AgentService: ObservableObject {
                         agentPhase = .validating
                         continue
                     }
+                }
+                if lastStopReason != .refusal, let rejection = await consensusRejectionBeforeFinish() {
+                    logActivity(.error, "Consensus audit rejected the changes; prompting agent to address findings")
+                    history.append((role: "assistant", content: streamedText.isEmpty ? "(no visible answer)" : streamedText))
+                    history.append((role: "user", content: rejection))
+                    continue
                 }
                 let visibleAnswer = AIStructuredTurnCodec.stripThoughtTags(
                     streamedText.isEmpty ? finalText : streamedText
@@ -3006,13 +3121,16 @@ class AgentService: ObservableObject {
                                 continue
                             }
                         }
-                        _ = kernelOnline ? await agentKernel.observe(
-                            runID: kernelRunID,
-                            kind: "verification",
-                            success: true,
-                            output: "Deterministic tool evidence passed",
-                            madeProgress: true
-                        ) : nil
+                        if let rejection = await consensusRejectionBeforeFinish() {
+                            logActivity(.error, "Consensus audit rejected the changes; prompting agent to address findings")
+                            history.append((role: "assistant", content: streamedText.isEmpty ? "(no visible answer)" : streamedText))
+                            history.append((role: "user", content: rejection))
+                            continue
+                        }
+                        if kernelOnline {
+                            kernelRelay.observe(agentKernel, runID: kernelRunID, kind: "verification", success: true,
+                                                output: "Deterministic tool evidence passed", madeProgress: true)
+                        }
                         kernelVerified = true
                         currentToolExecution = nil
                         logActivity(.success, "Objective verification passed")
@@ -3020,6 +3138,7 @@ class AgentService: ObservableObject {
                         break
                     }
 
+                    await kernelRelay.drain() // queued tool results first, so the kernel judges with them
                     let kernelResponse = kernelOnline ? await agentKernel.observe(
                         runID: kernelRunID,
                         kind: "model_no_tool",
@@ -3150,139 +3269,23 @@ class AgentService: ObservableObject {
             // Execute ALL tool calls in this batch
             var batchResults: [AIStructuredToolResult] = []
             for toolCall in receivedToolCalls {
-                if let tier = ToolScope.toolTierMap[toolCall.name], !currentToolScope.contains(tier) {
+                if let tier = ToolScope.tier(for: toolCall.name), !currentToolScope.contains(tier) {
                     currentToolScope.insert(tier)
                     stickyActiveTools = rebuildActiveTools()
                     logActivity(.info, "Tool scope expanded to include \(tier) tier")
                 }
             }
             var kernelFollowUp: String?
-            let readOnlyTools: Set<String> = ["attachment_read", "file_read", "multi_file_read", "grep_search", "find_symbol", "list_directory_tree", "file_search", "get_diagnostics", "git_status", "git_diff", "git_log", "lsp_hover", "lsp_definition", "lsp_completions", "lsp_diagnostics", "lsp_status", "inspect_image", "extract_pdf", "slop_check"]
-            let allReadOnly = receivedToolCalls.allSatisfy { readOnlyTools.contains($0.name) }
-            
-            if allReadOnly && receivedToolCalls.count > 1 {
-                currentToolExecution = "Executing \(receivedToolCalls.count) read-only operations concurrently..."
-                agentPhase = .executing("concurrent_tools")
-                
-                let hookWorkspace = currentWorkspace ?? ""
-                let concurrentResults = await withTaskGroup(of: (AIToolCall, String, Bool).self) { group in
-                    for toolCall in receivedToolCalls {
-                        let signature = self.toolCallSignature(toolCall)
-                        if let cached = completedToolCalls[signature] {
-                            group.addTask { return (toolCall, cached.output, cached.success) }
-                            continue
-                        }
-                        
-                        group.addTask {
-                            // Same pre_tool policy hooks as the sequential path (e.g. "never read .env").
-                            let preHook = await MultiPlatformRulesEngine.shared.executeHooks(
-                                stage: .preTool,
-                                toolName: toolCall.name,
-                                filePath: (toolCall.arguments["path"] as? String) ?? (toolCall.arguments["file_path"] as? String),
-                                workspaceRoot: hookWorkspace
-                            )
-                            if !preHook.allowed {
-                                return (toolCall, preHook.feedback.isEmpty ? "Blocked by pre_tool hook" : preHook.feedback, false)
-                            }
-                            await FlightRecorder.shared.recordToolCall(
-                                toolName: toolCall.name,
-                                arguments: self.truncateArgs(toolCall.arguments),
-                                workspace: self.currentWorkspace ?? ""
-                            )
-                            do {
-                                var output = try await self.toolBox.execute(toolCall.name, params: toolCall.arguments)
-                                output = await MainActor.run { self.tokenOptimizer.compressToolOutput(output, toolName: toolCall.name, budget: 16_000) }
-                                return (toolCall, output, true)
-                            } catch {
-                                return (toolCall, error.localizedDescription, false)
-                            }
-                        }
-                    }
-                    var collected: [(AIToolCall, String, Bool)] = []
-                    for await res in group { collected.append(res) }
-                    return collected
-                }
-                
-                let orderedResults = receivedToolCalls.compactMap { call in 
-                    concurrentResults.first(where: { $0.0.id == call.id })
-                }
-                
-                for (toolCall, output, success) in orderedResults {
-                    if isCancelled || Task.isCancelled { break }
-                    let signature = toolCallSignature(toolCall)
-                    let wasCached = completedToolCalls[signature] != nil
-                    
-                    if !wasCached {
-                        if success {
-                            if shouldCacheToolResult(toolCall.name) {
-                                completedToolCalls[signature] = (output, true)
-                            }
-                            logActivity(.success, "\(toolCall.name) ✓", detail: truncateArgs(toolCall.arguments), output: String(output.prefix(3000)))
-                            
-                            if kernelOnline {
-                                let kernelResponse = await agentKernel.observe(
-                                    runID: kernelRunID,
-                                    kind: "tool_result",
-                                    toolName: toolCall.name,
-                                    arguments: toolCall.arguments,
-                                    success: true,
-                                    output: output,
-                                    madeProgress: toolMadeProgress(toolCall.name)
-                                )
-                                if let directive = kernelResponse?.directive {
-                                    if directive.action == "stalled" {
-                                        kernelStallReason = directive.reason
-                                    } else if directive.action == "replan" || directive.action == "retry" {
-                                        kernelFollowUp = directive.suggestedPrompt ?? directive.reason
-                                    }
-                                }
-                            }
-                        } else {
-                            logActivity(.error, "\(toolCall.name) failed: \(output)", detail: truncateArgs(toolCall.arguments), output: output)
-                            
-                            if kernelOnline {
-                                let kernelResponse = await agentKernel.observe(
-                                    runID: kernelRunID,
-                                    kind: "tool_result",
-                                    toolName: toolCall.name,
-                                    arguments: toolCall.arguments,
-                                    success: false,
-                                    error: output,
-                                    transient: isTransientAgentError(output)
-                                )
-                                if let directive = kernelResponse?.directive {
-                                    if directive.action == "stalled" {
-                                        kernelStallReason = directive.reason
-                                    } else if directive.action == "replan" || directive.action == "retry" || directive.action == "blocked" {
-                                        kernelFollowUp = directive.suggestedPrompt ?? directive.reason
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        logActivity(.info, "\(toolCall.name) reused cached result")
-                    }
-                    
-                    allToolResults.append(ToolResultModel(
-                        toolCallId: toolCall.id,
-                        toolName: toolCall.name,
-                        toolParams: toolCall.arguments,
-                        success: success,
-                        output: success ? output : "",
-                        error: success ? nil : output
-                    ))
-                    batchResults.append(AIStructuredToolResult(
-                        toolCallId: toolCall.id,
-                        name: toolCall.name,
-                        output: output,
-                        success: success
-                    ))
-                }
-                currentToolExecution = nil
-                updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
-            } else {
-                for toolCall in receivedToolCalls {
-                    if isCancelled || Task.isCancelled { break }
+            let editToolNames: Set<String> = ["file_write", "replace_in_file", "multi_replace_in_file", "patch_file", "apply_patch"]
+
+            // Non-conflicting calls run concurrently in waves (reads of any kind together, edits of different files
+            // together, never a shell/run/side-effect tool next to anything else); bookkeeping below stays in call order.
+            let toolWaves = Self.groupIntoWaves(receivedToolCalls.map { toolAccess(for: $0) })
+            for wave in toolWaves {
+                if isCancelled || Task.isCancelled { break }
+                var pendingIndices: [Int] = []
+                for index in wave {
+                    let toolCall = receivedToolCalls[index]
                     let signature = toolCallSignature(toolCall)
                     if let completed = completedToolCalls[signature] {
                         allToolResults.append(ToolResultModel(
@@ -3301,41 +3304,54 @@ class AgentService: ObservableObject {
                         ))
                         logActivity(.info, "\(toolCall.name) reused cached result")
                         updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
-                        continue
+                    } else {
+                        pendingIndices.append(index)
                     }
-                    currentToolExecution = humanFriendlyToolTitle(toolCall.name, args: toolCall.arguments)
-                    agentPhase = .executing(toolCall.name)
+                }
+                guard !pendingIndices.isEmpty else { continue }
+
+                if pendingIndices.count > 1 {
+                    currentToolExecution = "Executing \(pendingIndices.count) operations concurrently..."
+                    agentPhase = .executing("concurrent_tools")
+                } else {
+                    let only = receivedToolCalls[pendingIndices[0]]
+                    currentToolExecution = humanFriendlyToolTitle(only.name, args: only.arguments)
+                    agentPhase = .executing(only.name)
+                }
+                for index in pendingIndices {
+                    let toolCall = receivedToolCalls[index]
                     logActivity(.tool, "\(toolCall.name)", detail: truncateArgs(toolCall.arguments))
-                    
-                    // P2: Record tool call in Flight Recorder audit trail
-                    FlightRecorder.shared.recordToolCall(
-                        toolName: toolCall.name,
-                        arguments: truncateArgs(toolCall.arguments),
-                        workspace: currentWorkspace ?? ""
-                    )
-                    
-                    // Capture old content for diff BEFORE execution (resolving relative & .microcode paths identically to AgentToolBox)
-                    let preNormalizedName = normalizeToolName(toolCall.name)
-                    let rawTargetPath = (toolCall.arguments["path"] as? String)
-                        ?? (toolCall.arguments["file_path"] as? String)
-                        ?? (toolCall.arguments["TargetFile"] as? String)
-                        ?? (toolCall.arguments["AbsolutePath"] as? String)
-                    let targetFilePath = rawTargetPath.map { toolBox.resolveLocalToolPath($0) }
-                    var oldContent: String? = nil
-                    if ["file_write", "replace_in_file", "multi_replace_in_file", "patch_file", "apply_patch"].contains(preNormalizedName),
-                       let path = targetFilePath {
-                        AppState.flushAllUnsavedBuffersBeforeAgentAccess(path: path)
-                        oldContent = try? String(contentsOfFile: path, encoding: .utf8)
+                }
+
+                var outcomes: [ToolExecutionOutcome] = []
+                if pendingIndices.count == 1 {
+                    outcomes = [await executeToolPhase(receivedToolCalls[pendingIndices[0]])]
+                } else {
+                    let waveCalls = pendingIndices.map { receivedToolCalls[$0] }
+                    let collected = await withTaskGroup(of: (Int, ToolExecutionOutcome).self) { group -> [(Int, ToolExecutionOutcome)] in
+                        for (position, call) in waveCalls.enumerated() {
+                            group.addTask { @MainActor in
+                                (position, await self.executeToolPhase(call))
+                            }
+                        }
+                        var results: [(Int, ToolExecutionOutcome)] = []
+                        for await result in group { results.append(result) }
+                        return results
+                    }
+                    outcomes = collected.sorted { $0.0 < $1.0 }.map { $0.1 }
+                }
+
+                // Ordered bookkeeping on the main actor (results, caching, kernel, plan state, diffs).
+                for outcome in outcomes {
+                    let toolCall = outcome.call
+                    let signature = toolCallSignature(toolCall)
+                    let targetFilePath = outcome.targetFilePath
+                    let oldContent = outcome.oldContent
+                    if outcome.savedTokens > 0 {
+                        tokenOptimizer.stats.savedTokens += outcome.savedTokens
                     }
 
-                    // Run pre_tool lifecycle hooks if configured
-                    let preHook = await MultiPlatformRulesEngine.shared.executeHooks(
-                        stage: .preTool,
-                        toolName: toolCall.name,
-                        filePath: targetFilePath,
-                        workspaceRoot: currentWorkspace ?? ""
-                    )
-                    if !preHook.allowed {
+                    if outcome.blockedByHook {
                         logActivity(.error, "Blocked by pre_tool hook: \(toolCall.name)")
                         allToolResults.append(ToolResultModel(
                             toolCallId: toolCall.id,
@@ -3343,278 +3359,241 @@ class AgentService: ObservableObject {
                             toolParams: toolCall.arguments,
                             success: false,
                             output: "",
-                            error: preHook.feedback
+                            error: outcome.output
                         ))
                         batchResults.append(AIStructuredToolResult(
                             toolCallId: toolCall.id,
                             name: toolCall.name,
-                            output: preHook.feedback,
+                            output: outcome.output,
                             success: false
                         ))
                         updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
-                        currentToolExecution = nil
                         continue
                     }
-                    
-                    do {
-                        var output = try await toolBox.execute(toolCall.name, params: toolCall.arguments)
-                        if let path = targetFilePath, !AgentExecutionEvidence.isInternalAgentArtifactPath(path) {
-                            recordWorkspaceFileSnapshot(path)
-                        }
 
-                        // Run post_tool lifecycle hooks (e.g. formatter / typecheck) if configured
-                        let postHook = await MultiPlatformRulesEngine.shared.executeHooks(
-                            stage: .postTool,
-                            toolName: toolCall.name,
-                            filePath: targetFilePath,
-                            workspaceRoot: currentWorkspace ?? ""
-                        )
-                        if !postHook.feedback.isEmpty {
-                            output += "\n\n\(postHook.feedback)"
-                        }
-                        
-                        // Phase 3: LSP Deep Integration — Instant Compiler Diagnostics Feedback Loop
-                        if ["file_write", "replace_in_file", "multi_replace_in_file", "patch_file", "apply_patch"].contains(preNormalizedName) {
-                            if let path = targetFilePath, !AgentExecutionEvidence.isInternalAgentArtifactPath(path) {
-                                let lang = languageForFile(path)
-                                if LSPManager.shared.isAvailable(for: lang) {
-                                    let fileURL = URL(fileURLWithPath: path)
-                                    let fileURI = fileURL.absoluteString
-                                    if let newContent = try? String(contentsOfFile: path, encoding: .utf8) {
-                                        await ensureDocumentOpen(path: path, language: lang)
-                                        await LSPManager.shared.documentChanged(uri: fileURI, language: lang, content: newContent)
-                                        // Brief wait for LSP server to analyze changes and generate diagnostics
-                                        try? await Task.sleep(nanoseconds: 200_000_000)
-                                        let errors = (LSPManager.shared.fileDiagnostics[fileURI] ?? []).filter { $0.severity == 1 }
-                                        if !errors.isEmpty {
-                                            let errorDetails = errors.prefix(5).map { "  ❌ Line \($0.range.start.line + 1): \($0.message)" }.joined(separator: "\n")
-                                            output += "\n\n⚠️ [LSP Compiler Diagnostics Warning]: Compiler/syntax errors detected in \(fileURL.lastPathComponent) after this edit:\n\(errorDetails)\nPlease fix these compilation errors in your next step."
-                                            logActivity(.info, "LSP: \(errors.count) compiler error(s) in \(fileURL.lastPathComponent)", detail: errorDetails)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        
-                        // Compress tool output to save tokens while preserving diagnostics and code context
-                        output = tokenOptimizer.compressToolOutput(output, toolName: toolCall.name, budget: 16_000)
-                        
-                        allToolResults.append(ToolResultModel(
-                            toolCallId: toolCall.id,
-                            toolName: toolCall.name,
-                            toolParams: toolCall.arguments,
-                            success: true,
-                            output: output,
-                            error: nil
-                        ))
-                        updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
-                        
-                        batchResults.append(AIStructuredToolResult(
-                            toolCallId: toolCall.id,
-                            name: toolCall.name,
-                            output: output,
-                            success: true
-                        ))
-                        // Only memoize read-only inspections.  A build/test/run
-                        // result is invalid as soon as source changes, and caching
-                        // a failed build was causing the agent to report stale
-                        // output instead of rebuilding after its fix.
-                        if shouldCacheToolResult(toolCall.name) {
-                            completedToolCalls[signature] = (output, true)
-                        }
-                        logActivity(.success, "\(toolCall.name) ✓", detail: truncateArgs(toolCall.arguments), output: String(output.prefix(3000)))
-                        if kernelOnline {
-                            let kernelResponse = await agentKernel.observe(
-                                runID: kernelRunID,
-                                kind: "tool_result",
-                                toolName: toolCall.name,
-                                arguments: toolCall.arguments,
-                                success: true,
-                                output: output,
-                                madeProgress: toolMadeProgress(toolCall.name)
-                            )
-                            if let directive = kernelResponse?.directive {
-                                if directive.action == "stalled" {
-                                    kernelStallReason = directive.reason
-                                } else if directive.action == "replan" || directive.action == "retry" {
-                                    kernelFollowUp = directive.suggestedPrompt ?? directive.reason
-                                }
-                            }
-                        }
-                        
-                        // Track file changes with diff
-                        if toolCallMutatesWorkspace(toolCall) {
-                            // Source changes invalidate every prior inspection and
-                            // verification result.  In particular, a subsequent
-                            // build must execute in Terminal again, never replay a
-                            // previous failure from this run.
-                            completedToolCalls.removeAll()
-                        }
-
-                        let normalizedToolName = normalizeToolName(toolCall.name)
-                        if normalizedToolName == "create_plan" || normalizedToolName == "agent_plan" {
-                            if output.contains("APPROVED") || output.contains("Plan accepted") || output.contains("Durable plan accepted") {
-                                requiresMutation = true
-                                requiresWorkspaceEvidence = true
-                                iteration = 0
-                                logActivity(.info, "Implementation plan approved — resetting step counter for execution phase")
-                            } else if output.contains("REJECTED") || output.contains("rejected") {
-                                requiresMutation = false
-                                requiresWorkspaceEvidence = false
-                            }
-                        }
-
-                        if normalizedToolName == "export_pdf" {
-                            let rawOut = (toolCall.arguments["output_path"] as? String)
-                                ?? (toolCall.arguments["path"] as? String)
-                                ?? (toolCall.arguments["file_path"] as? String)
-                            let resolvedPDFPath: String? = {
-                                guard let rawOut, !rawOut.isEmpty else { return nil }
-                                if rawOut.hasPrefix("/") || rawOut.hasPrefix("~") {
-                                    return (rawOut as NSString).expandingTildeInPath
-                                }
-                                if let ws = currentWorkspace, !ws.isEmpty {
-                                    return URL(fileURLWithPath: ws).appendingPathComponent(rawOut).path
-                                }
-                                return rawOut
-                            }()
-                            if let pdfPath = resolvedPDFPath {
-                                if !filesModified.contains(pdfPath) {
-                                    filesModified.append(pdfPath)
-                                }
-                                FlightRecorder.shared.recordFileChange(
-                                    action: .fileCreate,
-                                    filePath: pdfPath,
-                                    description: "export_pdf: Generated official A4 PDF",
-                                    workspace: currentWorkspace ?? ""
-                                )
-                                logActivity(.fileChange, "Exported PDF: \(URL(fileURLWithPath: pdfPath).lastPathComponent)", detail: pdfPath)
-                            } else {
-                                filesModified.append(currentWorkspace ?? "exported.pdf")
-                            }
-                        }
-
-                        if ["file_write", "replace_in_file", "multi_replace_in_file", "patch_file", "apply_patch"].contains(normalizedToolName) {
-                            if let path = targetFilePath {
-                                // Hot-reload managed task/agent state files without polluting project file diffs or build verification state
-                                if AgentExecutionEvidence.isInternalAgentArtifactPath(path) {
-                                    Task { @MainActor in self.reloadAgentWorkspaceFiles() }
-                                } else {
-                                    if !filesModified.contains(path) {
-                                        filesModified.append(path)
-                                    }
-                                    Task { @MainActor in
-                                        ImplementationPlanManager.shared.advanceNextPendingStep()
-                                    }
-                                    
-                                    // P2: Record file change in Flight Recorder
-                                    let action: AuditAction = oldContent == nil ? .fileCreate : .fileModify
-                                    FlightRecorder.shared.recordFileChange(
-                                        action: action,
-                                        filePath: path,
-                                        description: "\(toolCall.name): \(toolCall.arguments["description"] as? String ?? "modified")",
-                                        workspace: currentWorkspace ?? ""
-                                    )
-                                    
-                                    // Read new content for diff from resolved absolute path
-                                    let newContent = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
-                                    let baselineOld: String
-                                    if let existingIdx = allChanges.firstIndex(where: { $0.filePath == path }) {
-                                        baselineOld = allChanges[existingIdx].oldContent
-                                    } else {
-                                        baselineOld = oldContent ?? ""
-                                    }
-                                    
-                                    // Compute accurate Myers line additions/deletions across the turn
-                                    let diffResult = diffEngine.computeDiff(old: baselineOld, new: newContent)
-                                    let additions = diffResult.additions
-                                    let deletions = diffResult.deletions
-                                    
-                                    logActivity(
-                                        .fileChange,
-                                        "Modified: \(URL(fileURLWithPath: path).lastPathComponent) (+\(additions) -\(deletions))",
-                                        detail: path,
-                                        output: diffResult.hunks.isEmpty ? nil : "Hunks modified: \(diffResult.hunks.count)"
-                                    )
-                                    
-                                    if let existingIdx = allChanges.firstIndex(where: { $0.filePath == path }) {
-                                        if baselineOld == newContent {
-                                            allChanges.remove(at: existingIdx)
-                                        } else {
-                                            allChanges[existingIdx] = PendingChangeModel(
-                                                id: allChanges[existingIdx].id,
-                                                filePath: path,
-                                                description: baselineOld.isEmpty ? "Created file" : "Updated by \(normalizedToolName)",
-                                                additions: additions,
-                                                deletions: deletions,
-                                                oldContent: baselineOld,
-                                                newContent: newContent,
-                                                status: .accepted
-                                            )
-                                        }
-                                    } else if baselineOld != newContent || oldContent == nil {
-                                        allChanges.append(PendingChangeModel(
-                                            id: UUID().uuidString,
-                                            filePath: path,
-                                            description: oldContent == nil ? "Created by \(normalizedToolName)" : "Modified by \(normalizedToolName)",
-                                            additions: additions,
-                                            deletions: deletions,
-                                            oldContent: baselineOld,
-                                            newContent: newContent,
-                                            status: .accepted
-                                        ))
-                                    }
-                                }
-                            } else {
-                                filesModified.append(currentWorkspace ?? "workspace")
-                                Task { @MainActor in
-                                    ImplementationPlanManager.shared.advanceNextPendingStep()
-                                }
-                            }
-                        }
-                        
-                    } catch {
+                    guard outcome.success else {
+                        let errorText = outcome.output
                         allToolResults.append(ToolResultModel(
                             toolCallId: toolCall.id,
                             toolName: toolCall.name,
                             toolParams: toolCall.arguments,
                             success: false,
                             output: "",
-                            error: error.localizedDescription
+                            error: errorText
                         ))
                         updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
-                        
                         batchResults.append(AIStructuredToolResult(
                             toolCallId: toolCall.id,
                             name: toolCall.name,
-                            output: error.localizedDescription,
+                            output: errorText,
                             success: false
                         ))
                         // Failed commands must remain retryable after a repair or
                         // a transient environment recovery.  Do not cache them.
-                        logActivity(.error, "\(toolCall.name) failed: \(error.localizedDescription)", detail: truncateArgs(toolCall.arguments), output: error.localizedDescription)
+                        logActivity(.error, "\(toolCall.name) failed: \(errorText)", detail: truncateArgs(toolCall.arguments), output: errorText)
                         if kernelOnline {
-                            let kernelResponse = await agentKernel.observe(
+                            kernelRelay.observe(
+                                agentKernel,
                                 runID: kernelRunID,
                                 kind: "tool_result",
                                 toolName: toolCall.name,
                                 arguments: toolCall.arguments,
                                 success: false,
-                                error: error.localizedDescription,
-                                transient: isTransientAgentError(error.localizedDescription)
+                                error: errorText,
+                                transient: isTransientAgentError(errorText),
+                                captureDirective: true
                             )
-                            if let directive = kernelResponse?.directive {
-                                if directive.action == "stalled" {
-                                    kernelStallReason = directive.reason
-                                } else if directive.action == "replan" || directive.action == "retry" || directive.action == "blocked" {
-                                    kernelFollowUp = directive.suggestedPrompt ?? directive.reason
+                        }
+                        continue
+                    }
+
+                    let output = outcome.output
+                    allToolResults.append(ToolResultModel(
+                        toolCallId: toolCall.id,
+                        toolName: toolCall.name,
+                        toolParams: toolCall.arguments,
+                        success: true,
+                        output: output,
+                        error: nil
+                    ))
+                    updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
+
+                    batchResults.append(AIStructuredToolResult(
+                        toolCallId: toolCall.id,
+                        name: toolCall.name,
+                        output: output,
+                        success: true
+                    ))
+                    // Only memoize read-only inspections.  A build/test/run
+                    // result is invalid as soon as source changes, and caching
+                    // a failed build was causing the agent to report stale
+                    // output instead of rebuilding after its fix.
+                    if shouldCacheToolResult(toolCall.name) {
+                        completedToolCalls[signature] = (output, true)
+                    }
+                    logActivity(.success, "\(toolCall.name) ✓", detail: truncateArgs(toolCall.arguments), output: String(output.prefix(3000)))
+                    if kernelOnline {
+                        kernelRelay.observe(
+                            agentKernel,
+                            runID: kernelRunID,
+                            kind: "tool_result",
+                            toolName: toolCall.name,
+                            arguments: toolCall.arguments,
+                            success: true,
+                            output: output,
+                            madeProgress: toolMadeProgress(toolCall.name),
+                            captureDirective: true
+                        )
+                    }
+
+                    // Track file changes with diff
+                    if toolCallMutatesWorkspace(toolCall) {
+                        // Source changes invalidate every prior inspection and
+                        // verification result.  In particular, a subsequent
+                        // build must execute in Terminal again, never replay a
+                        // previous failure from this run.
+                        completedToolCalls.removeAll()
+                    }
+
+                    let normalizedToolName = normalizeToolName(toolCall.name)
+                    if normalizedToolName == "create_plan" || normalizedToolName == "agent_plan" {
+                        if output.contains("APPROVED") || output.contains("Plan accepted") || output.contains("Durable plan accepted") {
+                            requiresMutation = true
+                            requiresWorkspaceEvidence = true
+                            iteration = 0
+                            logActivity(.info, "Implementation plan approved — resetting step counter for execution phase")
+                        } else if output.contains("REJECTED") || output.contains("rejected") {
+                            requiresMutation = false
+                            requiresWorkspaceEvidence = false
+                        }
+                    }
+
+                    if normalizedToolName == "export_pdf" {
+                        let rawOut = (toolCall.arguments["output_path"] as? String)
+                            ?? (toolCall.arguments["path"] as? String)
+                            ?? (toolCall.arguments["file_path"] as? String)
+                        let resolvedPDFPath: String? = {
+                            guard let rawOut, !rawOut.isEmpty else { return nil }
+                            if rawOut.hasPrefix("/") || rawOut.hasPrefix("~") {
+                                return (rawOut as NSString).expandingTildeInPath
+                            }
+                            if let ws = currentWorkspace, !ws.isEmpty {
+                                return URL(fileURLWithPath: ws).appendingPathComponent(rawOut).path
+                            }
+                            return rawOut
+                        }()
+                        if let pdfPath = resolvedPDFPath {
+                            if !filesModified.contains(pdfPath) {
+                                filesModified.append(pdfPath)
+                            }
+                            FlightRecorder.shared.recordFileChange(
+                                action: .fileCreate,
+                                filePath: pdfPath,
+                                description: "export_pdf: Generated official A4 PDF",
+                                workspace: currentWorkspace ?? ""
+                            )
+                            logActivity(.fileChange, "Exported PDF: \(URL(fileURLWithPath: pdfPath).lastPathComponent)", detail: pdfPath)
+                        } else {
+                            filesModified.append(currentWorkspace ?? "exported.pdf")
+                        }
+                    }
+
+                    if editToolNames.contains(normalizedToolName) {
+                        if let path = targetFilePath {
+                            // Hot-reload managed task/agent state files without polluting project file diffs or build verification state
+                            if AgentExecutionEvidence.isInternalAgentArtifactPath(path) {
+                                Task { @MainActor in self.reloadAgentWorkspaceFiles() }
+                            } else {
+                                if !filesModified.contains(path) {
+                                    filesModified.append(path)
                                 }
+                                Task { @MainActor in
+                                    ImplementationPlanManager.shared.advanceNextPendingStep()
+                                }
+
+                                // P2: Record file change in Flight Recorder
+                                let action: AuditAction = oldContent == nil ? .fileCreate : .fileModify
+                                FlightRecorder.shared.recordFileChange(
+                                    action: action,
+                                    filePath: path,
+                                    description: "\(toolCall.name): \(toolCall.arguments["description"] as? String ?? "modified")",
+                                    workspace: currentWorkspace ?? ""
+                                )
+
+                                let baselineOld: String
+                                if let existingIdx = allChanges.firstIndex(where: { $0.filePath == path }) {
+                                    baselineOld = allChanges[existingIdx].oldContent
+                                } else {
+                                    baselineOld = oldContent ?? ""
+                                }
+
+                                // Read the new content and compute Myers line additions/deletions across the turn
+                                // off the main actor (whole-file diff of large sources used to stall the UI).
+                                let diffPath = path
+                                let diffOld = baselineOld
+                                let diffSummary = await Task.detached(priority: .userInitiated) {
+                                    let newContent = (try? String(contentsOfFile: diffPath, encoding: .utf8)) ?? ""
+                                    return (newContent, AgentService.lineDiffStats(old: diffOld, new: newContent))
+                                }.value
+                                let newContent = diffSummary.0
+                                let additions = diffSummary.1.additions
+                                let deletions = diffSummary.1.deletions
+
+                                logActivity(
+                                    .fileChange,
+                                    "Modified: \(URL(fileURLWithPath: path).lastPathComponent) (+\(additions) -\(deletions))",
+                                    detail: path,
+                                    output: diffSummary.1.hunks == 0 ? nil : "Hunks modified: \(diffSummary.1.hunks)"
+                                )
+
+                                if let existingIdx = allChanges.firstIndex(where: { $0.filePath == path }) {
+                                    if baselineOld == newContent {
+                                        allChanges.remove(at: existingIdx)
+                                    } else {
+                                        allChanges[existingIdx] = PendingChangeModel(
+                                            id: allChanges[existingIdx].id,
+                                            filePath: path,
+                                            description: baselineOld.isEmpty ? "Created file" : "Updated by \(normalizedToolName)",
+                                            additions: additions,
+                                            deletions: deletions,
+                                            oldContent: baselineOld,
+                                            newContent: newContent,
+                                            status: .accepted
+                                        )
+                                    }
+                                } else if baselineOld != newContent || oldContent == nil {
+                                    allChanges.append(PendingChangeModel(
+                                        id: UUID().uuidString,
+                                        filePath: path,
+                                        description: oldContent == nil ? "Created by \(normalizedToolName)" : "Modified by \(normalizedToolName)",
+                                        additions: additions,
+                                        deletions: deletions,
+                                        oldContent: baselineOld,
+                                        newContent: newContent,
+                                        status: .accepted
+                                    ))
+                                }
+                            }
+                        } else {
+                            filesModified.append(currentWorkspace ?? "workspace")
+                            Task { @MainActor in
+                                ImplementationPlanManager.shared.advanceNextPendingStep()
                             }
                         }
                     }
-                    
-                    currentToolExecution = nil
                 }
+                currentToolExecution = nil
+            }
+            currentToolExecution = nil
+            updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
+            // Directives from fire-and-forget kernel observations: give this batch's observations up to 300 ms to land
+            // so a `stalled` verdict stops the loop now rather than after one more model call + tool batch.
+            await kernelRelay.drain()
+            if kernelStallReason == nil, let relayedStall = kernelRelay.stallReason {
+                kernelStallReason = relayedStall
+            }
+            if kernelFollowUp == nil {
+                kernelFollowUp = kernelRelay.takeFollowUp()
             }
             
             // Add structured assistant turn (preserving tool call IDs and Gemini thoughtSignature)
@@ -3624,29 +3603,9 @@ class AgentService: ObservableObject {
             )
             history.append((role: "assistant", content: assistantHistoryRecord))
             
-            var consensusNote: String? = nil
-            if AppState.shared?.consensusEnabled == true && allChanges.count >= (AppState.shared?.consensusThreshold ?? 2) {
-                let sandboxChanges = allChanges.map { change in
-                    SandboxFileChange(
-                        filePath: change.filePath,
-                        changeType: change.oldContent.isEmpty ? .create : .modify,
-                        oldContent: change.oldContent,
-                        newContent: change.newContent
-                    )
-                }
-                let auditResult = await ConsensusOrchestrator.shared.evaluate(
-                    changes: sandboxChanges,
-                    originalRequest: content,
-                    workspaceRoot: currentWorkspace ?? "",
-                    provider: provider,
-                    model: model,
-                    apiKey: apiKey
-                )
-                if auditResult.verdict == .rejected {
-                    consensusNote = "Consensus Audit REJECTED: \(auditResult.summary)"
-                }
-            }
-            
+            // The consensus audit (an extra LLM call) runs once, when the model is about to finish (see
+            // `consensusRejectionBeforeFinish`), instead of after every tool batch.
+
             var batchVerifiedClean = false
             for result in batchResults where result.success {
                 let callArgs = receivedToolCalls.first(where: { $0.id == result.toolCallId })?.arguments ?? [:]
@@ -3759,9 +3718,6 @@ class AgentService: ObservableObject {
             }
             
             var directiveLines: [String] = []
-            if let consensusNote = consensusNote {
-                directiveLines.append(consensusNote)
-            }
             if let stallGuardWarning = stallGuardWarning {
                 directiveLines.append(stallGuardWarning)
             }
@@ -3786,7 +3742,7 @@ class AgentService: ObservableObject {
                 // not another strike against a previous model response.
                 kernelRecoveryCount = 0
             }
-            saveCurrentChatMessages()
+            checkpointRunTranscript(runChatId: runChatId, runScope: runScope, userMessageID: userMessage.id)
             if completeAfterLocalSynthesizedTools {
                 if let shellResult = allToolResults.last(where: { $0.toolName == "shell" && $0.success }),
                    !shellResult.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -3846,6 +3802,7 @@ class AgentService: ObservableObject {
         }
 
         if legacyHarness, terminationNotice == nil, !isChatMode, !kernelVerified, kernelOnline {
+            await kernelRelay.drain() // queued tool results first, so the kernel judges with them
             let response = await agentKernel.observe(
                 runID: kernelRunID,
                 kind: "final_candidate",
@@ -3958,7 +3915,11 @@ class AgentService: ObservableObject {
         suggestedAction = nil
         
         // Update token stats
-        let inputTokens = tokenOptimizer.estimateTokens(optimizedSystemPrompt) + history.reduce(0) { $0 + tokenOptimizer.estimateTokens($1.content) }
+        let historySnapshot = history
+        let systemSnapshot = optimizedSystemPrompt
+        let inputTokens = await Task.detached(priority: .utility) {
+            TokenOptimizer.estimateTokenCount(systemSnapshot) + TokenOptimizer.estimateTokenCount(historySnapshot)
+        }.value
         let outputTokens = tokenOptimizer.estimateTokens(finalText)
         tokenOptimizer.recordUsage(provider: detectedProvider.rawValue, model: resolvedModel, inputTokens: inputTokens, outputTokens: outputTokens)
         
@@ -3984,6 +3945,34 @@ class AgentService: ObservableObject {
         if activeKernelRunID == kernelRunID, terminationNotice == nil {
             activeKernelRunID = nil
             UserDefaults.standard.removeObject(forKey: durableRunStorageKey)
+        }
+    }
+
+    /// Backends whose tool calls may arrive as text in the answer (no native function calling on the wire).
+    private static func usesTextToolProtocol(provider: StreamableAIProvider) -> Bool {
+        switch provider {
+        case .local, .aipass, .perplexity:
+            return true
+        default:
+            break
+        }
+        // Subscription CLIs (cli://), the Claude web session and enterprise dialect profiles speak `<tool_call>` text.
+        let keyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "cloud"
+        return keyMode == "subscription" || keyMode == "enterprise" || keyMode == "local"
+    }
+
+    /// True when any user turn of the chat carried attachments (attachment tools stay attached for follow-ups).
+    private func chatHasAttachments(forChatId chatId: String?, scope: AgentSessionScope) -> Bool {
+        let source: [AgentMessageModel]
+        if chatId == nil || (chatId == activeChatId && scope == activeScope) {
+            source = messages
+        } else if let cid = chatId {
+            source = backgroundChatMessages[cid] ?? []
+        } else {
+            source = messages
+        }
+        return source.suffix(60).contains { msg in
+            msg.role == .user && (!msg.attachments.isEmpty || !(msg.attachmentHistoryContext ?? "").isEmpty)
         }
     }
 
@@ -4261,6 +4250,251 @@ class AgentService: ObservableObject {
         } else {
             DispatchQueue.main.async { Perf.measure("agent.stream.publish") { block() } }
         }
+    }
+
+    // MARK: - Tool Execution (concurrent waves)
+
+    /// Result of running one tool call (hooks, execution, post-edit LSP check, output compression).
+    struct ToolExecutionOutcome: @unchecked Sendable {
+        let call: AIToolCall
+        let targetFilePath: String?
+        let oldContent: String?
+        let output: String
+        let success: Bool
+        let blockedByHook: Bool
+        let savedTokens: Int
+    }
+
+    /// What a tool call touches, for deciding which calls of one batch may run at the same time.
+    struct ToolAccess {
+        enum Kind: Equatable {
+            case independent    // no workspace state (web fetch, skill read, tool search)
+            case workspaceRead  // reads files it does not name (grep, tree, git status, read-only shell)
+            case read           // reads exactly `paths`
+            case write          // edits exactly `paths`
+            case exclusive      // shell/run/build, plans, subagents, devices, MCP and any tool with unknown effects
+        }
+        let kind: Kind
+        let paths: Set<String>
+    }
+
+    private func toolAccess(for call: AIToolCall) -> ToolAccess {
+        let name = normalizeToolName(call.name)
+        let args = call.arguments
+        func resolved(_ raw: String) -> String {
+            // Symlinks + case folded so two spellings of one file never land in the same concurrent wave.
+            ToolCallConcurrency.conflictKey(URL(fileURLWithPath: toolBox.resolveLocalToolPath(raw)))
+        }
+        let rawPath = (args["path"] as? String)
+            ?? (args["file_path"] as? String)
+            ?? (args["TargetFile"] as? String)
+            ?? (args["AbsolutePath"] as? String)
+        let singlePath: Set<String> = rawPath.map { $0.isEmpty ? [] : [resolved($0)] } ?? []
+        let action = (args["action"] as? String ?? "").lowercased()
+        switch name {
+        case "file_read", "attachment_read", "inspect_image", "extract_pdf", "openthai_ocr",
+             "lsp_hover", "lsp_definition", "lsp_completions", "get_diagnostics", "lsp_diagnostics":
+            return singlePath.isEmpty ? ToolAccess(kind: .workspaceRead, paths: []) : ToolAccess(kind: .read, paths: singlePath)
+        case "multi_file_read":
+            var listed: [String] = []
+            if let list = args["paths"] as? [String] {
+                listed = list
+            } else if let joined = args["paths"] as? String {
+                listed = joined.components(separatedBy: ",")
+            }
+            let paths = Set(listed.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.map(resolved))
+                .union(singlePath)
+            return paths.isEmpty ? ToolAccess(kind: .workspaceRead, paths: []) : ToolAccess(kind: .read, paths: paths)
+        case "grep_search", "find_symbol", "list_directory_tree", "file_search", "codebase_search", "repo_map",
+             "git_status", "git_diff", "git_log", "slop_check", "lsp_status":
+            return ToolAccess(kind: .workspaceRead, paths: [])
+        case "web_fetch":
+            return ToolAccess(kind: .independent, paths: [])
+        case "skill_engine":
+            return ["match", "search", "list", "read", "distill", "activate"].contains(action)
+                ? ToolAccess(kind: .independent, paths: [])
+                : ToolAccess(kind: .exclusive, paths: [])
+        case "mcp_orchestrator":
+            return ["status", "list", "search_tools", "search"].contains(action)
+                ? ToolAccess(kind: .independent, paths: [])
+                : ToolAccess(kind: .exclusive, paths: [])
+        case "shell":
+            if let command = args["command"] as? String, AgentToolBox.isReadOnlyShellCommand(command) {
+                return ToolAccess(kind: .workspaceRead, paths: [])
+            }
+            return ToolAccess(kind: .exclusive, paths: [])
+        case "file_write", "replace_in_file", "multi_replace_in_file", "patch_file":
+            return singlePath.isEmpty ? ToolAccess(kind: .exclusive, paths: []) : ToolAccess(kind: .write, paths: singlePath)
+        default:
+            return ToolAccess(kind: .exclusive, paths: [])
+        }
+    }
+
+    /// Splits a batch into consecutive waves of calls that can run together: never two writes to one path, never a
+    /// read of a file being written, never a workspace-wide read next to any write, and exclusive calls alone.
+    /// Waves keep call order, so the visible effect equals sequential execution.
+    nonisolated static func groupIntoWaves(_ accesses: [ToolAccess]) -> [[Int]] {
+        func conflicts(_ a: ToolAccess, _ b: ToolAccess) -> Bool {
+            if a.kind == .exclusive || b.kind == .exclusive { return true }
+            switch (a.kind, b.kind) {
+            case (.write, .write), (.write, .read), (.read, .write):
+                return !a.paths.isDisjoint(with: b.paths)
+            case (.write, .workspaceRead), (.workspaceRead, .write):
+                return true
+            default:
+                return false
+            }
+        }
+        var waves: [[Int]] = []
+        var current: [Int] = []
+        for (index, access) in accesses.enumerated() {
+            if current.contains(where: { conflicts(accesses[$0], access) }) {
+                waves.append(current)
+                current = [index]
+            } else {
+                current.append(index)
+            }
+        }
+        if !current.isEmpty { waves.append(current) }
+        return waves
+    }
+
+    /// Runs one tool call: pre_tool hook, execution, post_tool hook, post-edit LSP check and output compression.
+    /// Safe to run for several non-conflicting calls at once; result bookkeeping happens in the caller, in order.
+    private func executeToolPhase(_ toolCall: AIToolCall) async -> ToolExecutionOutcome {
+        let workspace = currentWorkspace ?? ""
+        // P2: Record tool call in Flight Recorder audit trail (off the tool's critical path)
+        let auditName = toolCall.name
+        let auditArgs = truncateArgs(toolCall.arguments)
+        Task { @MainActor in
+            FlightRecorder.shared.recordToolCall(toolName: auditName, arguments: auditArgs, workspace: workspace)
+        }
+
+        // Capture old content for diff BEFORE execution (resolving relative & .microcode paths identically to AgentToolBox)
+        let preNormalizedName = normalizeToolName(toolCall.name)
+        let rawTargetPath = (toolCall.arguments["path"] as? String)
+            ?? (toolCall.arguments["file_path"] as? String)
+            ?? (toolCall.arguments["TargetFile"] as? String)
+            ?? (toolCall.arguments["AbsolutePath"] as? String)
+        let targetFilePath = rawTargetPath.map { toolBox.resolveLocalToolPath($0) }
+        let isEditTool = ["file_write", "replace_in_file", "multi_replace_in_file", "patch_file", "apply_patch"].contains(preNormalizedName)
+        var oldContent: String? = nil
+        if isEditTool, let path = targetFilePath {
+            AppState.flushAllUnsavedBuffersBeforeAgentAccess(path: path)
+            oldContent = try? String(contentsOfFile: path, encoding: .utf8)
+        }
+
+        // Run pre_tool lifecycle hooks if configured
+        let preHook = await MultiPlatformRulesEngine.shared.executeHooks(
+            stage: .preTool,
+            toolName: toolCall.name,
+            filePath: targetFilePath,
+            workspaceRoot: workspace
+        )
+        if !preHook.allowed {
+            return ToolExecutionOutcome(
+                call: toolCall, targetFilePath: targetFilePath, oldContent: oldContent,
+                output: preHook.feedback.isEmpty ? "Blocked by pre_tool hook" : preHook.feedback,
+                success: false, blockedByHook: true, savedTokens: 0
+            )
+        }
+
+        do {
+            var output = try await toolBox.execute(toolCall.name, params: toolCall.arguments)
+            if let path = targetFilePath, !AgentExecutionEvidence.isInternalAgentArtifactPath(path) {
+                recordWorkspaceFileSnapshot(path)
+            }
+
+            // Run post_tool lifecycle hooks (e.g. formatter / typecheck) if configured
+            let postHook = await MultiPlatformRulesEngine.shared.executeHooks(
+                stage: .postTool,
+                toolName: toolCall.name,
+                filePath: targetFilePath,
+                workspaceRoot: workspace
+            )
+            if !postHook.feedback.isEmpty {
+                output += "\n\n\(postHook.feedback)"
+            }
+
+            // Phase 3: LSP Deep Integration — Instant Compiler Diagnostics Feedback Loop
+            if isEditTool, let path = targetFilePath, !AgentExecutionEvidence.isInternalAgentArtifactPath(path),
+               let lspNote = await postEditLSPErrors(path: path) {
+                output += lspNote
+            }
+
+            // Compress tool output to save tokens while preserving diagnostics and code context (large outputs off main)
+            let compressed: (output: String, savedTokens: Int)
+            if output.utf8.count > 48_000 {
+                let rawOutput = output
+                let name = toolCall.name
+                compressed = await Task.detached(priority: .userInitiated) {
+                    TokenOptimizer.compressToolOutputPure(rawOutput, toolName: name, budget: 16_000)
+                }.value
+            } else {
+                compressed = TokenOptimizer.compressToolOutputPure(output, toolName: toolCall.name, budget: 16_000)
+            }
+            return ToolExecutionOutcome(
+                call: toolCall, targetFilePath: targetFilePath, oldContent: oldContent,
+                output: compressed.output, success: true, blockedByHook: false, savedTokens: compressed.savedTokens
+            )
+        } catch {
+            return ToolExecutionOutcome(
+                call: toolCall, targetFilePath: targetFilePath, oldContent: oldContent,
+                output: error.localizedDescription, success: false, blockedByHook: false, savedTokens: 0
+            )
+        }
+    }
+
+    /// Waits for the language server's `publishDiagnostics` for this file (bounded) instead of sleeping a fixed
+    /// 200 ms, and returns the compiler-error note to append to the tool output (nil when clean or no server).
+    private func postEditLSPErrors(path: String) async -> String? {
+        let lang = languageForFile(path)
+        guard LSPManager.shared.isAvailable(for: lang),
+              let newContent = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        let fileURL = URL(fileURLWithPath: path)
+        let fresh = await LSPManager.shared.syncAndAwaitFreshDiagnostics(
+            fileURL: fileURL,
+            content: newContent,
+            timeoutMs: 200,
+            startServerIfNeeded: true
+        )
+        let diagnostics = fresh
+            ?? LSPManager.shared.fileDiagnostics[fileURL.standardizedFileURL.absoluteString]
+            ?? LSPManager.shared.fileDiagnostics[fileURL.absoluteString]
+            ?? []
+        let errors = diagnostics.filter { $0.severity == 1 }
+        guard !errors.isEmpty else { return nil }
+        let errorDetails = errors.prefix(5).map { "  ❌ Line \($0.range.start.line + 1): \($0.message)" }.joined(separator: "\n")
+        logActivity(.info, "LSP: \(errors.count) compiler error(s) in \(fileURL.lastPathComponent)", detail: errorDetails)
+        return "\n\n⚠️ [LSP Compiler Diagnostics Warning]: Compiler/syntax errors detected in \(fileURL.lastPathComponent) after this edit:\n\(errorDetails)\nPlease fix these compilation errors in your next step."
+    }
+
+    /// Line additions / deletions (minimal Myers edit script via `CollectionDifference`) and an approximate hunk
+    /// count. Pure, so it runs off the main actor.
+    nonisolated static func lineDiffStats(old: String, new: String) -> (additions: Int, deletions: Int, hunks: Int) {
+        guard old != new else { return (0, 0, 0) }
+        let oldLines = old.components(separatedBy: .newlines)
+        let newLines = new.components(separatedBy: .newlines)
+        let difference = newLines.difference(from: oldLines)
+        var insertOffsets: [Int] = []
+        var removeOffsets: [Int] = []
+        for change in difference {
+            switch change {
+            case .insert(let offset, _, _): insertOffsets.append(offset)
+            case .remove(let offset, _, _): removeOffsets.append(offset)
+            }
+        }
+        func runCount(_ offsets: [Int]) -> Int {
+            let sorted = offsets.sorted()
+            var runs = 0
+            var previous: Int?
+            for offset in sorted {
+                if previous.map({ offset != $0 + 1 }) ?? true { runs += 1 }
+                previous = offset
+            }
+            return runs
+        }
+        return (insertOffsets.count, removeOffsets.count, max(runCount(insertOffsets), runCount(removeOffsets)))
     }
 
     private func toolCallSignature(_ call: AIToolCall) -> String {
@@ -5420,6 +5654,28 @@ class AgentService: ObservableObject {
     
     private func saveCurrentChatMessages() {
         saveChats()
+    }
+
+    /// Per-iteration crash checkpoint of a running turn. It upserts only the messages the run is changing (the
+    /// streaming reply and its user turn) instead of converting and digesting the whole transcript, and does not
+    /// republish project groups or rewrite chat metadata; the full `saveChats()` still runs when the turn ends.
+    /// Kept synchronous so it can never land after (and undo) a later delete of the "streaming" placeholder.
+    private func checkpointRunTranscript(runChatId: String?, runScope: AgentSessionScope, userMessageID: String) {
+        flushFileSnapshotsIfNeeded()
+        guard let activeId = activeChatId, activeId == runChatId, runScope == activeScope,
+              let idx = chatSessions.firstIndex(where: { $0.id == activeId }) else { return }
+        let changing = messages.suffix(6).filter { msg in
+            (msg.id == "streaming" && !(msg.content.isEmpty && msg.toolResults.isEmpty)) || msg.id == userMessageID
+        }
+        guard !changing.isEmpty else { return }
+        let totalMessages = transcriptStore.upsert(
+            changing.map { AgentMessageData.from($0) },
+            chatID: activeId,
+            scope: activeScope
+        )
+        if chatSessions[idx].messageCount != totalMessages {
+            chatSessions[idx].messageCount = totalMessages
+        }
     }
     
     func saveChats() {

@@ -348,9 +348,11 @@ public final class SubAgentHarness: ObservableObject {
             }
         )
         
-        var history: [[(String, Any)]] = [
-            [("_role", "user"), ("text", taskPrompt)]
-        ]
+        // Native structured history: assistant tool_use turns and tool_result turns keep their call ids
+        // (AIStructuredTurnCodec), compacted by token budget instead of a fixed message window.
+        var history: [(role: String, content: String)] = [(role: "user", content: taskPrompt)]
+        var stallGuard = AgentStallGuard()
+        let optimizer = TokenOptimizer.shared
         
         let permittedTools = Set(toolSchemas.compactMap { $0["name"] as? String })
         let maximumModelCalls = max(0, definition.budget?.maxModelCalls ?? 100)
@@ -441,22 +443,46 @@ public final class SubAgentHarness: ObservableObject {
             // Check for incoming inbox messages (from CEO or peer SubAgents)
             if let inbox = subagentInboxes[instanceId], !inbox.isEmpty {
                 for msg in inbox {
-                    history.append([("_role", "user"), ("text", "[Incoming Team/CEO Directive]: \(msg)")])
+                    Self.appendUserNote("[Incoming Team/CEO Directive]: \(msg)", to: &history)
                 }
                 subagentInboxes[instanceId]?.removeAll()
             }
             
             do {
                 updateSubagentState(instanceId: instanceId, state: .running, detail: "Thinking (Turn \(iteration) • \(primaryRoute.badgeLabel))...")
-                
-                let rawResult = try await dispatchModelTurnWithFailover(
-                    messages: history,
-                    systemPrompt: systemPrompt,
-                    endpoint: resolvedEndpoint,
-                    explicitApiKey: apiKey,
-                    tools: toolSchemas,
-                    instanceId: instanceId
-                )
+                if iteration > 1 {
+                    history = optimizer.compressIterativeToolHistory(
+                        history,
+                        budget: AgentStreamTurn.historyBudget(for: provider),
+                        pinnedObjective: taskPrompt
+                    )
+                }
+                let turnNumber = iteration
+                let routeBadge = primaryRoute.badgeLabel
+                // Streaming progress for the monitor, coalesced (the transcript itself is not re-published per token).
+                let streamProgress = StreamPublishThrottle(baseInterval: 0.25) { [weak self] full in
+                    self?.updateSubagentState(
+                        instanceId: instanceId,
+                        state: .running,
+                        detail: "Streaming (Turn \(turnNumber) • \(routeBadge)) ~\(TokenOptimizer.shared.estimateTokens(full)) tokens"
+                    )
+                }
+                let rawResult: (text: String, toolCalls: [AIToolCall])
+                do {
+                    rawResult = try await dispatchModelTurnWithFailover(
+                        history: history,
+                        systemPrompt: systemPrompt,
+                        endpoint: resolvedEndpoint,
+                        explicitApiKey: apiKey,
+                        tools: toolSchemas,
+                        instanceId: instanceId,
+                        onToken: { full in streamProgress.submit(full) }
+                    )
+                    streamProgress.cancel()
+                } catch {
+                    streamProgress.cancel()
+                    throw error
+                }
                 
                 // Universal SubAgent & Tool Empowerment: parse structured XML/JSON fallback tags if model didn't emit native toolCalls
                 let parsedExtra = parseUniversalFallbackToolCalls(
@@ -468,7 +494,10 @@ public final class SubAgentHarness: ObservableObject {
                 let result = (text: parsedExtra.cleanedText, toolCalls: combinedToolCalls)
                 
                 finalSummary = result.text
-                let turnTokens = (result.text.count / 4) + 200
+                let toolCallTokens = result.toolCalls.isEmpty
+                    ? 0
+                    : optimizer.estimateTokens(AIStructuredTurnCodec.encodeAssistantTurn(text: "", toolCalls: result.toolCalls))
+                let turnTokens = optimizer.estimateTokens(result.text) + toolCallTokens
                 accumulatedTokens += turnTokens
                 if let idx = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
                     activeSubagents[idx].tokensUsed += turnTokens
@@ -503,10 +532,13 @@ public final class SubAgentHarness: ObservableObject {
                     }
                     if recoveryAttempts < 3, candidate?.directive.action != "blocked" {
                         recoveryAttempts += 1
-                        history.append([
-                            ("_role", "user"),
-                            ("text", candidate?.directive.suggestedPrompt ?? "No verifiable completion evidence was produced. Execute the missing scoped action now; do not return another progress-only response.")
-                        ])
+                        if hasAnswer {
+                            history.append((role: "assistant", content: result.text))
+                        }
+                        Self.appendUserNote(
+                            candidate?.directive.suggestedPrompt ?? "No verifiable completion evidence was produced. Execute the missing scoped action now; do not return another progress-only response.",
+                            to: &history
+                        )
                         continue
                     }
                     updateSubagentState(
@@ -518,111 +550,140 @@ public final class SubAgentHarness: ObservableObject {
                     return
                 }
                 
-                // Execute tools in this turn and record a single assistant + user turn pair
-                var calledToolsSummary: [String] = []
-                var turnToolOutputs: [String] = []
+                // Native structured turns: one assistant tool_use turn + one tool_result turn (call ids preserved).
+                let calls = AgentStreamTurn.normalized(result.toolCalls)
+                history.append((role: "assistant", content: AIStructuredTurnCodec.encodeAssistantTurn(text: result.text, toolCalls: calls)))
+
                 var kernelSuggestions: [String] = []
-                
-                for toolCall in result.toolCalls {
-                    if Task.isCancelled { break }
-                    
-                    let toolName = toolCall.name
-                    updateSubagentState(instanceId: instanceId, state: .running, detail: "Running \(toolName)...", currentTool: toolName)
-                    
-                    do {
-                        guard permittedTools.contains(toolName) || universalMetaTools.contains(toolName) else {
-                            throw ToolBoxError.executionFailed("Tool '\(toolName)' is not authorized for this subagent")
+                var toolBudgetExhausted = false
+                // Non-conflicting calls (reads, edits of different files) run concurrently; shell, notebook and other
+                // stateful tools run alone, in order.
+                let records = await ToolCallConcurrency.execute(
+                    calls,
+                    workspaceRoot: executionWorkspace,
+                    isCancelled: { Task.isCancelled },
+                    onStart: { [weak self] _, call in
+                        self?.updateSubagentState(instanceId: instanceId, state: .running, detail: "Running \(call.name)...", currentTool: call.name)
+                    },
+                    run: { call in
+                        let toolName = call.name
+                        do {
+                            guard permittedTools.contains(toolName) || universalMetaTools.contains(toolName) else {
+                                throw ToolBoxError.executionFailed("Tool '\(toolName)' is not authorized for this subagent")
+                            }
+                            try self.verifyFileOwnershipLock(
+                                instanceId: instanceId,
+                                role: definition.role,
+                                ownedPaths: ownedPaths,
+                                toolName: toolName,
+                                arguments: call.arguments
+                            )
+                            guard toolAttempts < maximumToolCalls else {
+                                toolBudgetExhausted = true
+                                return ("Tool-call budget exhausted for this subagent.", false)
+                            }
+                            toolAttempts += 1
+                            let rawOutput = try await AgentExecutionContext.$workspaceRoot.withValue(executionWorkspace) {
+                                try await toolbox.execute(toolName, params: call.arguments)
+                            }
+                            return (TokenOptimizer.shared.compressToolOutput(rawOutput, toolName: toolName, budget: 12_000), true)
+                        } catch {
+                            var detailedError = "❌ \(toolName) error: \(error.localizedDescription)"
+                            // Surgical Auto-Heal Context Injection: if an edit fails, attach target file lines automatically
+                            if ["replace_in_file", "patch_file", "multi_replace_in_file"].contains(Self.normalizeToolName(toolName)),
+                               let relPath = call.arguments["path"] as? String {
+                                let fullPath = relPath.hasPrefix("/") ? relPath : ((executionWorkspace ?? "") as NSString).appendingPathComponent(relPath)
+                                if let content = try? String(contentsOfFile: fullPath, encoding: .utf8) {
+                                    let lines = content.components(separatedBy: "\n")
+                                    let preview = lines.prefix(60).enumerated().map { "\($0.offset + 1): \($0.element)" }.joined(separator: "\n")
+                                    detailedError += "\n[Auto-Heal Context: Top 60 lines of \(relPath) for exact string matching]\n\(preview)"
+                                }
+                            }
+                            return (detailedError, false)
                         }
-                        try verifyFileOwnershipLock(
-                            instanceId: instanceId,
-                            role: definition.role,
-                            ownedPaths: ownedPaths,
-                            toolName: toolName,
-                            arguments: toolCall.arguments
-                        )
-                        guard toolAttempts < maximumToolCalls else {
-                            updateSubagentState(instanceId: instanceId, state: .waitingForInput, detail: "Tool-call budget exhausted")
-                            return
-                        }
-                        toolAttempts += 1
-                        let rawOutput = try await AgentExecutionContext.$workspaceRoot.withValue(executionWorkspace) {
-                            try await toolbox.execute(toolName, params: toolCall.arguments)
-                        }
-                        let toolOutput = TokenOptimizer.shared.compressToolOutput(rawOutput, toolName: toolName, budget: 12_000)
-                        let logEntry = "✓ \(toolName): \(toolOutput.prefix(80))"
+                    }
+                )
+
+                // Evidence, logs and kernel observations in the model's call order (deterministic).
+                var structuredResults: [AIStructuredToolResult] = []
+                for record in records {
+                    let toolName = record.call.name
+                    if record.success {
                         if let idx = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
-                            activeSubagents[idx].logMessages.append(logEntry)
+                            activeSubagents[idx].logMessages.append("✓ \(toolName): \(record.output.prefix(80))")
                         }
-                        evidence.record(name: toolName, arguments: toolCall.arguments, success: true, output: toolOutput)
+                        evidence.record(name: toolName, arguments: record.call.arguments, success: true, output: record.output)
                         if kernelOnline {
                             let response = await AgentKernelClient.shared.observe(
                                 runID: kernelRunID,
                                 kind: "tool_result",
                                 toolName: toolName,
-                                arguments: toolCall.arguments,
+                                arguments: record.call.arguments,
                                 success: true,
-                                output: toolOutput,
+                                output: record.output,
                                 madeProgress: Self.toolMakesProgress(toolName)
                             )
                             if let prompt = response?.directive.suggestedPrompt {
                                 kernelSuggestions.append(prompt)
                             }
                         }
-                        
-                        calledToolsSummary.append("[Called tool: \(toolName)]")
-                        turnToolOutputs.append("✅ \(toolName) output:\n\(toolOutput)")
-                    } catch {
-                        let errEntry = "✗ \(toolName) failed: \(error.localizedDescription)"
+                    } else {
+                        let firstLine = record.output.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? record.output
                         if let idx = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
-                            activeSubagents[idx].logMessages.append(errEntry)
+                            activeSubagents[idx].logMessages.append("✗ \(toolName) failed: \(firstLine.prefix(200))")
                         }
-                        evidence.record(name: toolName, arguments: toolCall.arguments, success: false)
+                        evidence.record(name: toolName, arguments: record.call.arguments, success: false)
                         if kernelOnline {
                             let response = await AgentKernelClient.shared.observe(
                                 runID: kernelRunID,
                                 kind: "tool_result",
                                 toolName: toolName,
-                                arguments: toolCall.arguments,
+                                arguments: record.call.arguments,
                                 success: false,
-                                error: error.localizedDescription,
-                                transient: Self.isTransient(error.localizedDescription)
+                                error: firstLine,
+                                transient: Self.isTransient(firstLine)
                             )
                             if let prompt = response?.directive.suggestedPrompt ?? response?.directive.reason {
                                 kernelSuggestions.append(prompt)
                             }
                         }
-                        var detailedError = "❌ \(toolName) error: \(error.localizedDescription)"
-                        // Surgical Auto-Heal Context Injection: if an edit fails, attach target file lines automatically
-                        if ["replace_in_file", "patch_file", "multi_replace_in_file"].contains(Self.normalizeToolName(toolName)),
-                           let relPath = toolCall.arguments["path"] as? String {
-                            let fullPath = relPath.hasPrefix("/") ? relPath : ((executionWorkspace ?? "") as NSString).appendingPathComponent(relPath)
-                            if let content = try? String(contentsOfFile: fullPath, encoding: .utf8) {
-                                let lines = content.components(separatedBy: "\n")
-                                let preview = lines.prefix(60).enumerated().map { "\($0.offset + 1): \($0.element)" }.joined(separator: "\n")
-                                detailedError += "\n[Auto-Heal Context: Top 60 lines of \(relPath) for exact string matching]\n\(preview)"
-                            }
-                        }
-                        calledToolsSummary.append("[Called tool: \(toolName) (failed)]")
-                        turnToolOutputs.append(detailedError)
                     }
+                    structuredResults.append(AIStructuredToolResult(
+                        toolCallId: record.call.id,
+                        name: toolName,
+                        output: record.output,
+                        success: record.success
+                    ))
                 }
-                
-                let assistantTurnText = result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? calledToolsSummary.joined(separator: "\n")
-                    : result.text + "\n" + calledToolsSummary.joined(separator: "\n")
-                history.append([("_role", "assistant"), ("text", assistantTurnText)])
-                
-                var combinedUserFeedback = turnToolOutputs.joined(separator: "\n\n---\n\n")
+                let resultTokens = records.reduce(0) { $0 + optimizer.estimateTokens($1.output) }
+                accumulatedTokens += resultTokens
+                if let idx = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
+                    activeSubagents[idx].tokensUsed += resultTokens
+                }
+                if Task.isCancelled { continue }
+                if toolBudgetExhausted {
+                    updateSubagentState(instanceId: instanceId, state: .waitingForInput, detail: "Tool-call budget exhausted")
+                    return
+                }
+
+                var directives: [String] = []
                 if let lastKernelNote = kernelSuggestions.last {
-                    combinedUserFeedback += "\n\n[Kernel]: \(lastKernelNote)"
+                    directives.append("[Kernel]: \(lastKernelNote)")
                 }
-                history.append([("_role", "user"), ("text", combinedUserFeedback)])
-                
-                // Preserve history[0] (the original taskPrompt) and keep recent turn pairs intact
-                if history.count > 25, let firstPrompt = history.first {
-                    let recent = Array(history.suffix(22))
-                    history = [firstPrompt] + recent
+                switch stallGuard.record(calls: calls, results: records.map { (name: $0.call.name, output: $0.output, success: $0.success) }) {
+                case .ok:
+                    break
+                case .warn(let warning):
+                    directives.append(warning)
+                case .stop(let reason):
+                    updateSubagentState(instanceId: instanceId, state: .waitingForInput, detail: reason)
+                    emitEvent(.errored, instanceId: instanceId, role: definition.role, typeName: definition.name, detail: reason)
+                    return
                 }
+                history.append((role: "user", content: AIStructuredTurnCodec.encodeToolResultsTurn(
+                    results: structuredResults,
+                    directive: directives.joined(separator: "\n\n")
+                )))
             } catch {
                 if Task.isCancelled {
                     updateSubagentState(instanceId: instanceId, state: .killed, detail: "Task cancelled")
@@ -1002,6 +1063,7 @@ public final class SubAgentHarness: ObservableObject {
     }
     
     /// Executes a single model turn with automatic multi-provider failover strictly within the active auth mode (never crosses Subscription <-> BYOK).
+    /// Kept for callers that build `_role`/`text` message lists (CEO planning, ACP server); streams like the loop below.
     func dispatchModelTurnWithFailover(
         messages: [[(String, Any)]],
         systemPrompt: String?,
@@ -1010,6 +1072,22 @@ public final class SubAgentHarness: ObservableObject {
         tools: [[String: Any]]? = nil,
         instanceId: String? = nil
     ) async throws -> (text: String, toolCalls: [AIToolCall]) {
+        let history: [(role: String, content: String)] = messages.compactMap { msg in
+            let role = msg.first(where: { $0.0 == "_role" })?.1 as? String ?? "user"
+            let content = msg.first(where: { $0.0 == "text" })?.1 as? String ?? ""
+            return content.isEmpty ? nil : (role: role, content: content)
+        }
+        return try await dispatchModelTurnWithFailover(
+            history: history,
+            systemPrompt: systemPrompt,
+            endpoint: endpoint,
+            explicitApiKey: explicitApiKey,
+            tools: tools,
+            instanceId: instanceId
+        )
+    }
+
+    private func candidateRoutes(for endpoint: AgentModelEndpoint, explicitApiKey: String?) -> [ResolvedAgentRoute] {
         let primaryRoute = resolveExecutionRoute(for: endpoint, explicitApiKey: explicitApiKey)
         var candidateRoutes: [ResolvedAgentRoute] = [primaryRoute]
         
@@ -1043,12 +1121,62 @@ public final class SubAgentHarness: ObservableObject {
             }
         }
         
+        return candidateRoutes
+    }
+
+    /// A route can use the streaming transport when it does not need a key mode other than the global one
+    /// (`AIClient.sendMessage` reads the global mode). Cross-auth routes keep the per-call override via `sendSync`.
+    private func routeSupportsStreaming(_ route: ResolvedAgentRoute) -> Bool {
+        guard let override = route.keyModeOverride else { return true }
+        return override == (UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct")
+    }
+
+    /// One model turn over structured history (native tool_use / tool_result turns), streamed through AIClient with
+    /// failover inside the active auth mode. `onToken` receives the accumulated text of the streaming route.
+    func dispatchModelTurnWithFailover(
+        history: [(role: String, content: String)],
+        systemPrompt: String?,
+        endpoint: AgentModelEndpoint,
+        explicitApiKey: String? = nil,
+        tools: [[String: Any]]? = nil,
+        instanceId: String? = nil,
+        onToken: ((String) -> Void)? = nil
+    ) async throws -> (text: String, toolCalls: [AIToolCall]) {
+        let routes = candidateRoutes(for: endpoint, explicitApiKey: explicitApiKey)
+        let streamKey = "subagent-\(instanceId ?? UUID().uuidString)"
+        let hasTools = !(tools?.isEmpty ?? true)
         var lastError: Error?
-        for (idx, route) in candidateRoutes.enumerated() {
+        for (idx, route) in routes.enumerated() {
+            if Task.isCancelled { throw CancellationError() }
             do {
                 if idx > 0, let instanceId, let subIdx = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
                     activeSubagents[subIdx].endpointBadge = route.badgeLabel
                     activeSubagents[subIdx].logMessages.append("⚡ Auto-Failover switched route to [\(route.badgeLabel)]")
+                }
+                if routeSupportsStreaming(route) {
+                    let endsWithUser = history.last?.role == "user"
+                    let prompt = endsWithUser ? (history.last?.content ?? "") : "Continue with the task."
+                    let prior = endsWithUser ? Array(history.dropLast()) : history
+                    let outcome = await AgentStreamTurn.run(
+                        prompt: prompt.isEmpty ? "Continue with the task." : prompt,
+                        systemPrompt: systemPrompt,
+                        history: prior,
+                        provider: route.provider,
+                        model: route.model,
+                        apiKey: route.apiKey,
+                        tools: hasTools ? tools : nil,
+                        streamKey: streamKey,
+                        onToken: { _, full in onToken?(full) }
+                    )
+                    if Task.isCancelled { throw CancellationError() }
+                    if let error = outcome.error {
+                        throw NSError(domain: "SubAgentHarness", code: -1, userInfo: [NSLocalizedDescriptionKey: error])
+                    }
+                    return (text: outcome.text, toolCalls: outcome.toolCalls)
+                }
+                let messages: [[(String, Any)]] = history.map { turn in
+                    let bridged = AIClient.textBridgeTurn(role: turn.role, content: turn.content, hasTools: hasTools)
+                    return [("_role", bridged.role), ("text", bridged.text)]
                 }
                 return try await AIClient.shared.sendSync(
                     messages: messages,
@@ -1060,11 +1188,27 @@ public final class SubAgentHarness: ObservableObject {
                     keyModeOverride: route.keyModeOverride
                 )
             } catch {
+                if error is CancellationError { throw error }
                 lastError = error
                 log("[FAILOVER] Route [\(route.badgeLabel)] failed (\(error.localizedDescription.prefix(60))). Trying next backup route...")
             }
         }
         throw lastError ?? NSError(domain: "SubAgentHarness", code: -1, userInfo: [NSLocalizedDescriptionKey: "All candidate model endpoints failed."])
+    }
+
+    /// Adds a user note without breaking user/assistant alternation: folded into a trailing tool-result turn's
+    /// directive or appended to a trailing user turn.
+    private static func appendUserNote(_ note: String, to history: inout [(role: String, content: String)]) {
+        guard let last = history.last, last.role == "user" else {
+            history.append((role: "user", content: note))
+            return
+        }
+        if case .toolResults(let results, let directive)? = AIStructuredTurnCodec.decode(last.content) {
+            let merged = directive.isEmpty ? note : directive + "\n\n" + note
+            history[history.count - 1] = (role: "user", content: AIStructuredTurnCodec.encodeToolResultsTurn(results: results, directive: merged))
+        } else {
+            history[history.count - 1] = (role: "user", content: last.content + "\n\n" + note)
+        }
     }
     
     // MARK: - Universal XML / ReAct Fallback Tool & Delegation Parser (Empowers Non-SubAgent Models)
@@ -1685,6 +1829,52 @@ public final class SubAgentHarness: ObservableObject {
         return nil
     }
 
+    /// An ACP-speaking launch for `type`, or nil when only the vendor headless CLI is installed.
+    /// 1) a registered, enabled ACP config of this type (user-chosen adapter/flags and permission mode);
+    /// 2) an installed ACP adapter binary, or the CLI's own ACP flag when its `--help` documents it.
+    private static func realACPConfig(for type: ACPAgentType) async -> ACPAgentConfig? {
+        let registered = ACPHostService.shared.registeredConfigs
+        if let match = registered.first(where: {
+            $0.type == type && $0.isEnabled
+                && ACPAgentDetection.isACP(command: $0.command, arguments: $0.arguments)
+                && ACPHostService.resolveExecutablePath($0.command) != nil
+        }) {
+            var config = ACPAgentConfig.defaultConfig(for: type, command: match.command)
+            config.name = match.name
+            config.arguments = match.arguments
+            config.environment = match.environment
+            config.permissionMode = match.permissionMode
+            return config
+        }
+        // Adapter names / ACP entry points published by each agent (Zed ACP adapters, `--experimental-acp`, `acp`).
+        let candidates: [(command: String, arguments: [String], probeFlag: String?)]
+        switch type {
+        case .claudeCode: candidates = [("claude-code-acp", [], nil), ("claude-agent-acp", [], nil)]
+        case .codexEngine: candidates = [("codex-acp", [], nil)]
+        case .geminiCLI: candidates = [("gemini", ["--experimental-acp"], "--experimental-acp")]
+        case .qwenCode: candidates = [("qwen", ["--experimental-acp"], "--experimental-acp")]
+        case .openCode: candidates = [("opencode", ["acp"], "acp")]
+        case .goose: candidates = [("goose", ["acp"], nil)]
+        default: candidates = []
+        }
+        // Sub-agent edits go through the same approval policy as native tools unless the user chose otherwise.
+        let permission = registered.first(where: { $0.type == type })?.permissionMode ?? .autoApproveReads
+        for candidate in candidates {
+            guard let path = ACPHostService.resolveExecutablePath(candidate.command) else { continue }
+            if let flag = candidate.probeFlag {
+                // Await the (cached, time-capped, off-main) `--help` probe so the first sub-agent gets the same
+                // decision as later ones instead of falling back to the headless full-auto CLI on a cold cache.
+                let supported = await ACPCLICapabilities.probeHelpMentions(path, flag: flag)
+                guard supported else { continue }
+            }
+            var config = ACPAgentConfig.defaultConfig(for: type, command: path)
+            config.arguments = candidate.arguments
+            config.permissionMode = permission
+            return config
+        }
+        return nil
+    }
+
     private func executeACPCLISubagentIfAvailable(
         instanceId: String,
         definition: SubAgentDefinition,
@@ -1693,22 +1883,38 @@ public final class SubAgentHarness: ObservableObject {
         endpoint: AgentModelEndpoint,
         executionWorkspace: String?
     ) async -> (completed: Bool, summary: String, mutated: Bool, engineName: String) {
-        guard let acpType = Self.mapEndpointToACPType(provider: endpoint.provider, model: endpoint.model),
-              let binaryPath = ACPHostService.resolveAgentBinary(for: acpType) else {
+        guard let acpType = Self.mapEndpointToACPType(provider: endpoint.provider, model: endpoint.model) else {
+            return (false, "", false, "")
+        }
+        let realACP = await Self.realACPConfig(for: acpType)
+        let headlessBinary = ACPHostService.resolveAgentBinary(for: acpType)
+        guard realACP != nil || headlessBinary != nil else {
             return (false, "", false, "")
         }
 
         let ws = executionWorkspace ?? AgentToolBox.shared.effectiveWorkspaceRoot ?? FileManager.default.currentDirectoryPath
-        var config = ACPAgentConfig.defaultConfig(for: acpType, command: binaryPath)
-        config.permissionMode = .fullAuto
+        // Prefer a genuine ACP session (JSON-RPC initialize → session/new → session/prompt, permissions answered via
+        // MicroCode's approval flow). The vendor headless CLI stays as the fallback when no ACP adapter exists.
+        let config: ACPAgentConfig
+        let binaryPath = headlessBinary ?? ""
+        if let acpConfig = realACP {
+            config = acpConfig
+        } else {
+            var headless = ACPAgentConfig.defaultConfig(for: acpType, command: binaryPath)
+            headless.permissionMode = .fullAuto
+            config = headless
+        }
 
         let acpSession = ACPAgentSession(config: config)
-        let badge = "\(acpType.displayName) • ACP"
+        let isRealACP = acpSession.isStandardACPProtocol
+        let badge = "\(acpType.displayName) • \(isRealACP ? "ACP" : "CLI")"
         if let idx = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
             activeSubagents[idx].endpointBadge = badge
-            activeSubagents[idx].logMessages.append("⚡ Spawning external ACP CLI harness: \(acpType.displayName) (\(binaryPath))")
+            activeSubagents[idx].logMessages.append(isRealACP
+                ? "⚡ Starting ACP session: \(acpType.displayName) (\(([config.command] + config.arguments).joined(separator: " ")))"
+                : "⚡ No ACP adapter found; spawning headless CLI: \(acpType.displayName) (\(binaryPath))")
         }
-        updateSubagentState(instanceId: instanceId, state: .running, detail: "Running \(acpType.displayName) CLI...")
+        updateSubagentState(instanceId: instanceId, state: .running, detail: "Running \(acpType.displayName) \(isRealACP ? "ACP session" : "CLI")...")
 
         let fullDirective = """
         [Role: \(definition.role)]
@@ -1738,8 +1944,8 @@ public final class SubAgentHarness: ObservableObject {
         var observedMutation = false
         var hadFatalError = false
 
-        await withTaskCancellationHandler {
-            for await event in stream {
+        func consumeTurn(_ turnStream: AsyncStream<ACPStreamEvent>) async {
+            for await event in turnStream {
                 if Task.isCancelled {
                     acpSession.stop()
                     break
@@ -1747,7 +1953,7 @@ public final class SubAgentHarness: ObservableObject {
                 switch event {
                 case .text(let chunk):
                     collectedText += chunk
-                    let approxTokens = max(1, chunk.count / 4)
+                    let approxTokens = TokenOptimizer.shared.estimateTokens(chunk)
                     if let idx = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
                         activeSubagents[idx].tokensUsed += approxTokens
                     }
@@ -1790,9 +1996,27 @@ public final class SubAgentHarness: ObservableObject {
                     if let idx = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
                         activeSubagents[idx].logMessages.append("⚠️ [\(acpType.displayName)] \(errMsg.prefix(160))")
                     }
-                case .progress, .systemInfo, .sessionInit:
+                default:
                     break
                 }
+            }
+        }
+
+        await withTaskCancellationHandler {
+            await consumeTurn(stream)
+            // A real ACP session is persistent: team/CEO messages that arrived meanwhile continue the same session.
+            var followUps = 0
+            while isRealACP, followUps < 3, !Task.isCancelled, !hadFatalError,
+                  let inbox = subagentInboxes[instanceId], !inbox.isEmpty {
+                subagentInboxes[instanceId]?.removeAll()
+                followUps += 1
+                let nextStream = acpSession.eventStream
+                acpSession.start(
+                    task: inbox.map { "[Incoming Team/CEO Directive]: \($0)" }.joined(separator: "\n\n"),
+                    workspacePath: ws,
+                    model: modelArg
+                )
+                await consumeTurn(nextStream)
             }
         } onCancel: {
             Task { @MainActor in acpSession.stop() }

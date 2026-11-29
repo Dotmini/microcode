@@ -4809,8 +4809,10 @@ final class AIClient: ObservableObject {
 
         var messages: [[String: Any]] = []
         if !effectiveSystemPrompt.isEmpty { messages.append(["role": "system", "content": effectiveSystemPrompt]) }
-        
+
         var activeAssistantToolCallIds: Set<String> = []
+        // Indices of user messages built from structured tool results (never the target for per-turn context).
+        var openAIToolResultMessageIndices: Set<Int> = []
         func appendOpenAITurn(role: String, content: String) {
             let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
@@ -4839,6 +4841,7 @@ final class AIClient: ObservableObject {
                         let combined = [xmlResults, directive].filter { !$0.isEmpty }.joined(separator: "\n\n")
                         if !combined.isEmpty {
                             messages.append(["role": "user", "content": combined])
+                            openAIToolResultMessageIndices.insert(messages.count - 1)
                         }
                     }
                     return
@@ -4884,6 +4887,7 @@ final class AIClient: ObservableObject {
                     let combinedDirective = (unmatchedOutputs + (directive.isEmpty ? [] : [directive])).joined(separator: "\n\n")
                     if !combinedDirective.isEmpty {
                         messages.append(["role": "user", "content": combinedDirective])
+                        openAIToolResultMessageIndices.insert(messages.count - 1)
                     }
                 }
             } else {
@@ -4967,7 +4971,37 @@ final class AIClient: ObservableObject {
             let contentArray: [[String: Any]] = [["type": "text", "text": textLead]] + visionImageParts
             messages.append(["role": "user", "content": contentArray])
         }
-        
+
+        // Per-turn context (after AISystemPromptLayout.dynamicBoundary) rides on the latest plain user message, so
+        // the system message and every earlier message stay byte-identical across user turns (automatic prefix
+        // caching on OpenAI / DeepSeek / local KV caches). Without a plain user message it stays in `system`.
+        let promptLayout = AISystemPromptLayout.split(systemPrompt ?? "")
+        if !promptLayout.dynamic.isEmpty,
+           !promptLayout.stable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           (messages.first?["role"] as? String) == "system",
+           let ctxIdx = messages.indices.last(where: { idx in
+               (messages[idx]["role"] as? String) == "user" && !openAIToolResultMessageIndices.contains(idx)
+           }) {
+            let ctxBlock = AISystemPromptLayout.turnContextBlock(promptLayout.dynamic)
+            var relocated = false
+            if let text = messages[ctxIdx]["content"] as? String {
+                messages[ctxIdx]["content"] = ctxBlock + "\n\n" + text
+                relocated = true
+            } else if var parts = messages[ctxIdx]["content"] as? [[String: Any]] {
+                parts.insert(["type": "text", "text": ctxBlock], at: 0)
+                messages[ctxIdx]["content"] = parts
+                relocated = true
+            }
+            if relocated {
+                var stableSystem = promptLayout.stable
+                if useXMLToolBridge, let tools = tools, !tools.isEmpty {
+                    let xmlToolBlock = Self.buildAiPassToolSystemInstruction(tools)
+                    stableSystem = stableSystem.isEmpty ? xmlToolBlock : (stableSystem + "\n\n" + xmlToolBlock)
+                }
+                messages[0]["content"] = stableSystem
+            }
+        }
+
         let effectiveModel = normalizeModelName(model, provider: StreamableAIProvider.detect(from: model, baseURL: baseURL), baseURL: baseURL)
         let lowerEffective = effectiveModel.lowercased()
         let isOpenAIReasoning = lowerEffective.hasPrefix("o1") || lowerEffective.hasPrefix("o3") || lowerEffective.hasPrefix("o4")
@@ -5002,6 +5036,15 @@ final class AIClient: ObservableObject {
         // Enable usage reporting in stream responses (omit on strict schema endpoints)
         if !baseURL.contains("perplexity.ai") && !baseURL.contains("mistral.ai") && !baseURL.contains("cerebras.ai") && !baseURL.contains("minimax.io") {
             body["stream_options"] = ["include_usage": true]
+        }
+
+        // OpenAI prompt caching: a stable per-conversation routing key keeps consecutive turns on the same cache
+        // shard. Only api.openai.com accepts the field; strict OpenAI-compatible gateways would reject it.
+        if customEndpointURL == nil, baseURL.contains("api.openai.com") {
+            let cacheSeed = AgentExecutionContext.chatId
+                ?? AgentExecutionContext.workspaceRoot
+                ?? String(promptLayout.stable.prefix(2_000))
+            body["prompt_cache_key"] = AISystemPromptLayout.promptCacheKey(seed: cacheSeed)
         }
         
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
@@ -5521,7 +5564,9 @@ final class AIClient: ObservableObject {
         
         var allMessages: [[String: Any]] = []
         var activeAnthropicToolUseIds: Set<String> = []
-        
+        // Indices of user messages built from structured tool results (never the target for per-turn context).
+        var anthropicToolResultMessageIndices: Set<Int> = []
+
         func appendAnthropicBlocks(role: String, blocks: [[String: Any]]) {
             guard !blocks.isEmpty else { return }
             if let last = allMessages.last, (last["role"] as? String) == role {
@@ -5582,6 +5627,9 @@ final class AIClient: ObservableObject {
                         blocks.append(["type": "text", "text": directive])
                     }
                     appendAnthropicBlocks(role: "user", blocks: blocks)
+                    if !blocks.isEmpty {
+                        anthropicToolResultMessageIndices.insert(allMessages.count - 1)
+                    }
                 }
             } else {
                 activeAnthropicToolUseIds.removeAll()
@@ -5596,8 +5644,9 @@ final class AIClient: ObservableObject {
         }
         if allMessages.first?["role"] as? String == "assistant" {
             allMessages.insert(["role": "user", "content": [["type": "text", "text": "Please begin."]]], at: 0)
+            anthropicToolResultMessageIndices = Set(anthropicToolResultMessageIndices.map { $0 + 1 })
         }
-        
+
         var messageContent: [[String: Any]] = []
         let isVision = isVisionCapableModel(model)
         var anthropicBinaryBytesUsed = 0
@@ -5687,7 +5736,24 @@ final class AIClient: ObservableObject {
             }
             appendAnthropicTurn(role: "user", content: safePrompt)
         }
-        
+
+        // Per-turn context (after AISystemPromptLayout.dynamicBoundary) rides on the latest plain user message, so
+        // tools + system + all earlier messages form a byte-identical, cacheable prefix across user turns. Without
+        // a plain user message (rare: only tool turns left after compaction) it stays in `system` as before.
+        var anthropicSystemPrompt = systemPrompt
+        if let sys = systemPrompt {
+            let layout = AISystemPromptLayout.split(sys)
+            if !layout.dynamic.isEmpty,
+               let ctxIdx = allMessages.indices.last(where: { idx in
+                   (allMessages[idx]["role"] as? String) == "user" && !anthropicToolResultMessageIndices.contains(idx)
+               }),
+               var ctxBlocks = allMessages[ctxIdx]["content"] as? [[String: Any]] {
+                ctxBlocks.insert(["type": "text", "text": AISystemPromptLayout.turnContextBlock(layout.dynamic)], at: 0)
+                allMessages[ctxIdx]["content"] = ctxBlocks
+                anthropicSystemPrompt = layout.stable
+            }
+        }
+
         // Anthropic Multi-Turn Dual-Breakpoint Prompt Caching:
         // Place ephemeral cache breakpoints on BOTH the penultimate user turn (to hit Turn N-1's cache)
         // and the final user turn (to write Turn N's prefix into cache for Turn N+1).
@@ -5710,11 +5776,11 @@ final class AIClient: ObservableObject {
             body["model"] = effectiveModel
         }
         
-        // Anthropic Prompt Caching on the stable system-prompt prefix
-        if let sys = systemPrompt, !sys.isEmpty {
+        // Anthropic Prompt Caching on the stable system prompt (4 breakpoints in all: tools, system, last two user turns)
+        if let sys = anthropicSystemPrompt, !sys.isEmpty {
             body["system"] = AISystemPromptLayout.anthropicSystemBlocks(sys)
         }
-        
+
         // Anthropic Tools with Prompt Caching on last tool
         if let tools = tools, !tools.isEmpty {
             var formattedTools: [[String: Any]] = []
@@ -5732,9 +5798,9 @@ final class AIClient: ObservableObject {
             }
             body["tools"] = formattedTools
         }
-        
+
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
-        
+
         let (bytes, response) = try await (customSession ?? URLSession.shared).bytes(for: request)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1

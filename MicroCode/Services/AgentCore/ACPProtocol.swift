@@ -210,6 +210,10 @@ struct ACPToolCall: Identifiable {
     let id: String
     let name: String               // "Read", "Edit", "Bash", "Write", etc.
     let input: [String: Any]       // Tool arguments
+    /// ACP tool kind (read, edit, delete, move, search, execute, think, fetch, other) when reported.
+    var kind: String? = nil
+    /// File diffs carried in the ACP tool-call `content` (`{"type":"diff", path, oldText, newText}`).
+    var diffs: [ACPToolDiff] = []
     var displaySummary: String {    // Human-readable summary
         switch name.lowercased() {
         case "read", "read_file":
@@ -234,6 +238,8 @@ struct ACPToolResult {
     let content: String
     let isError: Bool
     var toolName: String? = nil
+    /// File diffs reported in an ACP `tool_call_update` (`content[].type == "diff"`).
+    var diffs: [ACPToolDiff] = []
 }
 
 /// Permission request from agent needing user approval
@@ -245,7 +251,7 @@ struct ACPPermissionOption: Hashable {
 }
 
 struct ACPPermissionRequest: Identifiable {
-    let id: String
+    var id: String
     let tool: String               // "Edit", "Bash", "Write"
     let filePath: String?
     let oldContent: String?        // For diff display
@@ -282,6 +288,12 @@ struct ACPSystemInfo {
     var usage: ACPUsage? = nil
     /// Session title reported by the agent (`session_info_update`).
     var sessionTitle: String? = nil
+    /// New current mode id (`current_mode_update`).
+    var modeId: String? = nil
+    /// Slash commands the agent offers (`available_commands_update`).
+    var commands: [ACPAvailableCommand]? = nil
+    /// Full, updated session config options (`config_option_update`).
+    var configOptions: [ACPConfigOption]? = nil
 }
 
 /// ACP `usage_update`: tokens currently in context, context window size, optional cumulative cost.
@@ -470,42 +482,67 @@ enum ACPAgentDetection {
 }
 
 /// Feature detection for headless agent CLIs (flags differ between installed versions).
+/// Probes run OFF the main thread (bounded, fully drained, process-group killed on timeout) and are cached
+/// per binary path, so older CLI versions never receive a flag they would reject.
 enum ACPCLICapabilities {
     private final class HelpCache: @unchecked Sendable {
         let lock = NSLock()
         var helpText: [String: String] = [:]
+        var inFlight: Set<String> = []
     }
     private static let cache = HelpCache()
 
-    /// True when `<executable> --help` documents `flag`. Cached per binary path, so older CLI versions
-    /// never receive a flag they would reject. Bounded to 3 s; a failed probe counts as "unsupported".
+    static func cachedHelpText(_ executable: String) -> String? {
+        cache.lock.lock(); defer { cache.lock.unlock() }
+        return cache.helpText[executable]
+    }
+
+    /// `<executable> --help` (stdout + stderr). Bounded to 8 s; a failed probe yields "" (= nothing supported).
+    static func helpText(_ executable: String) async -> String {
+        if let cached = cachedHelpText(executable) { return cached }
+        let result = await ACPProcessRunner.run(
+            executable: executable,
+            arguments: ["--help"],
+            environment: ACPToolEnvironment.environment(forExecutable: executable),
+            timeout: 8
+        )
+        let text = result.timedOut ? "" : result.stdout + "\n" + result.stderr
+        store(text, for: executable)
+        return text
+    }
+
+    private static func store(_ text: String, for executable: String) {
+        cache.lock.lock()
+        cache.helpText[executable] = text
+        cache.inFlight.remove(executable)
+        cache.lock.unlock()
+    }
+
+    /// Async probe: true when `<executable> --help` documents `flag`.
+    static func probeHelpMentions(_ executable: String, flag: String) async -> Bool {
+        await helpText(executable).contains(flag)
+    }
+
+    /// Synchronous variant kept for existing callers. It NEVER blocks: it answers from the cache, and an
+    /// unprobed binary counts as "unsupported" while a background probe fills the cache for the next call.
     static func helpMentions(_ executable: String, flag: String) -> Bool {
         cache.lock.lock()
         let cached = cache.helpText[executable]
+        let shouldProbe = cached == nil && !cache.inFlight.contains(executable)
+        if shouldProbe { cache.inFlight.insert(executable) }
         cache.lock.unlock()
         if let cached { return cached.contains(flag) }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["--help"]
-        process.standardInput = FileHandle.nullDevice
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        var output = ""
-        do {
-            try process.run()
-            let deadline = Date().addingTimeInterval(3)
-            while process.isRunning && Date() < deadline { usleep(20_000) }
-            if process.isRunning { process.terminate(); process.waitUntilExit() }
-            output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        } catch {
-            output = ""
+        if shouldProbe {
+            Task.detached(priority: .utility) { _ = await helpText(executable) }
         }
+        return false
+    }
+
+    /// Forget cached probes (e.g. after the user installed or upgraded a CLI).
+    static func invalidate() {
         cache.lock.lock()
-        cache.helpText[executable] = output
+        cache.helpText.removeAll()
         cache.lock.unlock()
-        return output.contains(flag)
     }
 }
 
@@ -650,6 +687,40 @@ struct ACPStandardJsonRpcParser {
         ["jsonrpc": "2.0", "id": id, "method": "session/close", "params": ["sessionId": sessionId]]
     }
 
+    /// `session/set_model` (unstable `models` capability): switch the live session's model.
+    static func buildSessionSetModelRequest(id: Int, sessionId: String, modelId: String) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "method": "session/set_model", "params": ["sessionId": sessionId, "modelId": modelId]]
+    }
+
+    /// `session/set_mode`: switch the live session's mode (one of `modes.availableModes`).
+    static func buildSessionSetModeRequest(id: Int, sessionId: String, modeId: String) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "method": "session/set_mode", "params": ["sessionId": sessionId, "modeId": modeId]]
+    }
+
+    /// `session/set_config_option`: set one session config option (e.g. the option with category "model").
+    static func buildSessionSetConfigOptionRequest(id: Int, sessionId: String, configId: String, value: String) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+         "params": ["sessionId": sessionId, "configId": configId, "value": value]]
+    }
+
+    /// Text and diffs from an ACP tool-call `content` array (`content`, `diff`, `terminal` items).
+    static func parseToolCallContent(_ value: Any?) -> (text: String, diffs: [ACPToolDiff]) {
+        guard let items = value as? [[String: Any]] else { return ("", []) }
+        var text = ""
+        var diffs: [ACPToolDiff] = []
+        for item in items {
+            let type = item["type"] as? String ?? ""
+            if type == "diff", let path = item["path"] as? String {
+                diffs.append(ACPToolDiff(path: path, oldText: item["oldText"] as? String, newText: item["newText"] as? String ?? ""))
+            } else if let inner = item["content"] as? [String: Any], let t = inner["text"] as? String {
+                text += t
+            } else if let t = item["text"] as? String {
+                text += t
+            }
+        }
+        return (text, diffs)
+    }
+
     /// `session/request_permission` reply when no option can be selected (or the turn was cancelled).
     static func buildPermissionCancelledResponse(requestId: Any) -> [String: Any] {
         ["jsonrpc": "2.0", "id": requestId, "result": ["outcome": ["outcome": "cancelled"]]]
@@ -699,29 +770,32 @@ struct ACPStandardJsonRpcParser {
                     let tcId = update["toolCallId"] as? String ?? update["id"] as? String ?? UUID().uuidString
                     let title = update["title"] as? String ?? update["name"] as? String ?? "tool"
                     let rawInput = update["rawInput"] as? [String: Any] ?? update["input"] as? [String: Any] ?? [:]
-                    return [.toolCall(ACPToolCall(id: tcId, name: title, input: rawInput))]
+                    let content = parseToolCallContent(update["content"])
+                    return [.toolCall(ACPToolCall(id: tcId, name: title, input: rawInput,
+                                                  kind: update["kind"] as? String, diffs: content.diffs))]
                 case "tool_call_update":
                     let tcId = update["toolCallId"] as? String ?? update["id"] as? String ?? UUID().uuidString
                     let status = update["status"] as? String ?? ""
                     let isError = (status == "failed" || status == "error")
                     var textOut = ""
-                    if let contentArr = update["content"] as? [[String: Any]] {
-                        for item in contentArr {
-                            if let inner = item["content"] as? [String: Any], let t = inner["text"] as? String {
-                                textOut += t
-                            } else if let t = item["text"] as? String {
-                                textOut += t
-                            }
-                        }
+                    var diffs: [ACPToolDiff] = []
+                    if update["content"] is [[String: Any]] {
+                        let parsed = parseToolCallContent(update["content"])
+                        textOut = parsed.text
+                        diffs = parsed.diffs
                     } else if let rawOutput = update["rawOutput"] as? String {
                         textOut = rawOutput
                     }
-                    if !textOut.isEmpty || status == "completed" || isError {
+                    if textOut.isEmpty, !diffs.isEmpty {
+                        textOut = diffs.map(\.summary).joined(separator: "\n")
+                    }
+                    if !textOut.isEmpty || !diffs.isEmpty || status == "completed" || isError {
                         return [.toolResult(ACPToolResult(
                             toolCallId: tcId,
                             content: textOut.isEmpty ? status : textOut,
                             isError: isError,
-                            toolName: update["title"] as? String
+                            toolName: update["title"] as? String,
+                            diffs: diffs
                         ))]
                     }
                 case "usage_update":
@@ -741,6 +815,21 @@ struct ACPStandardJsonRpcParser {
                     if let title = update["title"] as? String, !title.isEmpty {
                         return [.systemInfo(ACPSystemInfo(message: "Session: \(title)", subtype: "session_info_update", sessionTitle: title))]
                     }
+                case "user_message_chunk":
+                    // Replayed user turns (session/load). Never surface them as agent output.
+                    if let content = update["content"] as? [String: Any], let text = content["text"] as? String, !text.isEmpty {
+                        return [.systemInfo(ACPSystemInfo(message: text, subtype: "user_message_chunk"))]
+                    }
+                case "current_mode_update":
+                    if let modeId = update["currentModeId"] as? String ?? update["modeId"] as? String {
+                        return [.systemInfo(ACPSystemInfo(message: "Mode: \(modeId)", subtype: "current_mode_update", modeId: modeId))]
+                    }
+                case "available_commands_update":
+                    let commands = ACPSessionSetup.parseCommands(update["availableCommands"])
+                    return [.systemInfo(ACPSystemInfo(message: "\(commands.count) agent commands available", subtype: "available_commands_update", commands: commands))]
+                case "config_option_update":
+                    let options = ACPSessionSetup.parseConfigOptions(update["configOptions"])
+                    return [.systemInfo(ACPSystemInfo(message: "Session options updated", subtype: "config_option_update", configOptions: options))]
                 case "plan":
                     if let entries = update["entries"] as? [[String: Any]], !entries.isEmpty {
                         let summary = entries.compactMap { $0["content"] as? String }.joined(separator: " → ")
@@ -765,6 +854,7 @@ struct ACPStandardJsonRpcParser {
                     ?? rawInput["path"] as? String
                     ?? rawInput["file_path"] as? String
                 let cmd = rawInput["command"] as? String
+                let permissionDiff = parseToolCallContent(toolCall["content"]).diffs.first
                 let offered = (params["options"] as? [[String: Any]] ?? []).compactMap { opt -> ACPPermissionOption? in
                     guard let optionId = opt["optionId"] as? String else { return nil }
                     return ACPPermissionOption(
@@ -776,9 +866,9 @@ struct ACPStandardJsonRpcParser {
                 return [.permissionRequest(ACPPermissionRequest(
                     id: reqIdStr,
                     tool: title,
-                    filePath: path,
-                    oldContent: rawInput["old_string"] as? String,
-                    newContent: rawInput["new_string"] as? String ?? rawInput["content"] as? String,
+                    filePath: path ?? permissionDiff?.path,
+                    oldContent: rawInput["old_string"] as? String ?? permissionDiff?.oldText,
+                    newContent: rawInput["new_string"] as? String ?? rawInput["content"] as? String ?? permissionDiff?.newText,
                     command: cmd,
                     description: title,
                     kind: toolCall["kind"] as? String,
@@ -1500,3 +1590,892 @@ struct GeminiCLIStreamParser {
         }
     }
 }
+
+// MARK: - ACP Session Configuration (models / modes / configOptions / commands)
+
+/// A file diff in ACP tool-call content (`{"type":"diff","path","oldText","newText"}`).
+struct ACPToolDiff: Hashable {
+    let path: String
+    let oldText: String?
+    let newText: String
+
+    var summary: String {
+        let newLines = newText.isEmpty ? 0 : newText.components(separatedBy: "\n").count
+        guard let oldText else { return "Created \(path) (\(newLines) lines)" }
+        let oldLines = oldText.isEmpty ? 0 : oldText.components(separatedBy: "\n").count
+        return "Edited \(path) (\(oldLines) → \(newLines) lines)"
+    }
+}
+
+/// One entry of `models.availableModels` (or of a model-category config option).
+struct ACPSessionModel: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let description: String?
+}
+
+/// One entry of `modes.availableModes`.
+struct ACPSessionMode: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let description: String?
+}
+
+/// One selectable value of a session config option.
+struct ACPConfigOptionChoice: Hashable {
+    let value: String
+    let name: String
+    let description: String?
+    let group: String?
+}
+
+/// A session config option (`configOptions[]`): e.g. category "model", "mode", "thought_level".
+struct ACPConfigOption: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let description: String?
+    let category: String?
+    let type: String
+    let currentValue: String?
+    let options: [ACPConfigOptionChoice]
+
+    var isModelSelector: Bool { category?.lowercased() == "model" || (category == nil && id.lowercased() == "model") }
+    var isModeSelector: Bool { category?.lowercased() == "mode" }
+}
+
+/// A slash command from `available_commands_update`.
+struct ACPAvailableCommand: Hashable {
+    let name: String
+    let description: String
+    let inputHint: String?
+}
+
+/// Session state an agent returns from `session/new`, `session/load` and `session/resume`.
+/// Tolerates both the (unstable) `models` field and `configOptions` with category "model".
+struct ACPSessionSetup {
+    var models: [ACPSessionModel] = []
+    var currentModelId: String?
+    var hasModelsField = false
+    var modes: [ACPSessionMode] = []
+    var currentModeId: String?
+    var hasModesField = false
+    /// nil when the agent did not send `configOptions` at all.
+    var configOptions: [ACPConfigOption]?
+
+    static func parse(_ result: [String: Any]) -> ACPSessionSetup {
+        var setup = ACPSessionSetup()
+        if let models = result["models"] as? [String: Any] {
+            setup.hasModelsField = true
+            setup.currentModelId = models["currentModelId"] as? String
+            setup.models = (models["availableModels"] as? [[String: Any]] ?? []).compactMap { entry in
+                guard let id = entry["modelId"] as? String ?? entry["id"] as? String, !id.isEmpty else { return nil }
+                return ACPSessionModel(id: id, name: entry["name"] as? String ?? id, description: entry["description"] as? String)
+            }
+        }
+        if let modes = result["modes"] as? [String: Any] {
+            setup.hasModesField = true
+            setup.currentModeId = modes["currentModeId"] as? String
+            setup.modes = (modes["availableModes"] as? [[String: Any]] ?? []).compactMap { entry in
+                guard let id = entry["id"] as? String ?? entry["modeId"] as? String, !id.isEmpty else { return nil }
+                return ACPSessionMode(id: id, name: entry["name"] as? String ?? id, description: entry["description"] as? String)
+            }
+        }
+        if result["configOptions"] != nil {
+            setup.configOptions = parseConfigOptions(result["configOptions"])
+        }
+        return setup
+    }
+
+    static func parseConfigOptions(_ value: Any?) -> [ACPConfigOption] {
+        (value as? [[String: Any]] ?? []).compactMap { entry in
+            guard let id = entry["id"] as? String, !id.isEmpty else { return nil }
+            let current: String? = {
+                if let s = entry["currentValue"] as? String { return s }
+                if let b = entry["currentValue"] as? Bool { return b ? "true" : "false" }
+                if let n = entry["currentValue"] as? NSNumber { return n.stringValue }
+                return nil
+            }()
+            var choices: [ACPConfigOptionChoice] = []
+            for option in entry["options"] as? [[String: Any]] ?? [] {
+                if let grouped = option["options"] as? [[String: Any]] {
+                    let group = option["name"] as? String ?? option["group"] as? String
+                    choices += grouped.compactMap { choice(from: $0, group: group) }
+                } else if let single = choice(from: option, group: nil) {
+                    choices.append(single)
+                }
+            }
+            return ACPConfigOption(
+                id: id,
+                name: entry["name"] as? String ?? id,
+                description: entry["description"] as? String,
+                category: entry["category"] as? String,
+                type: entry["type"] as? String ?? "select",
+                currentValue: current,
+                options: choices
+            )
+        }
+    }
+
+    private static func choice(from entry: [String: Any], group: String?) -> ACPConfigOptionChoice? {
+        guard let value = entry["value"] as? String ?? entry["id"] as? String, !value.isEmpty else { return nil }
+        return ACPConfigOptionChoice(value: value, name: entry["name"] as? String ?? value,
+                                     description: entry["description"] as? String, group: group)
+    }
+
+    static func parseCommands(_ value: Any?) -> [ACPAvailableCommand] {
+        (value as? [[String: Any]] ?? []).compactMap { entry in
+            guard let name = entry["name"] as? String, !name.isEmpty else { return nil }
+            let input = entry["input"] as? [String: Any]
+            return ACPAvailableCommand(name: name, description: entry["description"] as? String ?? "", inputHint: input?["hint"] as? String)
+        }
+    }
+
+    static func modelOption(in options: [ACPConfigOption]) -> ACPConfigOption? {
+        options.first(where: { $0.isModelSelector })
+    }
+}
+
+// MARK: - Tool Environment (PATH for agent CLIs and adapters)
+
+/// PATH handling shared by agent launches and helper probes. GUI apps inherit a minimal PATH, so the
+/// standard developer locations, the user's login-shell PATH (nvm, asdf, volta, …) and the binary's own
+/// directory (so `#!/usr/bin/env node` shims find node) are added.
+enum ACPToolEnvironment {
+    static func standardDirectories() -> [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return [
+            "\(home)/.local/bin",
+            "\(home)/.opencode/bin",
+            "\(home)/.codex/plugins/.plugin-appserver/codex-cli/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "\(home)/.cargo/bin",
+            "\(home)/.bun/bin",
+            "\(home)/.npm-global/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin"
+        ]
+    }
+
+    /// PATH with `extraLeading` first, then standard dirs, the cached login-shell PATH, then `existing`.
+    static func augmentedPATH(existing: String?, extraLeading: [String] = []) -> String {
+        var ordered: [String] = []
+        var seen = Set<String>()
+        func add(_ dir: String) {
+            let trimmed = dir.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+            ordered.append(trimmed)
+        }
+        extraLeading.forEach(add)
+        standardDirectories().forEach(add)
+        ACPLoginShellPATH.cachedDirectories().forEach(add)
+        (existing ?? "").split(separator: ":").map(String.init).forEach(add)
+        return ordered.joined(separator: ":")
+    }
+
+    /// Environment for a short helper run (`--help`, `models`): augmented PATH, no colors, no app tokens.
+    static func environment(forExecutable executable: String?) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "MICROCODE_LOCAL_API_TOKEN")
+        let leading = executable.map { [URL(fileURLWithPath: $0).deletingLastPathComponent().path] } ?? []
+        env["PATH"] = augmentedPATH(existing: env["PATH"], extraLeading: leading)
+        env["NO_COLOR"] = "1"
+        return env
+    }
+}
+
+/// The user's login-shell PATH, resolved once off the main thread (bounded) and cached.
+enum ACPLoginShellPATH {
+    private final class Store: @unchecked Sendable {
+        let lock = NSLock()
+        var directories: [String]?
+    }
+    private static let store = Store()
+
+    static func cachedDirectories() -> [String] {
+        store.lock.lock(); defer { store.lock.unlock() }
+        return store.directories ?? []
+    }
+
+    private static func cachedValue() -> [String]? {
+        store.lock.lock(); defer { store.lock.unlock() }
+        return store.directories
+    }
+
+    private static func save(_ dirs: [String]) {
+        store.lock.lock()
+        store.directories = dirs
+        store.lock.unlock()
+    }
+
+    static func directories() async -> [String] {
+        if let cached = cachedValue() { return cached }
+        let shell = ProcessInfo.processInfo.environment["SHELL"].flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil } ?? "/bin/zsh"
+        let result = await ACPProcessRunner.run(
+            executable: shell,
+            arguments: ["-ilc", "printf '__MC_PATH__%s__MC_END__' \"$PATH\""],
+            timeout: 6
+        )
+        var dirs: [String] = []
+        if let start = result.stdout.range(of: "__MC_PATH__"),
+           let end = result.stdout.range(of: "__MC_END__", range: start.upperBound..<result.stdout.endIndex) {
+            dirs = result.stdout[start.upperBound..<end.lowerBound].split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
+        }
+        // A slow rc file can time the login shell out: don't pin an empty PATH for the app's lifetime, retry next time.
+        if !dirs.isEmpty { save(dirs) }
+        return dirs
+    }
+
+    /// Resolves `name` the way the app resolves CLIs (`ACPHostService.resolveExecutablePath`), then via the login-shell PATH.
+    static func resolve(_ name: String) async -> String? {
+        if let direct = ACPHostService.resolveExecutablePath(name) { return direct }
+        for dir in await directories() {
+            let candidate = (dir as NSString).appendingPathComponent(name)
+            if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
+        }
+        return nil
+    }
+}
+
+// MARK: - ACP Adapter Resolution (prefer real ACP, fall back to headless CLI)
+
+/// How an agent type would run right now: through a real ACP adapter, or through its headless CLI.
+struct ACPAdapterResolution: Equatable {
+    let type: ACPAgentType
+    /// Executable that speaks ACP over stdio; nil when no adapter is available (headless CLI fallback).
+    let executable: String?
+    /// Arguments that put `executable` into ACP mode.
+    let arguments: [String]
+    /// Human-readable adapter, e.g. "claude-code-acp" or "gemini --experimental-acp".
+    let adapterLabel: String
+    /// Exact install / upgrade command to show when the adapter is missing (text only, never run automatically).
+    let installCommand: String?
+    /// True when ACP mode is a flag / subcommand of the agent's own CLI (so the user's extra CLI args apply).
+    let usesAgentBinary: Bool
+
+    var usesACP: Bool { executable != nil }
+}
+
+enum ACPAdapterResolver {
+    private enum Spec {
+        /// A separate adapter binary (e.g. `claude-code-acp`).
+        case dedicated(binaries: [String], install: String)
+        /// The agent CLI's own flag, detected from `--help` (e.g. `gemini --experimental-acp`).
+        case flag(candidates: [String], install: String)
+        /// The agent CLI's own subcommand, detected from `--help` (e.g. `opencode acp`).
+        case subcommand(String, install: String)
+        /// Always ACP (the CLI has no headless prompt mode MicroCode uses), e.g. `goose acp`.
+        case always([String], install: String)
+    }
+
+    private static func spec(for type: ACPAgentType) -> Spec? {
+        switch type {
+        case .claudeCode:
+            return .dedicated(binaries: ["claude-code-acp", "claude-agent-acp"], install: "npm install -g @zed-industries/claude-code-acp")
+        case .codexEngine:
+            return .dedicated(binaries: ["codex-acp"], install: "npm install -g @zed-industries/codex-acp")
+        case .geminiCLI:
+            return .flag(candidates: ["--experimental-acp", "--acp"], install: "npm install -g @google/gemini-cli@latest")
+        case .qwenCode:
+            return .flag(candidates: ["--experimental-acp", "--acp"], install: "npm install -g @qwen-code/qwen-code@latest")
+        case .openCode:
+            return .subcommand("acp", install: "npm install -g opencode-ai@latest")
+        case .goose:
+            return .always(["acp"], install: "brew install block-goose-cli")
+        default:
+            return nil
+        }
+    }
+
+    /// Agent types that have an ACP adapter MicroCode knows how to launch.
+    static let supportedTypes: [ACPAgentType] = [.claudeCode, .codexEngine, .geminiCLI, .qwenCode, .openCode, .goose]
+
+    static func installCommand(for type: ACPAgentType) -> String? {
+        switch spec(for: type) {
+        case .dedicated(_, let install), .flag(_, let install), .subcommand(_, let install), .always(_, let install):
+            return install
+        case .none:
+            return nil
+        }
+    }
+
+    /// Users can opt out (`defaults write … acpPreferNativeAdapters -bool NO`) to force the headless CLIs.
+    static var prefersAdapters: Bool {
+        UserDefaults.standard.object(forKey: "acpPreferNativeAdapters") as? Bool ?? true
+    }
+
+    private final class Cache: @unchecked Sendable {
+        let lock = NSLock()
+        var entries: [String: (resolution: ACPAdapterResolution, date: Date)] = [:]
+    }
+    private static let cache = Cache()
+    private static let ttl: TimeInterval = 600
+
+    private static func cacheKey(_ type: ACPAgentType, _ agentExecutable: String?) -> String {
+        "\(type.rawValue)|\(agentExecutable ?? "")"
+    }
+
+    /// Last resolution for `type` (any agent path), without probing. Never blocks.
+    static func cached(_ type: ACPAgentType) -> ACPAdapterResolution? {
+        cache.lock.lock(); defer { cache.lock.unlock() }
+        return cache.entries.filter { $0.key.hasPrefix(type.rawValue + "|") }.max(by: { $0.value.date < $1.value.date })?.value.resolution
+    }
+
+    static func invalidate() {
+        cache.lock.lock()
+        cache.entries.removeAll()
+        cache.lock.unlock()
+        ACPCLICapabilities.invalidate()
+    }
+
+    /// Resolves (off the main thread, cached) whether `type` can run through ACP.
+    /// `agentExecutable` is the agent CLI's resolved path (used for flag / subcommand adapters).
+    /// Returns nil for agent types without a known ACP adapter.
+    static func resolve(_ type: ACPAgentType, agentExecutable: String?, force: Bool = false) async -> ACPAdapterResolution? {
+        guard let spec = spec(for: type) else { return nil }
+        let key = cacheKey(type, agentExecutable)
+        if !force, let hit = entry(for: key), Date().timeIntervalSince(hit.date) < ttl {
+            return hit.resolution
+        }
+        let resolution: ACPAdapterResolution
+        switch spec {
+        case .dedicated(let binaries, let install):
+            var found: String?
+            for name in binaries {
+                if let path = await ACPLoginShellPATH.resolve(name) { found = path; break }
+            }
+            resolution = ACPAdapterResolution(
+                type: type, executable: found, arguments: [],
+                adapterLabel: found.map { URL(fileURLWithPath: $0).lastPathComponent } ?? binaries[0],
+                installCommand: install, usesAgentBinary: false
+            )
+        case .flag(let candidates, let install):
+            var exe = agentExecutable
+            if exe == nil { exe = await ACPLoginShellPATH.resolve(type.defaultCommand) }
+            var matched: String?
+            if let exe {
+                let help = await ACPCLICapabilities.helpText(exe)
+                matched = candidates.first(where: { help.contains($0) })
+            }
+            let base = exe.map { URL(fileURLWithPath: $0).lastPathComponent } ?? type.defaultCommand
+            resolution = ACPAdapterResolution(
+                type: type, executable: matched == nil ? nil : exe, arguments: matched.map { [$0] } ?? [],
+                adapterLabel: "\(base) \(matched ?? candidates[0])",
+                installCommand: install, usesAgentBinary: true
+            )
+        case .subcommand(let name, let install):
+            var exe = agentExecutable
+            if exe == nil { exe = await ACPLoginShellPATH.resolve(type.defaultCommand) }
+            var supported = false
+            if let exe {
+                let help = await ACPCLICapabilities.helpText(exe)
+                supported = help.range(of: "(^|\\s)\(name)(\\s|$)", options: .regularExpression) != nil
+            }
+            let base = exe.map { URL(fileURLWithPath: $0).lastPathComponent } ?? type.defaultCommand
+            resolution = ACPAdapterResolution(
+                type: type, executable: supported ? exe : nil, arguments: supported ? [name] : [],
+                adapterLabel: "\(base) \(name)", installCommand: install, usesAgentBinary: true
+            )
+        case .always(let args, let install):
+            var exe = agentExecutable
+            if exe == nil { exe = await ACPLoginShellPATH.resolve(type.defaultCommand) }
+            let base = exe.map { URL(fileURLWithPath: $0).lastPathComponent } ?? type.defaultCommand
+            resolution = ACPAdapterResolution(
+                type: type, executable: exe, arguments: args,
+                adapterLabel: ([base] + args).joined(separator: " "), installCommand: install, usesAgentBinary: true
+            )
+        }
+        store(resolution, for: key)
+        return resolution
+    }
+
+    private static func entry(for key: String) -> (resolution: ACPAdapterResolution, date: Date)? {
+        cache.lock.lock(); defer { cache.lock.unlock() }
+        return cache.entries[key]
+    }
+
+    private static func store(_ resolution: ACPAdapterResolution, for key: String) {
+        cache.lock.lock()
+        cache.entries[key] = (resolution, Date())
+        cache.lock.unlock()
+    }
+}
+
+// MARK: - Live Model Registry (thread-safe snapshot for nonisolated helpers)
+
+/// Latest model ids each engine reported live (`agy models`, ACP `session/new`, …), readable from any thread.
+enum ACPLiveModelRegistry {
+    private final class Store: @unchecked Sendable {
+        let lock = NSLock()
+        var models: [String: [String]] = [:]
+    }
+    private static let store = Store()
+
+    static func set(_ ids: [String], for engineId: String) {
+        store.lock.lock()
+        store.models[engineId] = ids
+        store.lock.unlock()
+    }
+
+    static func ids(for engineId: String) -> [String] {
+        store.lock.lock(); defer { store.lock.unlock() }
+        return store.models[engineId] ?? []
+    }
+}
+
+// MARK: - Process Infrastructure (process groups, bounded runs)
+
+/// A child process spawned with `posix_spawn` in its OWN process group (`POSIX_SPAWN_SETPGROUP`), so the
+/// whole tree it starts (node shims, MCP servers, language servers) can be signalled with `kill(-pgid)`.
+/// Foundation's `Process` cannot do this, which made `kill(-pid)` a no-op for every agent before.
+final class ACPSpawnedProcess: @unchecked Sendable {
+    let pid: pid_t
+    /// Parent's write end of the child's stdin (nil when stdin is /dev/null).
+    let stdinHandle: FileHandle?
+    /// Parent's read end of the child's stdout.
+    let stdoutHandle: FileHandle
+    /// Parent's read end of the child's stderr (nil when stderr is merged into stdout).
+    let stderrHandle: FileHandle?
+
+    private let lock = NSLock()
+    private var rawWaitStatus: Int32?
+    private var exitHandlers: [(ACPSpawnedProcess) -> Void] = []
+
+    private init(pid: pid_t, stdinHandle: FileHandle?, stdoutHandle: FileHandle, stderrHandle: FileHandle?) {
+        self.pid = pid
+        self.stdinHandle = stdinHandle
+        self.stdoutHandle = stdoutHandle
+        self.stderrHandle = stderrHandle
+    }
+
+    var isRunning: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return rawWaitStatus == nil
+    }
+
+    /// Exit code when the process exited normally, nil while running or when killed by a signal.
+    var exitCode: Int32? {
+        lock.lock(); defer { lock.unlock() }
+        guard let status = rawWaitStatus, status & 0x7f == 0 else { return nil }
+        return (status >> 8) & 0xff
+    }
+
+    /// Terminating signal number, nil while running or when the process exited normally.
+    var terminationSignal: Int32? {
+        lock.lock(); defer { lock.unlock() }
+        guard let status = rawWaitStatus else { return nil }
+        let sig = status & 0x7f
+        return (sig != 0 && sig != 0x7f) ? sig : nil
+    }
+
+    /// Foundation-compatible status: the exit code, or the signal number when killed by a signal.
+    var terminationStatus: Int32 {
+        exitCode ?? terminationSignal ?? 0
+    }
+
+    /// Runs `handler` (on a background thread) once the process has exited; immediately if it already has.
+    func onExit(_ handler: @escaping (ACPSpawnedProcess) -> Void) {
+        lock.lock()
+        if rawWaitStatus != nil {
+            lock.unlock()
+            handler(self)
+            return
+        }
+        exitHandlers.append(handler)
+        lock.unlock()
+    }
+
+    /// Sends `signal` to the whole process group (and to the leader directly as a fallback).
+    func signalGroup(_ signal: Int32) {
+        guard pid > 0 else { return }
+        if kill(-pid, signal) != 0 {
+            _ = kill(pid, signal)
+        }
+    }
+
+    /// SIGTERM to the process group, then SIGKILL to the group after `gracePeriod` if anything is left.
+    func terminate(gracePeriod: TimeInterval = 2.0) {
+        signalGroup(SIGTERM)
+        let pid = self.pid
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, gracePeriod)) { [weak self] in
+            // Group members can outlive the leader (grandchildren holding pipes): kill the group regardless,
+            // but only while the group still exists.
+            if kill(-pid, 0) == 0 {
+                _ = kill(-pid, SIGKILL)
+            } else if self?.isRunning == true {
+                _ = kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    /// Writes without blocking the caller's thread on a full pipe; ordering is preserved per process.
+    private let writeQueue = DispatchQueue(label: "microcode.acp.stdin", qos: .userInitiated)
+
+    func write(_ data: Data) {
+        guard let handle = stdinHandle else { return }
+        writeQueue.async {
+            try? handle.write(contentsOf: data)
+        }
+    }
+
+    func closeStdin() {
+        guard let handle = stdinHandle else { return }
+        writeQueue.async {
+            try? handle.close()
+        }
+    }
+
+    private final class LiveRegistry: @unchecked Sendable {
+        let lock = NSLock()
+        var groups: Set<pid_t> = []
+    }
+    private static let live = LiveRegistry()
+
+    /// SIGTERMs every still-running process group this app spawned (synchronous; for app termination).
+    static func terminateAllLive() {
+        live.lock.lock()
+        let groups = live.groups
+        live.lock.unlock()
+        for pgid in groups { _ = kill(-pgid, SIGTERM) }
+    }
+
+    private func recordExit(_ status: Int32) {
+        Self.live.lock.lock()
+        Self.live.groups.remove(pid)
+        Self.live.lock.unlock()
+        lock.lock()
+        guard rawWaitStatus == nil else { lock.unlock(); return }
+        rawWaitStatus = status
+        let handlers = exitHandlers
+        exitHandlers.removeAll()
+        lock.unlock()
+        for handler in handlers { handler(self) }
+    }
+
+    private static func setCloseOnExec(_ fd: Int32) {
+        let flags = fcntl(fd, F_GETFD)
+        if flags >= 0 { _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC) }
+    }
+
+    /// Spawns `executable` (absolute path) in a new process group.
+    static func spawn(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        currentDirectory: String?,
+        pipeStdin: Bool,
+        separateStderr: Bool = true
+    ) throws -> ACPSpawnedProcess {
+        let stdinPipe: Pipe? = pipeStdin ? Pipe() : nil
+        let stdoutPipe = Pipe()
+        let stderrPipe: Pipe? = separateStderr ? Pipe() : nil
+
+        var allFDs: [Int32] = [stdoutPipe.fileHandleForReading.fileDescriptor, stdoutPipe.fileHandleForWriting.fileDescriptor]
+        if let stdinPipe { allFDs += [stdinPipe.fileHandleForReading.fileDescriptor, stdinPipe.fileHandleForWriting.fileDescriptor] }
+        if let stderrPipe { allFDs += [stderrPipe.fileHandleForReading.fileDescriptor, stderrPipe.fileHandleForWriting.fileDescriptor] }
+        allFDs.forEach(setCloseOnExec)
+        if let stdinPipe {
+            // Writing after the agent died must fail with EPIPE instead of raising SIGPIPE.
+            _ = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        }
+
+        var fileActions: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        if let stdinPipe {
+            posix_spawn_file_actions_adddup2(&fileActions, stdinPipe.fileHandleForReading.fileDescriptor, STDIN_FILENO)
+        } else {
+            posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        }
+        posix_spawn_file_actions_adddup2(&fileActions, stdoutPipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, (stderrPipe ?? stdoutPipe).fileHandleForWriting.fileDescriptor, STDERR_FILENO)
+        if let cwd = currentDirectory, !cwd.isEmpty {
+            posix_spawn_file_actions_addchdir_np(&fileActions, cwd)
+        }
+
+        var attributes: posix_spawnattr_t? = nil
+        posix_spawnattr_init(&attributes)
+        defer { posix_spawnattr_destroy(&attributes) }
+        posix_spawnattr_setpgroup(&attributes, 0)
+        var noSignals = sigset_t()
+        sigemptyset(&noSignals)
+        posix_spawnattr_setsigmask(&attributes, &noSignals)
+        var defaultSignals = sigset_t()
+        sigfillset(&defaultSignals)
+        sigdelset(&defaultSignals, SIGKILL)
+        sigdelset(&defaultSignals, SIGSTOP)
+        posix_spawnattr_setsigdefault(&attributes, &defaultSignals)
+        let flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT
+        posix_spawnattr_setflags(&attributes, Int16(flags))
+
+        let argv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+        let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { envp.forEach { free($0) } }
+
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, executable, &fileActions, &attributes, argv, envp)
+
+        // The child owns its ends now; close the parent's copies so EOF propagates.
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe?.fileHandleForWriting.close()
+        try? stdinPipe?.fileHandleForReading.close()
+
+        guard rc == 0 else {
+            try? stdoutPipe.fileHandleForReading.close()
+            try? stderrPipe?.fileHandleForReading.close()
+            try? stdinPipe?.fileHandleForWriting.close()
+            let reason = String(cString: strerror(rc))
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(rc), userInfo: [
+                NSLocalizedDescriptionKey: "Could not launch \(executable): \(reason)"
+            ])
+        }
+
+        let spawned = ACPSpawnedProcess(
+            pid: pid,
+            stdinHandle: stdinPipe?.fileHandleForWriting,
+            stdoutHandle: stdoutPipe.fileHandleForReading,
+            stderrHandle: stderrPipe?.fileHandleForReading
+        )
+        live.lock.lock()
+        live.groups.insert(pid)
+        live.lock.unlock()
+        // A dedicated thread blocks in waitpid for exactly this pid (no SIGCHLD races, no polling).
+        let waiter = Thread { [spawned] in
+            var status: Int32 = 0
+            var result: pid_t
+            repeat {
+                result = waitpid(pid, &status, 0)
+            } while result == -1 && errno == EINTR
+            spawned.recordExit(result == pid ? status : 0)
+        }
+        waiter.name = "microcode.acp.wait.\(pid)"
+        waiter.start()
+        return spawned
+    }
+}
+
+/// Result of a bounded, fully drained command run.
+struct ACPProcessRunResult {
+    let stdout: String
+    let stderr: String
+    let exitCode: Int32?
+    let timedOut: Bool
+}
+
+/// Runs short helper commands (`--help` probes, `agy models`, `opencode models`) off the main thread:
+/// drains stdout AND stderr, enforces the timeout even when grandchildren keep the pipes open,
+/// and SIGKILLs the whole process group on timeout.
+enum ACPProcessRunner {
+    private final class RunState: @unchecked Sendable {
+        let lock = NSLock()
+        var stdout = Data()
+        var stderr = Data()
+        var stdoutClosed = false
+        var stderrClosed = false
+        var exited = false
+        var finished = false
+        var timedOut = false
+        let maxBytes = 4 * 1024 * 1024
+
+        func append(_ data: Data, toStdout: Bool) {
+            lock.lock(); defer { lock.unlock() }
+            if toStdout {
+                if stdout.count < maxBytes { stdout.append(data) }
+            } else if stderr.count < maxBytes {
+                stderr.append(data)
+            }
+        }
+    }
+
+    static func run(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        currentDirectory: String? = nil,
+        timeout: TimeInterval
+    ) async -> ACPProcessRunResult {
+        await withCheckedContinuation { (continuation: CheckedContinuation<ACPProcessRunResult, Never>) in
+            let env = environment ?? ProcessInfo.processInfo.environment
+            let process: ACPSpawnedProcess
+            do {
+                process = try ACPSpawnedProcess.spawn(
+                    executable: executable,
+                    arguments: arguments,
+                    environment: env,
+                    currentDirectory: currentDirectory,
+                    pipeStdin: false,
+                    separateStderr: true
+                )
+            } catch {
+                continuation.resume(returning: ACPProcessRunResult(stdout: "", stderr: error.localizedDescription, exitCode: nil, timedOut: false))
+                return
+            }
+            let state = RunState()
+
+            @Sendable func finish() {
+                state.lock.lock()
+                guard !state.finished else { state.lock.unlock(); return }
+                state.finished = true
+                let out = String(decoding: state.stdout, as: UTF8.self)
+                let err = String(decoding: state.stderr, as: UTF8.self)
+                let timedOut = state.timedOut
+                state.lock.unlock()
+                process.stdoutHandle.readabilityHandler = nil
+                process.stderrHandle?.readabilityHandler = nil
+                // Clearing a readabilityHandler does not wait for one already inside `availableData`; closing the fd
+                // under it raises NSFileHandleOperationException. Close once any in-flight handler has returned.
+                let stdoutHandle = process.stdoutHandle
+                let stderrHandle = process.stderrHandle
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+                    try? stdoutHandle.close()
+                    try? stderrHandle?.close()
+                }
+                continuation.resume(returning: ACPProcessRunResult(
+                    stdout: out,
+                    stderr: err,
+                    exitCode: timedOut ? nil : process.exitCode,
+                    timedOut: timedOut
+                ))
+            }
+
+            @Sendable func finishIfDrained() {
+                state.lock.lock()
+                let ready = state.exited && state.stdoutClosed && state.stderrClosed
+                state.lock.unlock()
+                if ready { finish() }
+            }
+
+            process.stdoutHandle.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    state.lock.lock(); state.stdoutClosed = true; state.lock.unlock()
+                    finishIfDrained()
+                    return
+                }
+                state.append(data, toStdout: true)
+            }
+            process.stderrHandle?.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    state.lock.lock(); state.stderrClosed = true; state.lock.unlock()
+                    finishIfDrained()
+                    return
+                }
+                state.append(data, toStdout: false)
+            }
+
+            process.onExit { exited in
+                state.lock.lock(); state.exited = true; state.lock.unlock()
+                finishIfDrained()
+                // Grandchildren that inherited the pipes can keep them open forever: give them a short
+                // grace period to flush, then kill the group and return what was collected.
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                    state.lock.lock()
+                    let done = state.finished
+                    state.lock.unlock()
+                    guard !done else { return }
+                    exited.signalGroup(SIGKILL)
+                    finish()
+                }
+            }
+
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.1, timeout)) {
+                state.lock.lock()
+                let done = state.finished
+                if !done { state.timedOut = true }
+                state.lock.unlock()
+                guard !done else { return }
+                process.signalGroup(SIGKILL)
+                finish()
+            }
+        }
+    }
+}
+
+/// Stdout NDJSON pump: parses agent output on a private serial queue and delivers parsed lines to the
+/// main thread in coalesced batches (at most one hop per `interval`), so a fast stream never floods main.
+final class ACPStdoutPump: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "microcode.acp.stdout", qos: .userInitiated)
+    private var buffer = Data()
+    private var pending: [[String: Any]] = []
+    private var flushScheduled = false
+    private var lastFlush = DispatchTime(uptimeNanoseconds: 0)
+    private let intervalNanos: UInt64
+    private let deliver: @MainActor ([[String: Any]]) -> Void
+
+    /// `deliver` is always invoked on the main thread, in stream order.
+    init(intervalMilliseconds: Int = 24, deliver: @escaping @MainActor ([[String: Any]]) -> Void) {
+        self.intervalNanos = UInt64(max(1, intervalMilliseconds)) * 1_000_000
+        self.deliver = deliver
+    }
+
+    func feed(_ data: Data) {
+        queue.async { [self] in
+            buffer.append(data)
+            while let newline = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: buffer.startIndex..<newline)
+                buffer.removeSubrange(buffer.startIndex...newline)
+                if let json = Self.decodeLine(lineData) { pending.append(json) }
+            }
+            scheduleFlush()
+        }
+    }
+
+    /// Flushes everything (including a trailing line without newline), then calls `completion` on main.
+    func finish(completion: @escaping @MainActor () -> Void) {
+        queue.async { [self] in
+            if !buffer.isEmpty {
+                if let json = Self.decodeLine(buffer) { pending.append(json) }
+                buffer.removeAll()
+            }
+            let batch = pending
+            pending.removeAll()
+            let deliver = self.deliver
+            DispatchQueue.main.async {
+                if !batch.isEmpty { deliver(batch) }
+                completion()
+            }
+        }
+    }
+
+    private func scheduleFlush() {
+        guard !pending.isEmpty, !flushScheduled else { return }
+        let now = DispatchTime.now()
+        let elapsed = now.uptimeNanoseconds &- lastFlush.uptimeNanoseconds
+        if elapsed >= intervalNanos {
+            flushNow()
+        } else {
+            flushScheduled = true
+            queue.asyncAfter(deadline: .now() + .nanoseconds(Int(intervalNanos - elapsed))) { [self] in
+                flushScheduled = false
+                flushNow()
+            }
+        }
+    }
+
+    private func flushNow() {
+        guard !pending.isEmpty else { return }
+        lastFlush = .now()
+        let batch = pending
+        pending.removeAll(keepingCapacity: true)
+        let deliver = self.deliver
+        DispatchQueue.main.async { deliver(batch) }
+    }
+
+    private static func decodeLine(_ lineData: Data) -> [String: Any]? {
+        let trimmed = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let data = trimmed.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return json
+        }
+        // Plain-text fallback so non-JSON CLI output (or errors) is never dropped (same as ACPNDJSONParser).
+        return ["type": "text", "text": trimmed + "\n", "_raw": true]
+    }
+}
+

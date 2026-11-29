@@ -179,6 +179,9 @@ class ToolApprovalManager: ObservableObject {
     func alwaysAllow(toolName: String) {
         guard let request = pendingRequest else { return }
         alwaysAllowedTools.insert(request.toolName)
+        // Same-tool requests already queued (e.g. from one concurrent tool wave) are covered by this choice too.
+        let covered = queue.filter { $0.toolName == request.toolName }.map(\.id)
         approve()
+        for id in covered { resolve(id: id, approved: true) }
     }
 }

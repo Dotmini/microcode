@@ -54,6 +54,8 @@ let package = Package(
                 "Models/MicFormat.swift",
                 "Models/SubAgentModels.swift",
                 "Services/SubAgentHarness.swift",
+                "Services/AgentCore/AgentHarnessKit.swift",
+                "Services/AgentCore/InlineEditPatch.swift",
                 "Views/AI/SubAgentMonitorView.swift",
                 "Services/BackendService.swift",
                 "Services/TerminalService.swift",

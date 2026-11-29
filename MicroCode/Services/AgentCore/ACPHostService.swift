@@ -2,8 +2,9 @@
 //  ACPHostService.swift
 //  MicroCode
 //
-//  ACP Host Service — Spawns and manages external coding agents (Claude Code, AGY, Aider)
-//  via subprocess stdio communication. Follows the MCPClient Process+Pipe pattern.
+//  ACP Host Service — Spawns and manages external coding agents (Claude Code, Codex, Gemini CLI, Qwen Code,
+//  OpenCode, Goose, AGY, Aider, …). Real Agent Client Protocol (JSON-RPC 2.0 over stdio) is used whenever an
+//  ACP adapter is installed; the vendor headless CLI stream is the fallback.
 //
 
 import Foundation
@@ -12,45 +13,104 @@ import Combine
 
 // MARK: - ACP Managed Terminal (ACP v1 `terminal/*` Bidirectional Support)
 
-final class ACPManagedTerminal {
+final class ACPManagedTerminal: @unchecked Sendable {
     let id: String
-    let process: Process
-    let pipe: Pipe
+    let process: ACPSpawnedProcess
     private let lock = NSLock()
-    private var buffer: String = ""
+    private var buffer = Data()
+    private var truncated = false
+    private let byteLimit: Int
 
-    init(id: String, process: Process, pipe: Pipe) {
+    /// Retention when the agent does not pass `outputByteLimit`.
+    static let defaultByteLimit = 1_000_000
+
+    init(id: String, process: ACPSpawnedProcess, outputByteLimit: Int?) {
         self.id = id
         self.process = process
-        self.pipe = pipe
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        self.byteLimit = max(1, outputByteLimit ?? Self.defaultByteLimit)
+        process.stdoutHandle.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
-            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-            self?.appendOutput(chunk)
+            self?.appendOutput(data)
         }
     }
 
-    private func appendOutput(_ text: String) {
+    /// Keeps at most `byteLimit` bytes, dropping the oldest output at a UTF-8 character boundary.
+    private func appendOutput(_ data: Data) {
         lock.lock()
-        buffer += text
-        if buffer.count > 200_000 {
-            buffer = String(buffer.suffix(150_000))
+        defer { lock.unlock() }
+        buffer.append(data)
+        guard buffer.count > byteLimit else { return }
+        var cut = buffer.startIndex + (buffer.count - byteLimit)
+        while cut < buffer.endIndex, buffer[cut] & 0xC0 == 0x80 { cut += 1 }
+        buffer = Data(buffer[cut...])
+        truncated = true
+    }
+
+    /// Output retained so far and whether earlier output was dropped to honor the byte limit.
+    func snapshot() -> (output: String, truncated: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (String(decoding: buffer, as: UTF8.self), truncated)
+    }
+
+    func currentOutput() -> String { snapshot().output }
+
+    /// ACP `TerminalExitStatus` (`exitCode` / `signal`), nil while the command is still running.
+    var exitStatusPayload: [String: Any]? {
+        guard !process.isRunning else { return nil }
+        return [
+            "exitCode": process.exitCode.map { Int($0) as Any } ?? NSNull(),
+            "signal": process.terminationSignal.map { Self.signalName($0) as Any } ?? NSNull()
+        ]
+    }
+
+    static func signalName(_ signal: Int32) -> String {
+        switch signal {
+        case SIGHUP: return "SIGHUP"
+        case SIGINT: return "SIGINT"
+        case SIGQUIT: return "SIGQUIT"
+        case SIGABRT: return "SIGABRT"
+        case SIGKILL: return "SIGKILL"
+        case SIGSEGV: return "SIGSEGV"
+        case SIGPIPE: return "SIGPIPE"
+        case SIGTERM: return "SIGTERM"
+        default: return "SIG\(signal)"
         }
+    }
+
+    /// `terminal/kill`: stop the command (whole process group); output stays readable until release.
+    func stop() {
+        process.terminate(gracePeriod: 1.5)
+    }
+
+    /// `terminal/release`: kill if still running and stop reading.
+    func release() {
+        process.terminate(gracePeriod: 1.5)
+        process.stdoutHandle.readabilityHandler = nil
+    }
+}
+
+/// Thread-safe tail of an agent's stderr (read on a background queue, inspected on main when needed).
+final class ACPStderrLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var text = ""
+    private let limit = 8000
+
+    func append(_ chunk: String) {
+        lock.lock()
+        text += chunk
+        if text.count > limit { text = String(text.suffix(limit / 2)) }
         lock.unlock()
     }
 
-    func currentOutput() -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        return buffer
+    var contents: String {
+        lock.lock(); defer { lock.unlock() }
+        return text
     }
 
-    func stop() {
-        pipe.fileHandleForReading.readabilityHandler = nil
-        if process.isRunning {
-            process.terminate()
-        }
+    func reset() {
+        lock.lock(); text = ""; lock.unlock()
     }
 }
 
@@ -61,39 +121,97 @@ final class ACPManagedTerminal {
 class ACPAgentSession: ObservableObject, Identifiable {
     let id: UUID
     private(set) var config: ACPAgentConfig
-    
+
     @Published var state: ACPConnectionState = .disconnected
+    /// Recent stream events (bounded ring: the oldest events are dropped past `maxRetainedEvents`).
     @Published var events: [ACPStreamEvent] = []
     @Published var streamingText: String = ""
     @Published var pendingPermissions: [ACPPermissionRequest] = []
     @Published var sessionId: String?
     @Published var model: String?
     @Published var elapsedSeconds: Int = 0
-    
-    private var process: Process?
-    private var stdinPipe: Pipe?
-    private var stdoutPipe: Pipe?
-    private var stderrPipe: Pipe?
-    private var ndjsonParser = ACPNDJSONParser()
+
+    // MARK: Agent-reported session configuration (ACP `session/new` / `load` / `resume` + updates)
+
+    /// Models exactly as the agent reported them (`models.availableModels` or the model config option).
+    @Published private(set) var availableModels: [ACPSessionModel] = []
+    @Published private(set) var currentModelId: String?
+    @Published private(set) var availableModes: [ACPSessionMode] = []
+    @Published private(set) var currentModeId: String?
+    @Published private(set) var configOptions: [ACPConfigOption] = []
+    @Published private(set) var availableCommands: [ACPAvailableCommand] = []
+    /// How the current / last process runs, e.g. "ACP · claude-code-acp" or "Headless CLI · claude".
+    @Published private(set) var transportLabel: String?
+    /// True while the current / last process speaks real ACP.
+    @Published private(set) var isUsingACPTransport: Bool = false
+
+    static let maxRetainedEvents = 1500
+    /// How long `stop()` waits for the agent's `stopReason` after `session/cancel`.
+    static let cancelGracePeriod: TimeInterval = 1.5
+    /// Bound for the `initialize` / `session/new` / `session/resume` handshake requests.
+    static let handshakeTimeout: TimeInterval = 30
+
+    private var spawned: ACPSpawnedProcess?
+    private var stdoutPump: ACPStdoutPump?
+    private let stderrLog = ACPStderrLog()
     private var timer: Timer?
     private var taskStartTime: Date?
     private var managedTerminals: [String: ACPManagedTerminal] = [:]
-    
+
     /// Continuation for streaming events to async consumers
     private var eventContinuation: AsyncStream<ACPStreamEvent>.Continuation?
-    private var recentStderr: String = ""
     private var codexCompletion: ACPTaskResult?
     private var processGeneration = UUID()
+    private var pendingLaunchToken: UUID?
     private var jsonRpcIdCounter: Int = 1
-    private var pendingAcpPromptText: String?
     private var activeWorkspacePath: String = ""
-    private var initializeReqId: Int?
-    private var sessionNewReqId: Int?
-    private var authenticateReqId: Int?
+
+    private enum ModelControl: Equatable {
+        case none
+        case setModel
+        case configOption(String)
+    }
+
+    private struct PendingRPC {
+        let method: String
+        let payload: String?
+        let timeout: Task<Void, Never>?
+    }
+
+    /// Requests this client sent and is still waiting for (id -> method), so responses and errors are routed
+    /// by method: only a failed `session/prompt` (or handshake) ends the turn.
+    private var pendingRequests: [Int: PendingRPC] = [:]
+    /// Prompt waiting for the session handshake to finish.
+    private var pendingAcpPromptText: String?
+    private var activePromptRequestId: Int?
+    /// A prompt sent while a turn was still running: that turn is cancelled and this text is sent once its
+    /// `session/prompt` response arrives (the agent handles one prompt per session at a time).
+    private var promptQueuedBehindCancel: String?
+    /// A model switch the queued prompt waits for (so the prompt runs on the requested model).
+    private var promptGateRequestId: Int?
+    private var gatedPromptText: String?
+    /// Model the user asked for; applied with `session/set_model` / `set_config_option` on live sessions.
+    private var requestedModelId: String?
+    private var lastUnavailableModelReported: String?
+    /// Model passed on the command line of a flag-based adapter (`gemini --experimental-acp -m …`).
+    private var launchedWithModelArgument: String?
+    private var modelControl: ModelControl = .none
     private var didAttemptAcpAuthentication = false
     /// `session/resume` in flight for this session id (agent restarted; conversation continues without replay).
-    private var sessionResumeReqId: Int?
     private var resumeTargetSessionId: String?
+    /// ACP permission requests that still need an answer (answered exactly once).
+    /// Unanswered ACP permission requests: per-process key ("<rpcId>@<generation>") -> the agent's JSON-RPC id.
+    /// Agent ids restart at 0 in every new process, so the key carries the process generation: a stale card or
+    /// approval dialog from a stopped process can never answer a different request from the next process.
+    private var openPermissionRequests: [String: Any] = [:]
+    /// `stop()` sent `session/cancel` and waits briefly for the agent's stopReason.
+    private var isStopping = false
+    private var exitObserved = false
+    private var stdoutClosed = false
+    private var exitFinalized = false
+    /// Events produced while handling one stdout batch; coalesced and yielded together.
+    private var pendingYield: [ACPStreamEvent] = []
+    private var batchDepth = 0
     /// Latest `usage_update` (context window / cost) and `session_info_update` title from the agent.
     @Published private(set) var contextUsage: ACPUsage?
     @Published private(set) var sessionTitle: String?
@@ -105,19 +223,31 @@ class ACPAgentSession: ObservableObject, Identifiable {
     private var didRetryGeminiViaAGY: Bool = false
     /// Tracks whether `ClaudeCodeStreamParser` already emitted incremental `stream_event` text/thinking deltas in the current turn.
     private var didReceiveClaudeStreamDelta: Bool = false
-    
+    /// Whether the process that is (or was last) running speaks ACP; nil before the first launch.
+    private var currentLaunchIsACP: Bool?
+    /// `claude --help` documents `--permission-prompts` (probed off the main thread before a headless launch).
+    private var headlessClaudeSupportsPermissionPrompts = false
+
     /// Returns true if this agent configuration uses standard JSON-RPC 2.0 Agent Client Protocol (ACP v1)
     var isStandardACPProtocol: Bool {
         if activeTurnUsesAGYBridge {
             return false
         }
+        if let currentLaunchIsACP {
+            return currentLaunchIsACP
+        }
+        return configSpeaksACP
+    }
+
+    /// The configured command line itself is an ACP agent (custom adapter command, `npx …-acp`, `goose acp`).
+    private var configSpeaksACP: Bool {
         if config.type == .goose {
             return true // `goose acp` natively speaks ACP v1 JSON-RPC 2.0 over stdio
         }
         // Also recognizes adapters launched through npx/bunx (e.g. `npx @zed-industries/claude-code-acp@x.y`).
         return ACPAgentDetection.isACP(command: config.command, arguments: config.arguments)
     }
-    
+
     init(config: ACPAgentConfig) {
         self.id = config.id
         var sanitized = config
@@ -138,7 +268,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
     func updatePermissionMode(_ mode: ACPPermissionMode) {
         config.permissionMode = mode // applies to the next invocation; keep the thread ID
     }
-    
+
     /// Async stream of events from the agent
     var eventStream: AsyncStream<ACPStreamEvent> {
         AsyncStream { continuation in
@@ -147,169 +277,318 @@ class ACPAgentSession: ObservableObject, Identifiable {
             self.eventContinuation = continuation
         }
     }
-    
+
     // MARK: - Lifecycle
-    
+
     /// Terminate background process resources without closing the async continuation
     private func terminateCurrentProcess() {
         processGeneration = UUID()
+        pendingLaunchToken = nil
         for term in managedTerminals.values {
-            term.stop()
+            term.release()
         }
         managedTerminals.removeAll()
-        stdoutPipe?.fileHandleForReading.readabilityHandler = nil
-        stderrPipe?.fileHandleForReading.readabilityHandler = nil
-        if let proc = process, proc.isRunning {
-            let pid = proc.processIdentifier
-            proc.terminationHandler = nil
-            // Terminate any child MCP / node / npx processes spawned by this ACP CLI first
-            if pid > 0 {
+        for request in pendingRequests.values { request.timeout?.cancel() }
+        pendingRequests.removeAll()
+        activePromptRequestId = nil
+        promptQueuedBehindCancel = nil
+        promptGateRequestId = nil
+        gatedPromptText = nil
+        resumeTargetSessionId = nil
+        openPermissionRequests.removeAll()
+        if let proc = spawned {
+            proc.stdoutHandle.readabilityHandler = nil
+            proc.stderrHandle?.readabilityHandler = nil
+            if proc.isRunning {
+                // Children that left our process group (detached MCP servers) are reaped by parent pid.
                 let reaper = Process()
                 reaper.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-                reaper.arguments = ["-TERM", "-P", "\(pid)"]
+                reaper.arguments = ["-TERM", "-P", "\(proc.pid)"]
                 reaper.standardOutput = FileHandle.nullDevice
                 reaper.standardError = FileHandle.nullDevice
                 try? reaper.run()
             }
-            proc.terminate()
-            // Also terminate child process group if spawned via node/bun shim
-            if pid > 0 {
-                kill(-pid, SIGTERM)
-            }
+            // SIGTERM to the whole process group, SIGKILL after the grace period.
+            proc.terminate(gracePeriod: 2.0)
+            proc.closeStdin()
         }
-        process = nil
-        stdinPipe = nil
-        stdoutPipe = nil
-        stderrPipe = nil
-        recentStderr = ""
-        ndjsonParser.reset()
+        spawned = nil
+        stdoutPump = nil
+        stderrLog.reset()
         stopTimer()
     }
-    
-    /// Write a JSON-RPC 2.0 message to the agent's stdin pipe
+
+    /// Write a JSON-RPC 2.0 message to the agent's stdin (serialized here, written on the process's writer queue)
     private func writeJsonRpc(_ payload: [String: Any]) {
-        guard let pipe = stdinPipe,
+        guard let proc = spawned,
               let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         var lineData = data
         lineData.append(0x0A)
-        try? pipe.fileHandleForWriting.write(contentsOf: lineData)
+        proc.write(lineData)
     }
-    
+
+    private func nextRequestId() -> Int {
+        let id = jsonRpcIdCounter
+        jsonRpcIdCounter += 1
+        return id
+    }
+
+    /// Records an outgoing request; with `timeout`, an unanswered request is failed after that many seconds.
+    private func track(_ id: Int, method: String, payload: String? = nil, timeout: TimeInterval?) {
+        var timeoutTask: Task<Void, Never>?
+        if let timeout {
+            let generation = processGeneration
+            timeoutTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)) } catch { return }
+                guard let self, self.processGeneration == generation,
+                      let pending = self.pendingRequests.removeValue(forKey: id) else { return }
+                self.handleRequestTimeout(method: pending.method, id: id, after: timeout)
+            }
+        }
+        pendingRequests[id] = PendingRPC(method: method, payload: payload, timeout: timeoutTask)
+    }
+
     /// Spawn the agent process and send a task
     func start(task: String, workspacePath: String, model: String? = nil) {
+        let previousWorkspace = activeWorkspacePath
         self.activeWorkspacePath = workspacePath
         self.model = model
+        let requested = Self.normalizedRequestedModel(model)
+        if requested != requestedModelId { lastUnavailableModelReported = nil }
+        self.requestedModelId = requested
         TelemetryService.shared.recordAIUsage(
             provider: "ACP · \(config.type.displayName)",
             model: model ?? "",
             taskLabel: "ACP Agent (\(config.type.displayName))"
         )
-        
-        // If already running a persistent JSON-RPC 2.0 ACP session with an established sessionId, send session/prompt directly!
-        if isStandardACPProtocol,
-           let proc = process, proc.isRunning,
-           let sid = sessionId, !sid.isEmpty {
+
+        if isStopping {
+            // A new task while the previous one is still being cancelled: drop the old process now,
+            // without ending the new consumer's stream.
+            finalizeStop(finishStream: false)
+        }
+
+        // Persistent ACP process: reuse it (new prompt, model switch, or new session for a new workspace).
+        if isStandardACPProtocol, let proc = spawned, proc.isRunning, !needsRelaunchForModelChange() {
             streamingText = ""
-            state = .running(taskId: sid)
             taskStartTime = Date()
             startTimer()
-            let reqId = jsonRpcIdCounter
-            jsonRpcIdCounter += 1
-            writeJsonRpc(ACPStandardJsonRpcParser.buildSessionPromptRequest(id: reqId, sessionId: sid, text: task))
+            guard let sid = sessionId, !sid.isEmpty else {
+                // Handshake still in flight: this prompt replaces the queued one.
+                pendingAcpPromptText = task
+                return
+            }
+            if !previousWorkspace.isEmpty, !Self.samePath(previousWorkspace, workspacePath) {
+                // A session's cwd is fixed at session/new: open a new session in the new workspace.
+                pendingAcpPromptText = task
+                sessionId = nil
+                state = .initializing
+                sendSessionNew()
+                return
+            }
+            if activePromptRequestId != nil {
+                // A turn is still running on this shared session (e.g. main chat + notebook): cancel it and send this
+                // prompt when its response arrives, instead of letting that response end the new turn's stream.
+                promptQueuedBehindCancel = task
+                state = .running(taskId: sid)
+                writeJsonRpc(ACPStandardJsonRpcParser.buildSessionCancelNotification(sessionId: sid))
+                cancelOpenPermissionRequests()
+                return
+            }
+            state = .running(taskId: sid)
+            dispatchPrompt(task)
             return
         }
-        
-        // Clean up any existing one-shot process first
+
+        // Clean up any existing process first
         terminateCurrentProcess()
         self.didRetryGeminiViaAGY = false
         self.activeTurnUsesAGYBridge = false
-        
-        // Pre-flight check for `@google/gemini-cli`:
-        // Google deprecated personal OAuth (`oauth-personal` / `Gemini Code Assist for individuals`) in `@google/gemini-cli`
-        // (`IneligibleTierError: migrate to Antigravity`) and AGY-exclusive models (`gemini-4-argon*`) are hosted on `agy`.
-        // When no direct Gemini API / Vertex / Enterprise project credentials exist and `agy` is installed, bridge transparently.
-        var useAGYBridge = false
-        var resolvedExecutable: String?
-        if config.type == .geminiCLI && !isStandardACPProtocol,
-           let agyPath = Self.resolveAGYBridgePathIfNeeded(requestedModel: model, configEnv: config.environment) {
-            useAGYBridge = true
-            resolvedExecutable = agyPath
-        } else {
-            resolvedExecutable = ACPHostService.resolveExecutablePath(config.command)
-        }
-        
-        // Resolve and validate executable path before spawning
-        guard let executablePath = resolvedExecutable else {
-            let errMsg: String
-            switch config.type {
-            case .codexEngine:
-                errMsg = "OpenAI Codex CLI is not installed on this Mac (executable '\(config.command)' not found). To use Codex, install it via 'npm install -g @openai/codex' or select Antigravity (AGY), OpenCode, or Claude Code."
-            case .claudeCode:
-                errMsg = "Anthropic Claude Code CLI is not installed (executable '\(config.command)' not found). Install it via 'npm install -g @anthropic-ai/claude-code' or select another agent."
-            case .agy:
-                errMsg = "Antigravity CLI is not installed (executable '\(config.command)' not found). Install via 'curl -fsSL https://antigravity.google/install.sh | bash'."
-            case .openCode:
-                errMsg = "OpenCode CLI is not installed (executable '\(config.command)' not found). Install via 'curl -fsSL https://opencode.ai/install | bash'."
-            case .githubCopilot:
-                errMsg = "GitHub Copilot CLI is not installed. Run 'npm install -g @github/copilot' or 'gh copilot' in Terminal once to install it."
-            default:
-                errMsg = "CLI executable '\(config.command)' for \(config.type.displayName) was not found in PATH or standard system directories. Please ensure it is installed and executable."
+        state = .connecting
+
+        // Resolving the launch (ACP adapter detection, `--help` probes) happens off the main thread.
+        let token = UUID()
+        pendingLaunchToken = token
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.makeLaunchPlan()
+            guard self.pendingLaunchToken == token else { return }
+            self.pendingLaunchToken = nil
+            switch outcome {
+            case .failure(let failure):
+                self.failLaunch(failure.message)
+            case .success(let plan):
+                self.launchSubprocess(plan, task: task, workspacePath: workspacePath, isRetry: false)
             }
-            state = .error(errMsg)
-            print("[ACP] \(errMsg)")
-            eventContinuation?.yield(.error(errMsg))
-            eventContinuation?.finish()
-            return
         }
-        
-        if config.type == .zedEngine && !isStandardACPProtocol && URL(fileURLWithPath: executablePath).lastPathComponent == "zed" {
-            let errMsg = "Zed CLI ('\(executablePath)') is a GUI editor launcher and does not execute headless AI prompts. Please select Antigravity (AGY), Claude Code, OpenAI Codex, Gemini CLI, or OpenCode."
-            state = .error(errMsg)
-            print("[ACP] \(errMsg)")
-            eventContinuation?.yield(.error(errMsg))
-            eventContinuation?.finish()
-            return
-        }
-        
-        launchSubprocess(executablePath: executablePath, task: task, workspacePath: workspacePath, useAGYBridge: useAGYBridge, isRetry: false)
     }
-    
-    private func launchSubprocess(executablePath: String, task: String, workspacePath: String, useAGYBridge: Bool, isRetry: Bool) {
+
+    // MARK: Launch planning
+
+    private struct LaunchPlan {
+        let executable: String
+        /// Explicit argv for ACP launches; nil builds the vendor headless arguments at launch time.
+        let arguments: [String]?
+        let usesACP: Bool
+        let useAGYBridge: Bool
+        let label: String
+        let modelArgument: String?
+    }
+
+    private struct LaunchFailure: Error {
+        let message: String
+    }
+
+    /// Picks how to run this agent: the configured ACP command, else an installed ACP adapter,
+    /// else the vendor headless CLI exactly as before.
+    private func makeLaunchPlan() async -> Result<LaunchPlan, LaunchFailure> {
+        let safeExtraArgs = config.type.supportsEffortFlag
+            ? config.arguments
+            : ACPAgentConfig.stripEffortArguments(config.arguments)
+        let commandName = URL(fileURLWithPath: config.command).lastPathComponent
+
+        var agentExecutable = ACPHostService.resolveExecutablePath(config.command)
+        if agentExecutable == nil, !commandName.isEmpty {
+            agentExecutable = await ACPLoginShellPATH.resolve(commandName)
+        }
+
+        // 1. The configured command line already speaks ACP.
+        if configSpeaksACP {
+            guard let executable = agentExecutable else {
+                return .failure(LaunchFailure(message: missingExecutableMessage()))
+            }
+            var args = safeExtraArgs
+            if config.type == .goose && !args.contains("acp") {
+                args = ["acp"] + args
+            }
+            let label = "ACP · " + ([URL(fileURLWithPath: executable).lastPathComponent] + args).joined(separator: " ")
+            return .success(LaunchPlan(executable: executable, arguments: args, usesACP: true, useAGYBridge: false, label: label, modelArgument: nil))
+        }
+
+        // 2. `@google/gemini-cli` without usable Gemini credentials (deprecated personal OAuth) or with an
+        //    AGY-exclusive model: bridge transparently through `agy` (same behaviour as before).
+        if config.type == .geminiCLI,
+           let agyPath = Self.resolveAGYBridgePathIfNeeded(requestedModel: model, configEnv: config.environment) {
+            return .success(LaunchPlan(executable: agyPath, arguments: nil, usesACP: false, useAGYBridge: true,
+                                       label: "Headless CLI · agy (Gemini bridge)", modelArgument: nil))
+        }
+
+        // 3. Prefer a real ACP adapter when one is installed.
+        if ACPAdapterResolver.prefersAdapters,
+           let resolution = await ACPAdapterResolver.resolve(config.type, agentExecutable: agentExecutable),
+           let adapterExecutable = resolution.executable {
+            var args = resolution.arguments
+            var modelArgument: String?
+            if resolution.usesAgentBinary {
+                args += safeExtraArgs
+                if let requested = requestedModelId, launchModelFlagApplies(requested), !args.contains("-m"), !args.contains("--model") {
+                    args += ["-m", requested]
+                    modelArgument = requested
+                }
+            }
+            return .success(LaunchPlan(executable: adapterExecutable, arguments: args, usesACP: true, useAGYBridge: false,
+                                       label: "ACP · \(resolution.adapterLabel)", modelArgument: modelArgument))
+        }
+
+        // 4. Headless CLI fallback.
+        guard let executable = agentExecutable else {
+            return .failure(LaunchFailure(message: missingExecutableMessage()))
+        }
+        if config.type == .zedEngine && URL(fileURLWithPath: executable).lastPathComponent == "zed" {
+            return .failure(LaunchFailure(message: "Zed CLI ('\(executable)') is a GUI editor launcher and does not execute headless AI prompts. Please select Antigravity (AGY), Claude Code, OpenAI Codex, Gemini CLI, or OpenCode."))
+        }
+        if config.type == .claudeCode && !config.permissionMode.allowsCLIBypass {
+            headlessClaudeSupportsPermissionPrompts = await ACPCLICapabilities.probeHelpMentions(executable, flag: "--permission-prompts")
+        }
+        return .success(LaunchPlan(executable: executable, arguments: nil, usesACP: false, useAGYBridge: false,
+                                   label: "Headless CLI · \(URL(fileURLWithPath: executable).lastPathComponent)", modelArgument: nil))
+    }
+
+    /// Flag-based adapters (Gemini CLI, Qwen Code) take the model on their command line.
+    private func launchModelFlagApplies(_ model: String) -> Bool {
+        switch config.type {
+        case .geminiCLI: return true
+        case .qwenCode: return model.lowercased().contains("qwen")
+        default: return false
+        }
+    }
+
+    /// A flag-based adapter without in-session model control must be relaunched to change model.
+    private func needsRelaunchForModelChange() -> Bool {
+        guard modelControl == .none, [.geminiCLI, .qwenCode].contains(config.type) else { return false }
+        guard let requested = requestedModelId, launchModelFlagApplies(requested) else { return false }
+        return requested != launchedWithModelArgument
+    }
+
+    nonisolated static func normalizedRequestedModel(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower == "auto" || lower == "agent default" || lower == "inherit" { return nil }
+        return trimmed
+    }
+
+    nonisolated static func samePath(_ a: String, _ b: String) -> Bool {
+        URL(fileURLWithPath: a).standardizedFileURL.path == URL(fileURLWithPath: b).standardizedFileURL.path
+    }
+
+    private func missingExecutableMessage() -> String {
+        switch config.type {
+        case .codexEngine:
+            return "OpenAI Codex CLI is not installed on this Mac (executable '\(config.command)' not found). To use Codex, install it via 'npm install -g @openai/codex' or select Antigravity (AGY), OpenCode, or Claude Code."
+        case .claudeCode:
+            return "Anthropic Claude Code CLI is not installed (executable '\(config.command)' not found). Install it via 'npm install -g @anthropic-ai/claude-code' or select another agent."
+        case .agy:
+            return "Antigravity CLI is not installed (executable '\(config.command)' not found). Install via 'curl -fsSL https://antigravity.google/install.sh | bash'."
+        case .openCode:
+            return "OpenCode CLI is not installed (executable '\(config.command)' not found). Install via 'curl -fsSL https://opencode.ai/install | bash'."
+        case .githubCopilot:
+            return "GitHub Copilot CLI is not installed. Run 'npm install -g @github/copilot' or 'gh copilot' in Terminal once to install it."
+        default:
+            return "CLI executable '\(config.command)' for \(config.type.displayName) was not found in PATH or standard system directories. Please ensure it is installed and executable."
+        }
+    }
+
+    private func failLaunch(_ message: String) {
+        state = .error(message)
+        print("[ACP] \(message)")
+        flushPendingYields()
+        eventContinuation?.yield(.error(message))
+        eventContinuation?.finish()
+        eventContinuation = nil
+    }
+
+    private func launchSubprocess(_ plan: LaunchPlan, task: String, workspacePath: String, isRetry: Bool) {
         if isRetry {
             terminateCurrentProcess()
         }
-        self.activeTurnUsesAGYBridge = useAGYBridge
-        if config.type == .agy || useAGYBridge {
+        self.activeTurnUsesAGYBridge = plan.useAGYBridge
+        self.currentLaunchIsACP = plan.usesACP
+        self.isUsingACPTransport = plan.usesACP
+        self.transportLabel = plan.label
+        self.launchedWithModelArgument = plan.modelArgument
+        if config.type == .agy || plan.useAGYBridge {
             Self.sanitizeAGYMCPConfigsIfNeeded()
             ACPMCPBridgeBuilder.ensureAGYMCPBridgeRegistered(workspacePath: workspacePath)
         }
         let generation = processGeneration
-        
+
         state = .connecting
-        self.recentStderr = ""
+        self.stderrLog.reset()
         self.codexCompletion = nil
         self.didReceiveClaudeStreamDelta = false
-        self.pendingAcpPromptText = isStandardACPProtocol ? task : nil
-        
-        let process = Process()
-        let stdin = Pipe()
-        let stdout = Pipe()
-        let stderr = Pipe()
-        
-        // Configure process based on agent type
-        configureProcess(process, executablePath: executablePath, task: task, workspacePath: workspacePath)
-        
-        // Non-ACP CLI tools (`claude -p`, `agy --print`, `opencode run`, `codex exec`, `gemini -p`, `aider --message`)
-        // expect stdin EOF immediately when the prompt is passed via CLI arguments.
-        process.standardInput = isStandardACPProtocol ? stdin : FileHandle.nullDevice
-        process.standardOutput = stdout
-        process.standardError = stderr
-        
-        self.process = process
-        self.stdinPipe = isStandardACPProtocol ? stdin : nil
-        self.stdoutPipe = stdout
-        self.stderrPipe = stderr
-        self.ndjsonParser.reset()
+        self.didAttemptAcpAuthentication = false
+        self.exitObserved = false
+        self.stdoutClosed = false
+        self.exitFinalized = false
+        self.pendingAcpPromptText = plan.usesACP ? task : nil
+        if plan.usesACP {
+            // A new process has a new session: forget the previous one's reported controls.
+            modelControl = .none
+            availableModes = []
+            currentModeId = nil
+            configOptions = []
+            availableCommands = []
+        }
         if !isRetry {
             self.streamingText = ""
             self.events = []
@@ -317,173 +596,261 @@ class ACPAgentSession: ObservableObject, Identifiable {
             // Immediate progress event so UI is never blank
             eventContinuation?.yield(.progress(ACPProgress(id: UUID().uuidString, step: 1, total: nil, message: "⚡ Connecting to \(config.name)...")))
         }
-        
-        // Handle stdout — NDJSON stream
-        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            DispatchQueue.main.async {
-                guard self?.processGeneration == generation else { return }
-                self?.handleStdout(data)
-            }
+
+        let arguments = plan.arguments ?? buildHeadlessArguments(executablePath: plan.executable, task: task, workspacePath: workspacePath)
+        let environment = buildEnvironment(workspacePath: workspacePath, executablePath: plan.executable)
+
+        let proc: ACPSpawnedProcess
+        do {
+            // Non-ACP CLI tools (`claude -p`, `agy --print`, `opencode run`, `codex exec`, `gemini -p`, `aider --message`)
+            // expect stdin EOF immediately when the prompt is passed via CLI arguments.
+            proc = try ACPSpawnedProcess.spawn(
+                executable: plan.executable,
+                arguments: arguments,
+                environment: environment,
+                currentDirectory: workspacePath,
+                pipeStdin: plan.usesACP,
+                separateStderr: true
+            )
+        } catch {
+            failLaunch("Failed to start \(config.type.displayName): \(error.localizedDescription)")
+            return
         }
-        
-        // Handle stderr — debug/error output
-        stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        self.spawned = proc
+
+        // stdout — parsed off the main thread, delivered to main in coalesced batches.
+        let pump = ACPStdoutPump { [weak self] batch in
+            self?.handleStdoutBatch(batch, generation: generation)
+        }
+        self.stdoutPump = pump
+        proc.stdoutHandle.readabilityHandler = { [weak self, weak pump] handle in
             let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
-            if data.isEmpty {
+            if data.isEmpty { // EOF: stop, or the handler spins at 100% CPU
                 handle.readabilityHandler = nil
+                pump?.finish {
+                    self?.stdoutDidClose(generation: generation, task: task, workspacePath: workspacePath)
+                }
                 return
             }
+            pump?.feed(data)
+        }
+
+        // stderr — kept as a bounded tail for error messages; never hops to main per chunk.
+        let stderrLog = self.stderrLog
+        let agentTag = config.type.rawValue
+        proc.stderrHandle?.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
             let text = String(decoding: data, as: UTF8.self)
+            stderrLog.append(text)
+            print("[ACP/\(agentTag)] stderr: \(text)")
+        }
+
+        proc.onExit { [weak self] _ in
             DispatchQueue.main.async {
-                guard self?.processGeneration == generation else { return }
-                self?.recentStderr += text
-                if let cur = self?.recentStderr, cur.count > 4000 {
-                    self?.recentStderr = String(cur.suffix(4000))
-                }
-                print("[ACP/\(self?.config.type.rawValue ?? "?")] stderr: \(text)")
+                self?.processDidExit(generation: generation, task: task, workspacePath: workspacePath)
             }
         }
-        
-        // Handle process termination
-        process.terminationHandler = { [weak self] proc in
-            stdout.fileHandleForReading.readabilityHandler = nil
-            stderr.fileHandleForReading.readabilityHandler = nil
-            let remainingOut = stdout.fileHandleForReading.availableData
-            let remainingErr = stderr.fileHandleForReading.availableData
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                guard self.processGeneration == generation else { return }
-                if !remainingOut.isEmpty {
-                    self.handleStdout(remainingOut)
+
+        state = plan.usesACP ? .initializing : .running(taskId: UUID().uuidString)
+        taskStartTime = Date()
+        startTimer()
+        print("[ACP] Started \(config.type.displayName) agent via \(plan.label)")
+
+        if plan.usesACP {
+            let initId = nextRequestId()
+            track(initId, method: "initialize", timeout: Self.handshakeTimeout)
+            writeJsonRpc(ACPStandardJsonRpcParser.buildInitializeRequest(id: initId))
+        }
+    }
+
+    // MARK: Process exit
+
+    private func processDidExit(generation: UUID, task: String, workspacePath: String) {
+        guard processGeneration == generation else { return }
+        exitObserved = true
+        if stdoutClosed {
+            finalizeExit(task: task, workspacePath: workspacePath)
+            return
+        }
+        // Children that inherited stdout can keep it open after the agent exited: give the pipe a moment
+        // to drain, then stop reading, kill the leftover group and finish with what arrived.
+        Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 800_000_000) } catch { return }
+            guard let self, self.processGeneration == generation, !self.exitFinalized, !self.stdoutClosed else { return }
+            guard let proc = self.spawned else { return }
+            proc.stdoutHandle.readabilityHandler = nil
+            proc.signalGroup(SIGTERM)
+            if let pump = self.stdoutPump {
+                pump.finish { [weak self] in
+                    self?.stdoutDidClose(generation: generation, task: task, workspacePath: workspacePath)
                 }
-                for trailingJson in self.ndjsonParser.flushRemaining() {
-                    self.handleParsedJsonLine(trailingJson)
-                }
-                if !remainingErr.isEmpty {
-                    let errText = String(decoding: remainingErr, as: UTF8.self)
-                    self.recentStderr += errText
-                }
-                let exitCode = proc.terminationStatus
-                if exitCode == 0 {
-                    if case .error = self.state {
-                        self.stopTimer()
-                        self.eventContinuation?.finish()
-                        return
-                    }
-                    if case .running = self.state {
-                        self.state = .ready
-                    }
-                    self.eventContinuation?.yield(.complete(ACPTaskResult(
-                        sessionId: self.sessionId ?? "completed",
-                        result: self.streamingText,
-                        totalCostUSD: nil,
-                        tokensUsed: self.codexCompletion?.tokensUsed,
-                        model: self.model
-                    )))
-                } else {
-                    let snippet = self.recentStderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    
-                    // Automatic runtime migration when `@google/gemini-cli` rejects deprecated personal OAuth (`IneligibleTierError`)
-                    let isGeminiOAuthDeprecated = self.config.type == .geminiCLI
-                        && !self.activeTurnUsesAGYBridge
-                        && (snippet.contains("IneligibleTierError") || snippet.contains("no longer supported for Gemini Code Assist"))
-                    if isGeminiOAuthDeprecated && !self.didRetryGeminiViaAGY,
-                       let agyPath = ACPHostService.resolveExecutablePath("agy") {
-                        self.didRetryGeminiViaAGY = true
-                        self.eventContinuation?.yield(.progress(ACPProgress(
-                            id: UUID().uuidString,
-                            step: 1,
-                            total: nil,
-                            message: "↪ Migrating Gemini CLI OAuth session to Google Antigravity (AGY)..."
-                        )))
-                        self.launchSubprocess(
-                            executablePath: agyPath,
-                            task: task,
-                            workspacePath: workspacePath,
-                            useAGYBridge: true,
-                            isRetry: true
-                        )
-                        return
-                    }
-                    
-                    let errMsg: String
-                    if isGeminiOAuthDeprecated {
-                        errMsg = "Google deprecated personal OAuth in `@google/gemini-cli` (IneligibleTierError). Add a Gemini API Key in Settings → AI & Agent → Direct API Key, or install Google Antigravity CLI (`agy`)."
-                    } else if !snippet.isEmpty {
-                        errMsg = "Process exited with code \(exitCode):\n\(snippet)"
-                    } else if !self.streamingText.isEmpty {
-                        // Emit partial streaming text if exit was non-zero but content was already produced
-                        self.state = .ready
-                        self.eventContinuation?.yield(.complete(ACPTaskResult(
-                            sessionId: self.sessionId ?? "completed",
-                            result: self.streamingText,
-                            totalCostUSD: nil,
-                            tokensUsed: nil,
-                            model: self.model
-                        )))
-                        self.stopTimer()
-                        self.eventContinuation?.finish()
-                        return
-                    } else {
-                        errMsg = "Process exited with code \(exitCode)"
-                    }
-                    self.state = .error(errMsg)
-                    self.eventContinuation?.yield(.error(errMsg))
-                }
+            } else {
+                self.stdoutDidClose(generation: generation, task: task, workspacePath: workspacePath)
+            }
+        }
+    }
+
+    private func stdoutDidClose(generation: UUID, task: String, workspacePath: String) {
+        guard processGeneration == generation else { return }
+        stdoutClosed = true
+        if exitObserved {
+            finalizeExit(task: task, workspacePath: workspacePath)
+        }
+    }
+
+    private func finalizeExit(task: String, workspacePath: String) {
+        guard !exitFinalized else { return }
+        exitFinalized = true
+        flushPendingYields()
+        let exitCode = spawned?.terminationStatus ?? 0
+        for request in pendingRequests.values { request.timeout?.cancel() }
+        pendingRequests.removeAll()
+        activePromptRequestId = nil
+        promptGateRequestId = nil
+        gatedPromptText = nil
+        openPermissionRequests.removeAll()
+        for term in managedTerminals.values { term.release() }
+        managedTerminals.removeAll()
+        spawned?.closeStdin()
+        spawned = nil
+        stdoutPump = nil
+
+        if exitCode == 0 {
+            if case .error = self.state {
                 self.stopTimer()
                 self.eventContinuation?.finish()
+                self.eventContinuation = nil
+                return
             }
-        }
-        
-        do {
-            try process.run()
-            state = isStandardACPProtocol ? .initializing : .running(taskId: UUID().uuidString)
-            taskStartTime = Date()
-            startTimer()
-            print("[ACP] Started \(config.type.displayName) agent (ACP v1 JSON-RPC: \(isStandardACPProtocol), AGY bridge: \(useAGYBridge))")
-            
-            if isStandardACPProtocol {
-                let initId = jsonRpcIdCounter
-                jsonRpcIdCounter += 1
-                initializeReqId = initId
-                writeJsonRpc(ACPStandardJsonRpcParser.buildInitializeRequest(id: initId))
+            if case .running = self.state {
+                self.state = .ready
+            } else if case .initializing = self.state {
+                self.state = .ready
             }
-        } catch {
-            let errMsg = "Failed to start \(config.type.displayName): \(error.localizedDescription)"
-            state = .error(errMsg)
-            print("[ACP] \(errMsg)")
-            eventContinuation?.yield(.error(errMsg))
-            eventContinuation?.finish()
+            self.eventContinuation?.yield(.complete(ACPTaskResult(
+                sessionId: self.sessionId ?? "completed",
+                result: self.streamingText,
+                totalCostUSD: nil,
+                tokensUsed: self.codexCompletion?.tokensUsed,
+                model: self.model
+            )))
+        } else {
+            let snippet = self.stderrLog.contents.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Automatic runtime migration when `@google/gemini-cli` rejects deprecated personal OAuth (`IneligibleTierError`)
+            let isGeminiOAuthDeprecated = self.config.type == .geminiCLI
+                && !self.activeTurnUsesAGYBridge
+                && (snippet.contains("IneligibleTierError") || snippet.contains("no longer supported for Gemini Code Assist"))
+            if isGeminiOAuthDeprecated && !self.didRetryGeminiViaAGY,
+               let agyPath = ACPHostService.resolveExecutablePath("agy") {
+                self.didRetryGeminiViaAGY = true
+                self.eventContinuation?.yield(.progress(ACPProgress(
+                    id: UUID().uuidString,
+                    step: 1,
+                    total: nil,
+                    message: "↪ Migrating Gemini CLI OAuth session to Google Antigravity (AGY)..."
+                )))
+                self.launchSubprocess(
+                    LaunchPlan(executable: agyPath, arguments: nil, usesACP: false, useAGYBridge: true,
+                               label: "Headless CLI · agy (Gemini bridge)", modelArgument: nil),
+                    task: task,
+                    workspacePath: workspacePath,
+                    isRetry: true
+                )
+                return
+            }
+
+            let errMsg: String
+            if isGeminiOAuthDeprecated {
+                errMsg = "Google deprecated personal OAuth in `@google/gemini-cli` (IneligibleTierError). Add a Gemini API Key in Settings → AI & Agent → Direct API Key, or install Google Antigravity CLI (`agy`)."
+            } else if !snippet.isEmpty {
+                errMsg = "Process exited with code \(exitCode):\n\(snippet)"
+            } else if !self.streamingText.isEmpty {
+                // Emit partial streaming text if exit was non-zero but content was already produced
+                self.state = .ready
+                self.eventContinuation?.yield(.complete(ACPTaskResult(
+                    sessionId: self.sessionId ?? "completed",
+                    result: self.streamingText,
+                    totalCostUSD: nil,
+                    tokensUsed: nil,
+                    model: self.model
+                )))
+                self.stopTimer()
+                self.eventContinuation?.finish()
+                self.eventContinuation = nil
+                return
+            } else {
+                errMsg = "Process exited with code \(exitCode)"
+            }
+            self.state = .error(errMsg)
+            self.eventContinuation?.yield(.error(errMsg))
         }
+        self.stopTimer()
+        self.eventContinuation?.finish()
+        self.eventContinuation = nil
     }
-    
-    /// Stop the agent process
+
+    /// Stop the agent. For a running ACP turn this follows the spec: `session/cancel`, answer every pending
+    /// permission request with `cancelled`, wait briefly for the agent's stopReason, then terminate the
+    /// process group (SIGTERM, then SIGKILL after a grace period).
     func stop() {
-        if isStandardACPProtocol, let sid = sessionId {
+        pendingLaunchToken = nil
+        let processAlive = spawned?.isRunning == true
+        if isStandardACPProtocol, processAlive, let sid = sessionId {
             writeJsonRpc(ACPStandardJsonRpcParser.buildSessionCancelNotification(sessionId: sid))
+            cancelOpenPermissionRequests()
+            pendingAcpPromptText = nil
+            promptQueuedBehindCancel = nil
+            gatedPromptText = nil
+            promptGateRequestId = nil
+            if activePromptRequestId != nil && !isStopping {
+                isStopping = true
+                state = .disconnected
+                let generation = processGeneration
+                Task { @MainActor [weak self] in
+                    do { try await Task.sleep(nanoseconds: UInt64(Self.cancelGracePeriod * 1_000_000_000)) } catch { return }
+                    guard let self, self.isStopping, self.processGeneration == generation else { return }
+                    self.finalizeStop(finishStream: true)
+                }
+                return
+            }
         }
+        finalizeStop(finishStream: true)
+    }
+
+    private func finalizeStop(finishStream: Bool) {
+        isStopping = false
         terminateCurrentProcess()
         state = .disconnected
-        eventContinuation?.finish()
-        eventContinuation = nil
+        if finishStream {
+            flushPendingYields()
+            eventContinuation?.finish()
+            eventContinuation = nil
+        }
     }
-    
+
+    /// Answers every unanswered ACP permission request with the `cancelled` outcome (spec: on session/cancel).
+    private func cancelOpenPermissionRequests() {
+        for (requestId, rpcId) in openPermissionRequests {
+            writeJsonRpc(ACPStandardJsonRpcParser.buildPermissionCancelledResponse(requestId: rpcId))
+            if let idx = pendingPermissions.firstIndex(where: { $0.id == requestId && $0.isApproved == nil }) {
+                pendingPermissions[idx].isApproved = false
+            }
+        }
+        openPermissionRequests.removeAll()
+    }
+
     /// Reset session state so subsequent commands start a fresh, isolated conversation
     func resetSession() {
         // An explicit "new conversation": let the agent free the old session (sessionCapabilities.close).
-        if isStandardACPProtocol, let sid = sessionId, let proc = process, proc.isRunning,
+        if isStandardACPProtocol, let sid = sessionId, spawned?.isRunning == true,
            ACPSessionCapabilities.supports(acpAgentCapabilities, "close") {
-            let closeId = jsonRpcIdCounter
-            jsonRpcIdCounter += 1
+            let closeId = nextRequestId()
+            track(closeId, method: "session/close", timeout: nil)
             writeJsonRpc(ACPStandardJsonRpcParser.buildSessionCloseRequest(id: closeId, sessionId: sid))
         }
+        isStopping = false
         terminateCurrentProcess()
         sessionId = nil
         contextUsage = nil
@@ -492,27 +859,200 @@ class ACPAgentSession: ObservableObject, Identifiable {
         events = []
         pendingPermissions = []
     }
-    
+
     /// Send a follow-up message to an ongoing ACP or AGY session via stdin
     func sendInput(_ message: String) {
-        if isStandardACPProtocol, let sid = sessionId {
-            let reqId = jsonRpcIdCounter
-            jsonRpcIdCounter += 1
-            writeJsonRpc(ACPStandardJsonRpcParser.buildSessionPromptRequest(id: reqId, sessionId: sid, text: message))
+        if isStandardACPProtocol, sessionId != nil, spawned?.isRunning == true {
+            dispatchPrompt(message)
             return
         }
-        guard let pipe = stdinPipe,
+        guard let proc = spawned, proc.stdinHandle != nil,
               config.type == .agy else { return }
-        
+
         // AGY uses NDJSON with event field on stdin
         let msg: [String: Any] = ["event": "user_message", "user_message": ["content": message]]
         if let data = try? JSONSerialization.data(withJSONObject: msg) {
             var d = data
-            d.append("\n".data(using: .utf8)!)
-            try? pipe.fileHandleForWriting.write(contentsOf: d)
+            d.append(0x0A)
+            proc.write(d)
         }
     }
-    
+
+    // MARK: - Model / Mode / Config selection (ACP)
+
+    /// Select a model for this agent. On a live ACP session it is applied right away with
+    /// `session/set_model` (or `session/set_config_option` for a model config option); during a turn, or
+    /// before a session exists, it is applied before the next prompt / right after `session/new`.
+    func selectModel(_ modelId: String) {
+        guard let requested = Self.normalizedRequestedModel(modelId) else { return }
+        if requested != requestedModelId { lastUnavailableModelReported = nil }
+        requestedModelId = requested
+        if !isStandardACPProtocol { model = requested }
+        guard isStandardACPProtocol, spawned?.isRunning == true, sessionId != nil,
+              activePromptRequestId == nil, promptGateRequestId == nil else { return }
+        _ = sendModelChangeIfNeeded()
+    }
+
+    /// `session/set_mode` with one of `availableModes` (or the mode config option).
+    func selectMode(_ modeId: String) {
+        guard isStandardACPProtocol, spawned?.isRunning == true, let sid = sessionId else { return }
+        if let option = configOptions.first(where: { $0.isModeSelector }), !availableModes.contains(where: { $0.id == modeId }) {
+            setConfigOption(option.id, value: modeId)
+            return
+        }
+        guard modeId != currentModeId else { return }
+        let id = nextRequestId()
+        track(id, method: "session/set_mode", payload: modeId, timeout: 15)
+        writeJsonRpc(ACPStandardJsonRpcParser.buildSessionSetModeRequest(id: id, sessionId: sid, modeId: modeId))
+    }
+
+    /// `session/set_config_option` for any option the agent advertised.
+    func setConfigOption(_ configId: String, value: String) {
+        guard isStandardACPProtocol, spawned?.isRunning == true, let sid = sessionId,
+              configOptions.contains(where: { $0.id == configId }) else { return }
+        let id = nextRequestId()
+        track(id, method: "session/set_config_option", payload: "\(configId)\u{1F}\(value)", timeout: 15)
+        writeJsonRpc(ACPStandardJsonRpcParser.buildSessionSetConfigOptionRequest(id: id, sessionId: sid, configId: configId, value: value))
+    }
+
+    /// Sends the request that switches the live session to `requestedModelId`; returns its id, or nil when
+    /// nothing has to change (already current, agent has no model control, or the model is not offered).
+    private func sendModelChangeIfNeeded() -> Int? {
+        guard let sid = sessionId, let wanted = requestedModelId else { return nil }
+        switch modelControl {
+        case .none:
+            return nil
+        case .configOption(let configId):
+            guard let option = configOptions.first(where: { $0.id == configId }) else { return nil }
+            if option.currentValue?.caseInsensitiveCompare(wanted) == .orderedSame { return nil }
+            guard let choice = option.options.first(where: { $0.value.caseInsensitiveCompare(wanted) == .orderedSame }) else {
+                reportUnavailableModel(wanted)
+                return nil
+            }
+            let id = nextRequestId()
+            track(id, method: "session/set_config_option", payload: "\(configId)\u{1F}\(choice.value)", timeout: 15)
+            writeJsonRpc(ACPStandardJsonRpcParser.buildSessionSetConfigOptionRequest(id: id, sessionId: sid, configId: configId, value: choice.value))
+            return id
+        case .setModel:
+            if let current = currentModelId, current.caseInsensitiveCompare(wanted) == .orderedSame { return nil }
+            guard let match = availableModels.first(where: { $0.id.caseInsensitiveCompare(wanted) == .orderedSame }) else {
+                reportUnavailableModel(wanted)
+                return nil
+            }
+            let id = nextRequestId()
+            track(id, method: "session/set_model", payload: match.id, timeout: 15)
+            writeJsonRpc(ACPStandardJsonRpcParser.buildSessionSetModelRequest(id: id, sessionId: sid, modelId: match.id))
+            return id
+        }
+    }
+
+    private func reportUnavailableModel(_ wanted: String) {
+        guard lastUnavailableModelReported != wanted else { return }
+        lastUnavailableModelReported = wanted
+        requestedModelId = nil
+        let current = currentModelId ?? "the agent's default"
+        processEvent(.systemInfo(ACPSystemInfo(
+            message: "\(config.name) does not offer model '\(wanted)'; using \(current).",
+            subtype: "model_unavailable"
+        )))
+        ACPHostService.shared.sessionModelStateDidChange(self)
+    }
+
+    /// Sends a prompt on the live session, first switching model when the user picked a different one.
+    private func dispatchPrompt(_ text: String) {
+        guard let sid = sessionId else {
+            pendingAcpPromptText = text
+            return
+        }
+        if let gateId = sendModelChangeIfNeeded() {
+            promptGateRequestId = gateId
+            gatedPromptText = text
+            return
+        }
+        sendPromptNow(text, sessionId: sid)
+    }
+
+    private func sendPromptNow(_ text: String, sessionId sid: String) {
+        state = .running(taskId: sid)
+        let id = nextRequestId()
+        track(id, method: "session/prompt", timeout: nil)
+        activePromptRequestId = id
+        writeJsonRpc(ACPStandardJsonRpcParser.buildSessionPromptRequest(id: id, sessionId: sid, text: text))
+    }
+
+    private func releasePromptGate(_ id: Int) {
+        guard promptGateRequestId == id else { return }
+        promptGateRequestId = nil
+        if let text = gatedPromptText, let sid = sessionId {
+            gatedPromptText = nil
+            sendPromptNow(text, sessionId: sid)
+        }
+    }
+
+    /// Applies `models` / `modes` / `configOptions` from a session/new, load or resume result.
+    private func applySessionSetup(_ setup: ACPSessionSetup, replaceAll: Bool) {
+        if let options = setup.configOptions {
+            configOptions = options
+        } else if replaceAll {
+            configOptions = []
+        }
+        if let option = ACPSessionSetup.modelOption(in: configOptions) {
+            modelControl = .configOption(option.id)
+            availableModels = option.options.map { ACPSessionModel(id: $0.value, name: $0.name, description: $0.description) }
+            currentModelId = option.currentValue
+        } else if setup.hasModelsField {
+            modelControl = .setModel
+            availableModels = setup.models
+            currentModelId = setup.currentModelId
+        } else if replaceAll {
+            modelControl = .none
+            availableModels = []
+            currentModelId = nil
+        }
+        if setup.hasModesField {
+            availableModes = setup.modes
+            currentModeId = setup.currentModeId
+        } else if let modeOption = configOptions.first(where: { $0.isModeSelector }) {
+            availableModes = modeOption.options.map { ACPSessionMode(id: $0.value, name: $0.name, description: $0.description) }
+            currentModeId = modeOption.currentValue
+        } else if replaceAll {
+            availableModes = []
+            currentModeId = nil
+        }
+        if let current = currentModelId { model = current }
+        publishAgentModels()
+    }
+
+    /// Re-derives the model / mode state after a `config_option_update` or `set_config_option` result.
+    private func applyConfigOptions(_ options: [ACPConfigOption]) {
+        var setup = ACPSessionSetup()
+        setup.configOptions = options
+        if case .setModel = modelControl {
+            setup.hasModelsField = true
+            setup.models = availableModels
+            setup.currentModelId = currentModelId
+        }
+        if !availableModes.isEmpty && !options.contains(where: { $0.isModeSelector }) {
+            setup.hasModesField = true
+            setup.modes = availableModes
+            setup.currentModeId = currentModeId
+        }
+        applySessionSetup(setup, replaceAll: false)
+    }
+
+    /// Publishes the agent's own model list so this agent's model picker shows exactly that list.
+    private func publishAgentModels() {
+        guard !availableModels.isEmpty else { return }
+        let engineId = config.type.engineId
+        ACPLiveModelRegistry.set(availableModels.map(\.id), for: engineId)
+        LocalEcosystemDiscovery.shared.applyAgentReportedModels(
+            engineId: engineId,
+            models: availableModels.map { AIModelDefinition(id: $0.id, name: $0.name, provider: engineId, badge: "ACP LIVE") },
+            currentModelId: currentModelId
+        )
+        ACPHostService.shared.sessionModelStateDidChange(self)
+    }
+
     /// Respond to a permission request (supports both ACP v1 `session/request_permission` and legacy AGY)
     /// Decides an agent's permission request according to this agent's permission mode, asking the user
     /// through MicroCode's approval prompt when the mode requires it. Always answers, so the agent never hangs.
@@ -544,11 +1084,12 @@ class ACPAgentSession: ObservableObject, Identifiable {
 
     func respondToPermission(_ requestId: String, approved: Bool) {
         let request = pendingPermissions.first(where: { $0.id == requestId })
-        if let idx = pendingPermissions.firstIndex(where: { $0.id == requestId }) {
-            pendingPermissions[idx].isApproved = approved
-        }
         if isStandardACPProtocol {
-            let rpcId: Any = Int(requestId) ?? requestId
+            // Answer each ACP request exactly once; requests cancelled by stop() or a dead process are ignored.
+            guard let rpcId = openPermissionRequests.removeValue(forKey: requestId) else { return }
+            if let idx = pendingPermissions.firstIndex(where: { $0.id == requestId }) {
+                pendingPermissions[idx].isApproved = approved
+            }
             if let request, !request.options.isEmpty {
                 // Echo the agent-defined optionId; with no matching option, decline via `cancelled`.
                 if let optionId = request.optionId(approved: approved) {
@@ -562,8 +1103,11 @@ class ACPAgentSession: ObservableObject, Identifiable {
             }
             return
         }
+        if let idx = pendingPermissions.firstIndex(where: { $0.id == requestId }) {
+            pendingPermissions[idx].isApproved = approved
+        }
         // For legacy AGY agents that use stdin for permission responses
-        if config.type == .agy, let pipe = stdinPipe {
+        if config.type == .agy, let proc = spawned, proc.stdinHandle != nil {
             let response: [String: Any] = [
                 "type": "permission_response",
                 "request_id": requestId,
@@ -571,18 +1115,16 @@ class ACPAgentSession: ObservableObject, Identifiable {
             ]
             if let data = try? JSONSerialization.data(withJSONObject: response) {
                 var d = data
-                d.append("\n".data(using: .utf8)!)
-                try? pipe.fileHandleForWriting.write(contentsOf: d)
+                d.append(0x0A)
+                proc.write(d)
             }
         }
     }
     
     // MARK: - Process Configuration
     
-    private func configureProcess(_ process: Process, executablePath: String, task: String, workspacePath: String) {
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.currentDirectoryURL = URL(fileURLWithPath: workspacePath)
-        
+    /// Environment for an agent process (ACP adapter or headless CLI).
+    private func buildEnvironment(workspacePath: String, executablePath: String) -> [String: String] {
         // Build isolated environment: purge session IDs and internal backend tokens
         var env = ProcessInfo.processInfo.environment
         env.removeValue(forKey: "MICROCODE_LOCAL_API_TOKEN")
@@ -601,30 +1143,12 @@ class ACPAgentSession: ObservableObject, Identifiable {
             env.removeValue(forKey: k)
         }
         
-        // Ensure robust standard Unix & developer tool PATH for macOS GUI apps
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let standardPaths = [
-            "\(home)/.local/bin",
-            "\(home)/.opencode/bin",
-            "\(home)/.codex/plugins/.plugin-appserver/codex-cli/bin",
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "\(home)/.cargo/bin",
-            "\(home)/.bun/bin",
-            "\(home)/.npm-global/bin",
-            "/usr/bin",
-            "/bin",
-            "/usr/sbin",
-            "/sbin"
-        ]
-        let currentPath = env["PATH"] ?? "/usr/bin:/bin"
-        var pathComponents = currentPath.components(separatedBy: ":")
-        for p in standardPaths.reversed() {
-            if !pathComponents.contains(p) {
-                pathComponents.insert(p, at: 0)
-            }
-        }
-        env["PATH"] = pathComponents.joined(separator: ":")
+        // Robust developer tool PATH for macOS GUI apps: the binary's own directory first (so `#!/usr/bin/env node`
+        // adapters installed under nvm/volta find their node), standard locations, the login-shell PATH, then ours.
+        env["PATH"] = ACPToolEnvironment.augmentedPATH(
+            existing: env["PATH"] ?? "/usr/bin:/bin",
+            extraLeading: [URL(fileURLWithPath: executablePath).deletingLastPathComponent().path]
+        )
         
         // Forward configured API keys from MicroCode settings if not already in env
         let geminiKey = UserDefaults.standard.string(forKey: "gemini_api_key") ?? ""
@@ -687,21 +1211,16 @@ class ACPAgentSession: ObservableObject, Identifiable {
         for (key, value) in config.environment {
             env[key] = value
         }
-        process.environment = env
-        
+        return env
+    }
+
+    /// Vendor headless CLI arguments (fallback when no ACP adapter is available).
+    private func buildHeadlessArguments(executablePath: String, task: String, workspacePath: String) -> [String] {
+        let effectiveType: ACPAgentType = activeTurnUsesAGYBridge ? .agy : config.type
         let safeExtraArgs = effectiveType.supportsEffortFlag
             ? config.arguments
             : ACPAgentConfig.stripEffortArguments(config.arguments)
-        
-        // If launched in standard ACP 1.0 JSON-RPC mode, pass only the ACP flags (prompt is sent over JSON-RPC stdio)
-        if isStandardACPProtocol {
-            if effectiveType == .goose && !safeExtraArgs.contains("acp") {
-                process.arguments = ["acp"] + safeExtraArgs
-            } else {
-                process.arguments = safeExtraArgs
-            }
-            return
-        }
+        let process = HeadlessArgumentSink()
         
         // Build arguments based on agent type (CLI fallback mode)
         switch effectiveType {
@@ -776,6 +1295,12 @@ class ACPAgentSession: ObservableObject, Identifiable {
             args += [task]
             process.arguments = args
         }
+        return process.arguments
+    }
+
+    /// Collects the argv built by the per-agent switch above.
+    private final class HeadlessArgumentSink {
+        var arguments: [String] = []
     }
     
     /// Build Claude Code CLI arguments (with automatic MicroCode IDE MCP Superpower Bridge)
@@ -793,39 +1318,14 @@ class ACPAgentSession: ObservableObject, Identifiable {
             args += ["--mcp-config", bridgePath]
         }
         
+        // The user's chosen model id is passed through unchanged (Claude Code accepts full model names and
+        // its own aliases); only "auto" / "default" mean "let the CLI decide" and omit the flag.
         var resolvedModelAlias: String? = nil
         if let rawModel = model?.trimmingCharacters(in: .whitespacesAndNewlines), !rawModel.isEmpty {
             let lower = rawModel.lowercased()
-            let sanitizedModel: String?
-            if lower == "auto" || lower == "default" {
-                sanitizedModel = nil
-            } else if lower.contains("5-5")
-                || lower.hasSuffix("-thinking")
-                || lower.hasSuffix("-high")
-                || lower.hasSuffix("-medium")
-                || lower.hasSuffix("-low")
-                || lower.contains("argon")
-                || lower.contains("gemini")
-                || lower.contains("gemma")
-                || lower.contains("gpt")
-                || lower.contains("deepseek")
-                || lower.contains("qwen")
-                || lower.contains("glm")
-                || lower.contains("/") {
-                // Non-Anthropic or AGY-exclusive tiered model IDs map to official Claude CLI aliases
-                if lower.contains("opus") {
-                    sanitizedModel = "opus"
-                } else if lower.contains("haiku") {
-                    sanitizedModel = "haiku"
-                } else {
-                    sanitizedModel = "sonnet"
-                }
-            } else {
-                sanitizedModel = rawModel
-            }
-            resolvedModelAlias = sanitizedModel
-            if let m = sanitizedModel {
-                args += ["--model", m]
+            if lower != "auto" && lower != "default" {
+                resolvedModelAlias = rawModel
+                args += ["--model", rawModel]
             }
         }
         
@@ -833,7 +1333,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
         // so anything that would ask is denied instead of stalling (reads still work).
         if config.permissionMode.allowsCLIBypass {
             args += ["--dangerously-skip-permissions"]
-        } else if let executablePath, ACPCLICapabilities.helpMentions(executablePath, flag: "--permission-prompts") {
+        } else if executablePath != nil, headlessClaudeSupportsPermissionPrompts {
             args += ["--permission-prompts", "none"]
         }
         
@@ -864,8 +1364,10 @@ class ACPAgentSession: ObservableObject, Identifiable {
         // Full Auto only; otherwise read-only plan mode so print mode never waits on an unanswerable prompt.
         args += config.permissionMode.allowsCLIBypass ? ["--dangerously-skip-permissions"] : ["--mode", "plan"]
         
-        let resolvedModel = Self.normalizeAGYModel(model)
-        args += ["--model", resolvedModel]
+        // Pass the chosen id through; with no choice, let `agy` use its own default model.
+        if let chosen = Self.normalizedRequestedModel(model), !chosen.contains("/") {
+            args += ["--model", Self.normalizeAGYModel(chosen)]
+        }
         
         // If continuing an established MicroCode ACP conversation, resume it:
         if let sid = sessionId {
@@ -881,121 +1383,46 @@ class ACPAgentSession: ObservableObject, Identifiable {
         return args
     }
     
-    /// Normalizes MicroCode catalog model IDs into exact model slugs accepted by `agy --model`
+    /// Last-resort `agy --model` value for callers that must always pass a model and have none:
+    /// the first model `agy models` reported, else AGY's long-standing default slug.
+    nonisolated static var agyFallbackModel: String {
+        ACPLiveModelRegistry.ids(for: "agy").first ?? "gemini-3.8-flash-low"
+    }
+
+    /// Model id for `agy --model`. The chosen id is passed through unchanged (no allow-list rewriting);
+    /// an id that matches a live `agy models` entry case-insensitively is returned in AGY's spelling, and a
+    /// bare family alias (`opus`, `sonnet`, `haiku`, `flash`, `pro`) is mapped to the first live AGY model of
+    /// that family because `agy` itself does not accept bare aliases. Empty / provider-qualified ids
+    /// (`vendor/model`) cannot be AGY models and fall back to `agyFallbackModel`.
     nonisolated static func normalizeAGYModel(_ rawModel: String?) -> String {
         guard let raw = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
-              !raw.contains("/"),
-              raw != "gemini-3-flash-agent" else {
-            return "gemini-3.8-flash-low"
+              !raw.contains("/") else {
+            return agyFallbackModel
+        }
+        let live = ACPLiveModelRegistry.ids(for: "agy")
+        if let exact = live.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
+            return exact
         }
         let lower = raw.lowercased()
-        
-        // Exact live AGY model families (`agy models`)
-        if lower.hasPrefix("gemini-4-argon-")
-            && ["gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high"].contains(lower) {
-            return lower
+        if ["opus", "sonnet", "haiku", "flash", "pro"].contains(lower),
+           let family = live.first(where: { $0.lowercased().contains(lower) }) {
+            return family
         }
-        if lower.hasPrefix("gemini-3.8-flash-")
-            && ["gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"].contains(lower) {
-            return lower
-        }
-        if lower.hasPrefix("claude-opus-5-5-")
-            && ["claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high"].contains(lower) {
-            return lower
-        }
-        if lower.hasPrefix("claude-sonnet-5-5-")
-            && ["claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high"].contains(lower) {
-            return lower
-        }
-        if lower.hasPrefix("gpt-oss-") {
-            return lower
-        }
-        
-        // Map any legacy/stale Claude model IDs (e.g. `claude-opus-4-6-thinking`, `claude-sonnet-4-6`, `opus`, `sonnet`)
-        if lower.contains("claude") || lower == "opus" || lower == "sonnet" || lower == "haiku" {
-            let tier: String
-            if lower.hasSuffix("-low") {
-                tier = "low"
-            } else if lower.hasSuffix("-medium") {
-                tier = "medium"
-            } else {
-                tier = "high"
-            }
-            if lower.contains("opus") {
-                return "claude-opus-5-5-\(tier)"
-            }
-            if lower.contains("haiku") {
-                return "claude-sonnet-5-5-low"
-            }
-            return "claude-sonnet-5-5-\(tier)"
-        }
-        
-        switch lower {
-        case "gemini-4-argon", "gemini-4-argon-pro", "gemini-4-argon-ultra":
-            return "gemini-4-argon-high"
-        case "gemini-3.8-pro", "gemini-3.7-pro", "gemini-3.6-pro", "gemini-3.5-pro",
-             "gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-3-pro", "gemini-3-pro-preview", "gemini-2.5-pro":
-            return "gemini-4-argon-medium"
-        case "gemini-3.8-flash", "gemini-3.8-flash-tiered":
-            return "gemini-3.8-flash-high"
-        case "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3-flash", "gemini-3-flash-preview", "gemini-2.5-flash":
-            return "gemini-3.8-flash-medium"
-        case "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview", "gemini-2.5-flash-lite":
-            return "gemini-3.8-flash-low"
-        default:
-            if lower.contains("argon") || lower.contains("pro") {
-                return "gemini-4-argon-medium"
-            }
-            return "gemini-3.8-flash-low"
-        }
+        return raw
     }
     
-    /// Sanitizes MicroCode catalog model IDs into valid `@google/gemini-cli` (`-m`) model aliases
+    /// Model id for `gemini -m`. Gemini CLI accepts any model id and its own aliases, so the chosen id is
+    /// passed through; only empty / "auto" / "default" mean "let the CLI decide" (nil = omit `-m`).
     nonisolated static func sanitizeGeminiCLIModel(_ rawModel: String?) -> String? {
         guard let raw = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
         let lower = raw.lowercased()
-        let exactSupported: Set<String> = [
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-3-pro-preview",
-            "gemini-3-flash-preview",
-            "gemini-3.1-pro-preview",
-            "gemini-3.1-pro-preview-customtools",
-            "gemini-3.1-flash-lite",
-            "gemini-3.1-flash-lite-preview",
-            "gemini-3.5-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3.8-flash",
-            "gemma-4-31b-it",
-            "gemma-4-26b-a4b-it"
-        ]
-        if exactSupported.contains(lower) {
-            return lower
+        if lower == "auto" || lower == "default" || lower == "agent default" {
+            return nil
         }
-        if lower == "gemini-3.1-pro" {
-            return "gemini-3.1-pro-preview"
-        }
-        if lower == "gemini-3-pro" {
-            return "gemini-3-pro-preview"
-        }
-        if lower == "gemini-3-flash" {
-            return "gemini-3-flash-preview"
-        }
-        if lower.hasPrefix("gemini-3.8-flash") {
-            return "gemini-3.8-flash"
-        }
-        if lower.contains("flash-lite") {
-            return "gemini-2.5-flash-lite"
-        }
-        if lower.contains("flash") {
-            return "gemini-2.5-flash"
-        }
-        // Map AGY-exclusive (`gemini-4-argon*`) or non-Gemini leftover IDs to Gemini CLI's flagship default
-        return "gemini-2.5-pro"
+        return raw
     }
     
     /// Disables broken or unauthenticated `mcp-remote` OAuth MCP entries in AGY's `mcp_config.json`
@@ -1222,21 +1649,26 @@ class ACPAgentSession: ObservableObject, Identifiable {
     }
     
     // MARK: - Stream Processing
-    
-    private func handleStdout(_ data: Data) {
-        let jsonLines = ndjsonParser.feed(data)
-        for json in jsonLines {
+
+    /// One coalesced batch of parsed stdout lines (parsed off the main thread by `ACPStdoutPump`).
+    private func handleStdoutBatch(_ lines: [[String: Any]], generation: UUID) {
+        guard processGeneration == generation else { return }
+        batchDepth += 1
+        for json in lines {
+            guard processGeneration == generation else { break }
             handleParsedJsonLine(json)
         }
+        batchDepth -= 1
+        if batchDepth == 0 { flushPendingYields() }
     }
-    
+
     private func handleParsedJsonLine(_ json: [String: Any]) {
         // 1. Check if this is a standard ACP 1.0 JSON-RPC 2.0 frame
         if (json["jsonrpc"] as? String) == "2.0" {
             handleAcpJsonRpcFrame(json)
             return
         }
-        
+
         // 2. Vendor-specific CLI NDJSON stream parsers
         let effectiveType: ACPAgentType = activeTurnUsesAGYBridge ? .agy : config.type
         let frameType = json["type"] as? String ?? ""
@@ -1288,227 +1720,416 @@ class ACPAgentSession: ObservableObject, Identifiable {
                 parsedEvents = [ev]
             }
         }
-        
+
         for parsedEvent in parsedEvents {
             processEvent(parsedEvent)
         }
     }
-    
+
+    /// JSON-RPC ids this client sends are integers; tolerate agents that echo them as strings.
+    private static func rpcInt(_ value: Any?) -> Int? {
+        if let n = value as? NSNumber { return n.intValue }
+        if let s = value as? String { return Int(s) }
+        return nil
+    }
+
+    private static func rpcIdString(_ value: Any) -> String {
+        if let n = value as? NSNumber { return n.stringValue }
+        if let s = value as? String { return s }
+        return "\(value)"
+    }
+
     /// Handles bidirectional JSON-RPC 2.0 Agent Client Protocol (ACP v1) messages
     private func handleAcpJsonRpcFrame(_ json: [String: Any]) {
-        // Handle incoming agent -> client requests (`fs/read_text_file`, `fs/write_text_file`, `session/request_permission`)
-        if let method = json["method"] as? String, let reqId = json["id"] {
-            let params = json["params"] as? [String: Any] ?? [:]
-            switch method {
-            case "fs/read_text_file":
-                guard let path = params["path"] as? String else {
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Missing path"]])
-                    return
+        if let method = json["method"] as? String {
+            if let reqId = json["id"], !(reqId is NSNull) {
+                handleAgentRequest(method: method, requestId: reqId, json: json)
+            } else {
+                // Notification (`session/update`, …)
+                for ev in ACPStandardJsonRpcParser.parseEvents(json) {
+                    processEvent(ev)
                 }
-                let resolved = resolveWorkspacePath(path)
-                guard isPathInsideWorkspace(resolved) else {
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Path outside workspace"]])
-                    return
-                }
-                do {
-                    let content = try String(contentsOfFile: resolved, encoding: .utf8)
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": ["content": content]])
-                } catch {
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32000, "message": error.localizedDescription]])
-                }
-                return
-                
-            case "fs/write_text_file":
-                guard let path = params["path"] as? String,
-                      let content = params["content"] as? String else {
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Missing path or content"]])
-                    return
-                }
-                let resolved = resolveWorkspacePath(path)
-                guard isPathInsideWorkspace(resolved) else {
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Path outside workspace"]])
-                    return
-                }
-                do {
-                    let url = URL(fileURLWithPath: resolved)
-                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try content.write(to: url, atomically: true, encoding: .utf8)
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": [:] as [String: Any]])
-                } catch {
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32000, "message": error.localizedDescription]])
-                }
-                return
-                
-            case "session/request_permission":
-                if config.permissionMode == .fullAuto {
-                    let options = (params["options"] as? [[String: Any]]) ?? []
-                    let allowId = options.first(where: { ($0["kind"] as? String)?.hasPrefix("allow") == true })?["optionId"] as? String ?? "allow_once"
-                    writeJsonRpc(ACPStandardJsonRpcParser.buildPermissionResponse(requestId: reqId, optionId: allowId))
-                    return
-                }
-                
-            case "terminal/create":
-                let cmd = (params["command"] as? String) ?? "/bin/zsh"
-                let cmdArgs = (params["args"] as? [String]) ?? []
-                let cwd = (params["cwd"] as? String).map { resolveWorkspacePath($0) }
-                    ?? (activeWorkspacePath.isEmpty ? FileManager.default.currentDirectoryPath : activeWorkspacePath)
-                let termId = "term_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
-                let proc = Process()
-                let pipe = Pipe()
-                if cmd.hasPrefix("/") {
-                    proc.executableURL = URL(fileURLWithPath: cmd)
-                    proc.arguments = cmdArgs
+            }
+            return
+        }
+
+        // A response to one of our requests: route by the method we sent.
+        let error = json["error"] as? [String: Any]
+        guard let respId = Self.rpcInt(json["id"]), let pending = pendingRequests.removeValue(forKey: respId) else {
+            if let error {
+                let message = error["message"] as? String ?? "ACP JSON-RPC error"
+                if json["id"] == nil || json["id"] is NSNull, activePromptRequestId != nil {
+                    // The agent could not parse a request while a turn waits on it: end the turn instead of hanging.
+                    processEvent(.error(message))
                 } else {
-                    proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-                    let fullLine = ([cmd] + cmdArgs).joined(separator: " ")
-                    proc.arguments = ["-lc", fullLine]
+                    processEvent(.systemInfo(ACPSystemInfo(message: "\(config.name): \(message)", subtype: "rpc_error")))
                 }
-                proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
-                proc.standardOutput = pipe
-                proc.standardError = pipe
-                var env = ProcessInfo.processInfo.environment
-                if let envArr = params["env"] as? [[String: Any]] {
-                    for entry in envArr {
-                        if let k = entry["name"] as? String, let v = entry["value"] as? String {
-                            env[k] = v
-                        }
-                    }
-                }
-                proc.environment = env
-                do {
-                    try proc.run()
-                    managedTerminals[String(termId)] = ACPManagedTerminal(id: String(termId), process: proc, pipe: pipe)
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": ["terminalId": String(termId)]])
-                } catch {
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32000, "message": error.localizedDescription]])
-                }
-                return
+            }
+            return
+        }
+        pending.timeout?.cancel()
+        handleResponse(method: pending.method, id: respId, payload: pending.payload,
+                       result: json["result"] as? [String: Any] ?? [:], error: error)
+    }
 
-            case "terminal/output":
-                guard let termId = params["terminalId"] as? String,
-                      let term = managedTerminals[termId] else {
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Unknown terminalId"]])
-                    return
-                }
-                var res: [String: Any] = [
-                    "output": term.currentOutput(),
-                    "truncated": false
-                ]
-                if !term.process.isRunning {
-                    res["exitStatus"] = ["exitCode": Int(term.process.terminationStatus)]
-                }
-                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": res])
-                return
-
-            case "terminal/wait_for_exit":
-                guard let termId = params["terminalId"] as? String,
-                      let term = managedTerminals[termId] else {
-                    writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Unknown terminalId"]])
-                    return
-                }
-                let proc = term.process
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    proc.waitUntilExit()
-                    let code = Int(proc.terminationStatus)
-                    DispatchQueue.main.async {
-                        self?.writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": ["exitCode": code]])
-                    }
-                }
-                return
-
-            case "terminal/kill":
-                if let termId = params["terminalId"] as? String, let term = managedTerminals[termId] {
-                    term.stop()
-                }
-                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": [:] as [String: Any]])
-                return
-
-            case "terminal/release":
-                if let termId = params["terminalId"] as? String, let term = managedTerminals.removeValue(forKey: termId) {
-                    term.stop()
-                }
-                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": [:] as [String: Any]])
-                return
-
-            case "session/request_permission":
-                break // surfaced as a .permissionRequest event and answered via resolvePermission
-
-            default:
-                // Every request must be answered; an unanswered one blocks the agent indefinitely.
-                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32601, "message": "Method not found: \(method)"]])
+    private func handleResponse(method: String, id: Int, payload: String?, result: [String: Any], error: [String: Any]?) {
+        let errorMessage = error.map { ($0["message"] as? String) ?? "ACP JSON-RPC error" }
+        switch method {
+        case "initialize":
+            if let errorMessage {
+                failHandshake("\(config.name) rejected `initialize`: \(errorMessage)")
                 return
             }
-        }
+            acpAgentCapabilities = result["agentCapabilities"] as? [String: Any] ?? [:]
+            acpAuthMethodIds = (result["authMethods"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+            bootstrapSession()
 
-        // `session/resume` refused (unknown / expired session): start a fresh session instead.
-        if let respId = json["id"] as? Int, respId == sessionResumeReqId, json["error"] != nil {
-            sessionResumeReqId = nil
-            resumeTargetSessionId = nil
+        case "authenticate":
+            if let errorMessage {
+                failHandshake("\(config.name) authentication failed: \(errorMessage). Sign in with the agent's own CLI and try again.")
+                return
+            }
             sendSessionNew()
-            return
-        }
 
-        // `session/new` refused for missing auth: authenticate once with the agent's first advertised method.
-        if let respId = json["id"] as? Int, respId == sessionNewReqId, json["error"] != nil,
-           !didAttemptAcpAuthentication, let methodId = acpAuthMethodIds.first {
-            didAttemptAcpAuthentication = true
-            let authId = jsonRpcIdCounter
-            jsonRpcIdCounter += 1
-            authenticateReqId = authId
-            writeJsonRpc(["jsonrpc": "2.0", "id": authId, "method": "authenticate", "params": ["methodId": methodId]])
-            return
-        }
-        
-        // Progress handshake state machine (`initialize` -> `session/new` -> `session/prompt`)
-        if let respId = json["id"] as? Int, let result = json["result"] as? [String: Any] {
-            if respId == initializeReqId || respId == authenticateReqId {
-                if respId == initializeReqId {
-                    acpAgentCapabilities = result["agentCapabilities"] as? [String: Any] ?? [:]
-                    acpAuthMethodIds = (result["authMethods"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
-                }
-                // The agent process restarted but this conversation already has a session: resume it (no replay)
-                // when the agent supports it, so context survives a restart instead of silently starting over.
-                if ACPSessionCapabilities.bootstrapMethod(agentCapabilities: acpAgentCapabilities, previousSessionId: sessionId) == "session/resume",
-                   let previous = sessionId {
-                    let resumeId = jsonRpcIdCounter
-                    jsonRpcIdCounter += 1
-                    sessionResumeReqId = resumeId
-                    resumeTargetSessionId = previous
-                    writeJsonRpc(ACPStandardJsonRpcParser.buildSessionResumeRequest(id: resumeId, sessionId: previous, cwd: acpWorkingDirectory))
+        case "session/new":
+            if let errorMessage {
+                // Refused for missing auth: authenticate once with the agent's first advertised method.
+                if !didAttemptAcpAuthentication, let methodId = acpAuthMethodIds.first {
+                    didAttemptAcpAuthentication = true
+                    let authId = nextRequestId()
+                    // Authentication can open a browser sign-in, so it gets a longer bound than the handshake.
+                    track(authId, method: "authenticate", timeout: 180)
+                    writeJsonRpc(["jsonrpc": "2.0", "id": authId, "method": "authenticate", "params": ["methodId": methodId]])
                     return
                 }
+                failHandshake("\(config.name) could not start a session: \(errorMessage)")
+                return
+            }
+            guard let sid = result["sessionId"] as? String, !sid.isEmpty else {
+                failHandshake("\(config.name) answered `session/new` without a sessionId.")
+                return
+            }
+            applySessionSetup(ACPSessionSetup.parse(result), replaceAll: true)
+            sessionDidBecomeReady(sid)
+
+        case "session/resume", "session/load":
+            let target = resumeTargetSessionId ?? payload
+            resumeTargetSessionId = nil
+            guard errorMessage == nil, let sid = target else {
+                // Unknown / expired session: start a fresh session instead.
                 sendSessionNew()
                 return
-            } else if let sid = (respId == sessionNewReqId ? result["sessionId"] as? String : nil)
-                        ?? (respId == sessionResumeReqId ? resumeTargetSessionId : nil) {
-                sessionResumeReqId = nil
-                resumeTargetSessionId = nil
-                self.sessionId = sid
-                self.state = .running(taskId: sid)
-                processEvent(.sessionInit(ACPSessionInit(sessionId: sid, model: self.model, tools: [], capabilities: ["acp-v1"])))
-                if let prompt = pendingAcpPromptText {
-                    pendingAcpPromptText = nil
-                    let promptId = jsonRpcIdCounter
-                    jsonRpcIdCounter += 1
-                    writeJsonRpc(ACPStandardJsonRpcParser.buildSessionPromptRequest(id: promptId, sessionId: sid, text: prompt))
+            }
+            applySessionSetup(ACPSessionSetup.parse(result), replaceAll: false)
+            sessionDidBecomeReady(sid)
+
+        case "session/prompt":
+            // Only the current turn's response may end the stream; an older, superseded turn's answer is ignored.
+            guard activePromptRequestId == id else { return }
+            activePromptRequestId = nil
+            if let next = promptQueuedBehindCancel {
+                promptQueuedBehindCancel = nil
+                if !isStopping {
+                    // The cancelled turn ended: run the prompt that superseded it on the same stream.
+                    dispatchPrompt(next)
+                    return
                 }
-                return
+            }
+            if let errorMessage {
+                processEvent(.error(errorMessage))
+            } else {
+                let stopReason = result["stopReason"] as? String ?? "end_turn"
+                let usage = result["usage"] as? [String: Any]
+                processEvent(.complete(ACPTaskResult(
+                    sessionId: "acp_turn_\(stopReason)",
+                    result: "",
+                    totalCostUSD: nil,
+                    tokensUsed: (usage?["totalTokens"] as? NSNumber)?.intValue,
+                    model: currentModelId ?? model
+                )))
+            }
+            if isStopping {
+                flushPendingYields()
+                finalizeStop(finishStream: true)
+            }
+
+        case "session/set_model":
+            if let errorMessage {
+                processEvent(.systemInfo(ACPSystemInfo(message: "\(config.name) could not switch model: \(errorMessage)", subtype: "rpc_error")))
+                requestedModelId = nil
+                ACPHostService.shared.sessionModelStateDidChange(self)
+            } else if let modelId = payload {
+                currentModelId = modelId
+                model = modelId
+                publishAgentModels()
+            }
+            releasePromptGate(id)
+
+        case "session/set_config_option":
+            if let errorMessage {
+                processEvent(.systemInfo(ACPSystemInfo(message: "\(config.name) could not change a session option: \(errorMessage)", subtype: "rpc_error")))
+                if case .configOption(let configId) = modelControl, payload?.hasPrefix(configId + "\u{1F}") == true {
+                    requestedModelId = nil
+                    ACPHostService.shared.sessionModelStateDidChange(self)
+                }
+            } else if result["configOptions"] != nil {
+                applyConfigOptions(ACPSessionSetup.parseConfigOptions(result["configOptions"]))
+            } else if let payload {
+                let parts = payload.components(separatedBy: "\u{1F}")
+                if parts.count == 2 {
+                    let updated = configOptions.map { option -> ACPConfigOption in
+                        guard option.id == parts[0] else { return option }
+                        return ACPConfigOption(id: option.id, name: option.name, description: option.description,
+                                               category: option.category, type: option.type,
+                                               currentValue: parts[1], options: option.options)
+                    }
+                    applyConfigOptions(updated)
+                }
+            }
+            releasePromptGate(id)
+
+        case "session/set_mode":
+            if let errorMessage {
+                processEvent(.systemInfo(ACPSystemInfo(message: "\(config.name) could not switch mode: \(errorMessage)", subtype: "rpc_error")))
+            } else if let modeId = payload {
+                currentModeId = modeId
+            }
+
+        default:
+            // e.g. session/close: an error here must never end the turn.
+            if let errorMessage {
+                processEvent(.systemInfo(ACPSystemInfo(message: "\(config.name) `\(method)` failed: \(errorMessage)", subtype: "rpc_error")))
             }
         }
-        
-        for ev in ACPStandardJsonRpcParser.parseEvents(json) {
-            processEvent(ev)
+    }
+
+    private func handleRequestTimeout(method: String, id: Int, after seconds: TimeInterval) {
+        switch method {
+        case "initialize", "session/new", "session/resume", "session/load", "authenticate":
+            let hint = transportLabel.map { " (\($0))" } ?? ""
+            failHandshake("\(config.name)\(hint) did not answer `\(method)` within \(Int(seconds)) s. Check that the agent is installed, signed in, and starts in a terminal; then try again.")
+        case "session/set_model", "session/set_config_option", "session/set_mode":
+            processEvent(.systemInfo(ACPSystemInfo(message: "\(config.name) did not confirm `\(method)` within \(Int(seconds)) s.", subtype: "rpc_timeout")))
+            releasePromptGate(id)
+        default:
+            break
         }
     }
-    
+
+    /// A failed handshake ends the turn with a clear error and stops the agent process.
+    private func failHandshake(_ message: String) {
+        processEvent(.error(message))
+        flushPendingYields()
+        terminateCurrentProcess()
+        state = .error(message)
+    }
+
+    /// After `initialize` (or `authenticate`): resume the previous conversation when the agent supports it, else open a new session.
+    private func bootstrapSession() {
+        if ACPSessionCapabilities.bootstrapMethod(agentCapabilities: acpAgentCapabilities, previousSessionId: sessionId) == "session/resume",
+           let previous = sessionId {
+            let resumeId = nextRequestId()
+            resumeTargetSessionId = previous
+            track(resumeId, method: "session/resume", payload: previous, timeout: Self.handshakeTimeout)
+            writeJsonRpc(ACPStandardJsonRpcParser.buildSessionResumeRequest(id: resumeId, sessionId: previous, cwd: acpWorkingDirectory))
+            return
+        }
+        sendSessionNew()
+    }
+
+    private func sessionDidBecomeReady(_ sid: String) {
+        self.sessionId = sid
+        processEvent(.sessionInit(ACPSessionInit(sessionId: sid, model: currentModelId, tools: [], capabilities: ["acp-v1"])))
+        if let prompt = pendingAcpPromptText {
+            pendingAcpPromptText = nil
+            dispatchPrompt(prompt)
+        } else {
+            // A user selection made before the session existed is applied now.
+            _ = sendModelChangeIfNeeded()
+            state = .ready
+        }
+    }
+
+    /// Requests the agent sends to the client (`fs/*`, `terminal/*`, `session/request_permission`).
+    private func handleAgentRequest(method: String, requestId reqId: Any, json: [String: Any]) {
+        let params = json["params"] as? [String: Any] ?? [:]
+        switch method {
+        case "fs/read_text_file":
+            guard let path = params["path"] as? String else {
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Missing path"]])
+                return
+            }
+            let resolved = resolveWorkspacePath(path)
+            guard isPathInsideWorkspace(resolved) else {
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Path outside workspace"]])
+                return
+            }
+            do {
+                var content = try String(contentsOfFile: resolved, encoding: .utf8)
+                // Optional `line` (1-based) and `limit` (number of lines) per the ACP spec.
+                let line = (params["line"] as? NSNumber)?.intValue
+                let limit = (params["limit"] as? NSNumber)?.intValue
+                if line != nil || limit != nil {
+                    let lines = content.components(separatedBy: "\n")
+                    // Clamp before any arithmetic: agent-supplied values may be Int.min / Int.max (overflow traps).
+                    let startLine = max(line ?? 1, 1)
+                    let start = min(startLine - 1, lines.count)
+                    let end = limit.map { start + min(max($0, 0), lines.count - start) } ?? lines.count
+                    content = lines[start..<end].joined(separator: "\n")
+                }
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": ["content": content]])
+            } catch {
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32000, "message": error.localizedDescription]])
+            }
+
+        case "fs/write_text_file":
+            guard let path = params["path"] as? String,
+                  let content = params["content"] as? String else {
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Missing path or content"]])
+                return
+            }
+            let resolved = resolveWorkspacePath(path)
+            guard isPathInsideWorkspace(resolved) else {
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Path outside workspace"]])
+                return
+            }
+            do {
+                let url = URL(fileURLWithPath: resolved)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try content.write(to: url, atomically: true, encoding: .utf8)
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": [:] as [String: Any]])
+            } catch {
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32000, "message": error.localizedDescription]])
+            }
+
+        case "session/request_permission":
+            if config.permissionMode == .fullAuto {
+                let options = (params["options"] as? [[String: Any]]) ?? []
+                let allowId = options.first(where: { ($0["kind"] as? String)?.hasPrefix("allow") == true })?["optionId"] as? String ?? "allow_once"
+                writeJsonRpc(ACPStandardJsonRpcParser.buildPermissionResponse(requestId: reqId, optionId: allowId))
+                return
+            }
+            if isStopping {
+                // The turn is being cancelled: answer immediately per spec.
+                writeJsonRpc(ACPStandardJsonRpcParser.buildPermissionCancelledResponse(requestId: reqId))
+                return
+            }
+            let permissionKey = "\(Self.rpcIdString(reqId))@\(processGeneration.uuidString.prefix(8))"
+            openPermissionRequests[permissionKey] = reqId
+            // Surfaced as a .permissionRequest event and answered via resolvePermission / respondToPermission.
+            for ev in ACPStandardJsonRpcParser.parseEvents(json) {
+                if case .permissionRequest(var request) = ev {
+                    request.id = permissionKey
+                    processEvent(.permissionRequest(request))
+                } else {
+                    processEvent(ev)
+                }
+            }
+
+        case "terminal/create":
+            let cmd = (params["command"] as? String) ?? "/bin/zsh"
+            let cmdArgs = (params["args"] as? [String]) ?? []
+            let cwd = (params["cwd"] as? String).map { resolveWorkspacePath($0) }
+                ?? (activeWorkspacePath.isEmpty ? FileManager.default.currentDirectoryPath : activeWorkspacePath)
+            let termId = "term_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
+            let executable: String
+            let arguments: [String]
+            if cmd.hasPrefix("/") {
+                executable = cmd
+                arguments = cmdArgs
+            } else {
+                executable = "/bin/zsh"
+                arguments = ["-lc", ([cmd] + cmdArgs.map(Self.shellQuoted)).joined(separator: " ")]
+            }
+            var env = ProcessInfo.processInfo.environment
+            env.removeValue(forKey: "MICROCODE_LOCAL_API_TOKEN")
+            if let envArr = params["env"] as? [[String: Any]] {
+                for entry in envArr {
+                    if let k = entry["name"] as? String, let v = entry["value"] as? String {
+                        env[k] = v
+                    }
+                }
+            }
+            let byteLimit = (params["outputByteLimit"] as? NSNumber)?.intValue
+            do {
+                let proc = try ACPSpawnedProcess.spawn(
+                    executable: executable,
+                    arguments: arguments,
+                    environment: env,
+                    currentDirectory: cwd,
+                    pipeStdin: false,
+                    separateStderr: false
+                )
+                managedTerminals[String(termId)] = ACPManagedTerminal(id: String(termId), process: proc, outputByteLimit: byteLimit)
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": ["terminalId": String(termId)]])
+            } catch {
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32000, "message": error.localizedDescription]])
+            }
+
+        case "terminal/output":
+            guard let termId = params["terminalId"] as? String,
+                  let term = managedTerminals[termId] else {
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Unknown terminalId"]])
+                return
+            }
+            let snapshot = term.snapshot()
+            var res: [String: Any] = [
+                "output": snapshot.output,
+                "truncated": snapshot.truncated
+            ]
+            if let exitStatus = term.exitStatusPayload {
+                res["exitStatus"] = exitStatus
+            }
+            writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": res])
+
+        case "terminal/wait_for_exit":
+            guard let termId = params["terminalId"] as? String,
+                  let term = managedTerminals[termId] else {
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Unknown terminalId"]])
+                return
+            }
+            let generation = processGeneration
+            let requestIdBox = ACPRequestIdBox(reqId)
+            term.process.onExit { [weak self, weak term] _ in
+                DispatchQueue.main.async {
+                    guard let self, self.processGeneration == generation else { return }
+                    let status = term?.exitStatusPayload ?? ["exitCode": NSNull(), "signal": NSNull()]
+                    self.writeJsonRpc(["jsonrpc": "2.0", "id": requestIdBox.value, "result": status])
+                }
+            }
+
+        case "terminal/kill":
+            if let termId = params["terminalId"] as? String, let term = managedTerminals[termId] {
+                term.stop()
+            }
+            writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": [:] as [String: Any]])
+
+        case "terminal/release":
+            if let termId = params["terminalId"] as? String, let term = managedTerminals.removeValue(forKey: termId) {
+                term.release()
+            }
+            writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "result": [:] as [String: Any]])
+
+        default:
+            // Every request must be answered; an unanswered one blocks the agent indefinitely.
+            writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32601, "message": "Method not found: \(method)"]])
+        }
+    }
+
+    private static func shellQuoted(_ arg: String) -> String {
+        guard !arg.isEmpty else { return "''" }
+        let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./=:,+@%")
+        if arg.unicodeScalars.allSatisfy({ safe.contains($0) }) { return arg }
+        return "'" + arg.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     private var acpWorkingDirectory: String {
         activeWorkspacePath.isEmpty ? FileManager.default.currentDirectoryPath : activeWorkspacePath
     }
 
     private func sendSessionNew() {
-        let newSessId = jsonRpcIdCounter
-        jsonRpcIdCounter += 1
-        sessionNewReqId = newSessId
+        let newSessId = nextRequestId()
+        track(newSessId, method: "session/new", timeout: Self.handshakeTimeout)
         writeJsonRpc(ACPStandardJsonRpcParser.buildSessionNewRequest(id: newSessId, cwd: acpWorkingDirectory))
     }
 
@@ -1517,55 +2138,106 @@ class ACPAgentSession: ObservableObject, Identifiable {
         let base = activeWorkspacePath.isEmpty ? FileManager.default.currentDirectoryPath : activeWorkspacePath
         return URL(fileURLWithPath: base).appendingPathComponent(path).standardizedFileURL.path
     }
-    
+
     private func isPathInsideWorkspace(_ targetPath: String) -> Bool {
         guard !activeWorkspacePath.isEmpty else { return true }
         let wsURL = URL(fileURLWithPath: activeWorkspacePath).standardizedFileURL.resolvingSymlinksInPath()
         let targetURL = URL(fileURLWithPath: targetPath).standardizedFileURL.resolvingSymlinksInPath()
         return targetURL.path == wsURL.path || targetURL.path.hasPrefix(wsURL.path + "/")
     }
-    
+
+    // MARK: - Event dispatch (immediate state, coalesced delivery)
+
+    /// Applies an event's state changes now; delivery to the stream is coalesced per stdout batch.
     private func processEvent(_ event: ACPStreamEvent) {
-        if config.type == .codexEngine, case .complete(let result) = event {
+        if config.type == .codexEngine, !isStandardACPProtocol, case .complete(let result) = event {
             codexCompletion = result
             return // emit completion once, after the process actually exits
         }
-        events.append(event)
-        eventContinuation?.yield(event)
-        if isStandardACPProtocol, event.endsACPTurn {
-            // A persistent ACP agent keeps running between turns, so process exit never ends the stream.
-            // The `session/prompt` response ends this turn: finish it so `for await` consumers return.
-            eventContinuation?.finish()
-            eventContinuation = nil
+        applySideEffects(of: event)
+        pendingYield.append(event)
+        if batchDepth == 0 { flushPendingYields() }
+    }
+
+    /// Yields pending events (adjacent text / thinking chunks merged into one event) and records them.
+    private func flushPendingYields() {
+        guard !pendingYield.isEmpty else { return }
+        let batch = Self.coalesce(pendingYield)
+        pendingYield.removeAll(keepingCapacity: true)
+        appendToEventLog(batch)
+        for event in batch {
+            guard let continuation = eventContinuation else { break }
+            continuation.yield(event)
+            if isStandardACPProtocol, event.endsACPTurn {
+                // A persistent ACP agent keeps running between turns, so process exit never ends the stream.
+                // The `session/prompt` response ends this turn: finish it so `for await` consumers return.
+                continuation.finish()
+                eventContinuation = nil
+            }
         }
-        
+    }
+
+    private static func coalesce(_ events: [ACPStreamEvent]) -> [ACPStreamEvent] {
+        guard events.count > 1 else { return events }
+        var merged: [ACPStreamEvent] = []
+        merged.reserveCapacity(events.count)
+        for event in events {
+            if let last = merged.last {
+                switch (last, event) {
+                case (.text(let a), .text(let b)):
+                    merged[merged.count - 1] = .text(a + b)
+                    continue
+                case (.thinking(let a), .thinking(let b)):
+                    merged[merged.count - 1] = .thinking(a + b)
+                    continue
+                default:
+                    break
+                }
+            }
+            merged.append(event)
+        }
+        return merged
+    }
+
+    /// `events` is a bounded ring: past the cap the oldest events are dropped (amortized in chunks).
+    private func appendToEventLog(_ batch: [ACPStreamEvent]) {
+        guard !batch.isEmpty else { return }
+        var log = events
+        log.append(contentsOf: batch)
+        if log.count > Self.maxRetainedEvents + 250 {
+            log.removeFirst(log.count - Self.maxRetainedEvents)
+        }
+        events = log
+    }
+
+    private func applySideEffects(of event: ACPStreamEvent) {
         switch event {
         case .text(let text):
             streamingText += text
-            
+
         case .thinking:
             break // Collected in events array
-            
+
         case .toolCall:
             break // Displayed as cards
-            
+
         case .toolResult:
             break // Displayed as result cards
-            
+
         case .permissionRequest(let req):
             pendingPermissions.append(req)
-            
+
         case .error(let msg):
             state = .error(msg)
             print("[ACP/\(config.type.rawValue)] Error: \(msg)")
-            
+
         case .complete(let result):
             if !result.sessionId.hasPrefix("acp_turn_") && result.sessionId != "completed" && result.sessionId != "unknown" {
                 sessionId = result.sessionId
             }
-            state = .ready
+            if !isStopping { state = .ready }
             stopTimer()
-            
+
         case .sessionInit(let init_):
             sessionId = init_.sessionId
             if let reportedModel = init_.model {
@@ -1576,19 +2248,23 @@ class ACPAgentSession: ObservableObject, Identifiable {
                 )
             }
             state = .running(taskId: init_.sessionId)
-            
+
         case .systemInfo(let info):
             if let usage = info.usage { contextUsage = usage }
             if let title = info.sessionTitle { sessionTitle = title }
+            if let modeId = info.modeId { currentModeId = modeId }
+            if let commands = info.commands { availableCommands = commands }
+            if let options = info.configOptions { applyConfigOptions(options) }
 
         case .progress:
             break
         }
     }
-    
+
     // MARK: - Timer
-    
+
     private func startTimer() {
+        timer?.invalidate()
         elapsedSeconds = 0
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             DispatchQueue.main.async {
@@ -1596,11 +2272,17 @@ class ACPAgentSession: ObservableObject, Identifiable {
             }
         }
     }
-    
+
     private func stopTimer() {
         timer?.invalidate()
         timer = nil
     }
+}
+
+/// Carries a JSON-RPC request id (Int or String) across a background callback.
+private final class ACPRequestIdBox: @unchecked Sendable {
+    let value: Any
+    init(_ value: Any) { self.value = value }
 }
 
 // MARK: - ACP Host Service
@@ -1614,8 +2296,12 @@ class ACPHostService: ObservableObject {
     @Published var registeredConfigs: [ACPAgentConfig] = []
     @Published var activeAgentId: UUID?
     @Published var detectedAgents: [ACPAgentType: String] = [:] // type -> path
+    /// Whether each agent type runs through a real ACP adapter right now (nil entry = not resolved yet).
+    @Published private(set) var adapterResolutions: [ACPAgentType: ACPAdapterResolution] = [:]
     
     private let configKey = "ACPAgentConfigs"
+    private var modelSelectionCancellable: AnyCancellable?
+    private var adapterRefreshTask: Task<Void, Never>?
     
     init() {
         loadConfigs()
@@ -1624,12 +2310,89 @@ class ACPHostService: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            // Synchronous: the app exits before any queued task could run.
+            ACPSpawnedProcess.terminateAllLive()
             Task { @MainActor in
                 self?.stopActiveAgent()
             }
         }
         Task { @MainActor in
             self.detectInstalledAgents()
+        }
+    }
+
+    // MARK: - ACP Adapter Status
+
+    /// Re-resolves (off the main thread, cached unless `force`) which agents can run over real ACP.
+    func refreshAdapterResolutions(force: Bool = false) {
+        adapterRefreshTask?.cancel()
+        let agentPaths = detectedAgents
+        adapterRefreshTask = Task { @MainActor [weak self] in
+            if force { ACPAdapterResolver.invalidate() }
+            for type in ACPAdapterResolver.supportedTypes {
+                if Task.isCancelled { return }
+                guard let resolution = await ACPAdapterResolver.resolve(type, agentExecutable: agentPaths[type], force: force) else { continue }
+                if self?.adapterResolutions[type] != resolution {
+                    self?.adapterResolutions[type] = resolution
+                }
+            }
+        }
+    }
+
+    /// "ACP" / "Headless CLI" summary for an agent type (nil adapter fields while still resolving).
+    func transportSummary(for type: ACPAgentType) -> (usesACP: Bool?, label: String, installCommand: String?) {
+        if let session = sessions.values.first(where: { $0.config.type == type && $0.transportLabel != nil }),
+           session.state.isActive, let label = session.transportLabel {
+            return (session.isUsingACPTransport, label, session.isUsingACPTransport ? nil : ACPAdapterResolver.installCommand(for: type))
+        }
+        guard ACPAdapterResolver.supportedTypes.contains(type) else {
+            return (false, "Headless CLI · \(type.defaultCommand)", nil)
+        }
+        guard let resolution = adapterResolutions[type] else {
+            return (nil, "Checking for an ACP adapter…", nil)
+        }
+        if resolution.usesACP && ACPAdapterResolver.prefersAdapters {
+            return (true, "ACP · \(resolution.adapterLabel)", nil)
+        }
+        return (false, "Headless CLI · \(type.defaultCommand)", resolution.installCommand)
+    }
+
+    // MARK: - Model selection → live ACP session
+
+    /// Mirrors model picker selections (`AppState.aiModel`) onto the active agent's live ACP session.
+    private func bindModelSelectionIfNeeded() {
+        guard modelSelectionCancellable == nil, let appState = AppState.shared else { return }
+        modelSelectionCancellable = appState.$aiModel
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] modelId in
+                Task { @MainActor in
+                    self?.applyModelSelection(modelId)
+                }
+            }
+    }
+
+    private func applyModelSelection(_ modelId: String) {
+        guard let appState = AppState.shared,
+              let agentId = activeAgentId,
+              let config = registeredConfigs.first(where: { $0.id == agentId }),
+              config.type.engineId == appState.aiProvider,
+              let session = sessions[agentId] else { return }
+        session.selectModel(modelId)
+    }
+
+    /// Called when a session learns the agent's models (or a requested model is not offered): keep the
+    /// active agent's picker selection on a model the agent actually has.
+    func sessionModelStateDidChange(_ session: ACPAgentSession) {
+        guard let appState = AppState.shared,
+              activeAgentId == session.id, sessions[session.id] === session,
+              session.config.type.engineId == appState.aiProvider,
+              let current = session.currentModelId, !current.isEmpty,
+              !session.availableModels.isEmpty else { return }
+        let selected = appState.aiModel
+        let offered = session.availableModels.contains { $0.id.caseInsensitiveCompare(selected) == .orderedSame }
+        if !offered && selected != current {
+            appState.aiModel = current
         }
     }
     
@@ -1660,6 +2423,8 @@ class ACPHostService: ObservableObject {
         for type in agentTypes {
             detectAgent(type)
         }
+        bindModelSelectionIfNeeded()
+        refreshAdapterResolutions()
     }
     
     /// Resolve command name or path to a verified executable path on disk
@@ -1869,6 +2634,7 @@ class ACPHostService: ObservableObject {
     
     /// Send a task to the active external agent
     func getOrCreateSession(for config: ACPAgentConfig) -> ACPAgentSession {
+        bindModelSelectionIfNeeded()
         if let existing = sessions[config.id] {
             existing.syncConfig(config)
             return existing

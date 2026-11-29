@@ -40,7 +40,46 @@ enum PlanModePolicy {
     ]
 
     /// External MCP tools have no local side-effect metadata here: allow only clearly read-style names.
-    private static let readStyleVerbs = ["get", "list", "search", "read", "fetch", "query", "find", "describe", "view", "lookup"]
+    /// The FIRST word of the tool name must be one of these (whole word, not a prefix: `listing_create` is not `list`).
+    /// `query` is deliberately absent: SQL-style `query` tools run arbitrary statements, including writes.
+    private static let readStyleVerbs: Set<String> = ["get", "list", "search", "read", "fetch", "find", "describe", "view", "lookup"]
+
+    /// Any of these words anywhere in the name makes it a write (`get_or_create_issue`, `fetch_and_merge`).
+    private static let mutatingWords: Set<String> = [
+        "create", "update", "upsert", "delete", "remove", "send", "post", "put", "patch", "write", "set", "add",
+        "insert", "drop", "merge", "move", "rename", "upload", "publish", "reply", "exec", "execute", "run",
+        "replace", "edit", "modify", "save", "submit", "approve", "close", "archive", "invite", "assign",
+        "commit", "push", "deploy", "trigger", "start", "stop", "kill", "cancel", "transfer", "pay", "share",
+        "grant", "revoke", "enable", "disable", "install", "uninstall", "clear", "reset", "import", "sync"
+    ]
+
+    /// Splits `getOrCreateIssue` / `list_repo-files` into lowercase words.
+    static func nameWords(_ name: String) -> [String] {
+        var words: [String] = []
+        var current = ""
+        var previousWasLower = false
+        for ch in name {
+            if ch == "_" || ch == "-" || ch == "." || ch == " " {
+                if !current.isEmpty { words.append(current.lowercased()); current = "" }
+                previousWasLower = false
+                continue
+            }
+            if ch.isUppercase && previousWasLower && !current.isEmpty {
+                words.append(current.lowercased()); current = ""
+            }
+            current.append(ch)
+            previousWasLower = ch.isLowercase || ch.isNumber
+        }
+        if !current.isEmpty { words.append(current.lowercased()) }
+        return words
+    }
+
+    /// True only for a clearly read-style external MCP tool name (used by plan mode, Chat mode and Cmd-K).
+    static func isReadStyleMCPToolName(_ leaf: String) -> Bool {
+        let words = nameWords(leaf)
+        guard let first = words.first, readStyleVerbs.contains(first) else { return false }
+        return !words.contains(where: { mutatingWords.contains($0) })
+    }
 
     static func isAllowedWhileLocked(toolName: String, arguments: [String: Any], isReadOnlyShell: (String) -> Bool) -> Bool {
         if readOnlyTools.contains(toolName) { return true }
@@ -53,9 +92,9 @@ enum PlanModePolicy {
             return isReadOnlyShell(command)
         }
         if toolName.hasPrefix("mcp__") {
-            let leaf = toolName.split(separator: "_").last.map(String.init)?.lowercased() ?? ""
-            let fullLeaf = toolName.components(separatedBy: "__").last?.lowercased() ?? leaf
-            return readStyleVerbs.contains { fullLeaf.hasPrefix($0) || fullLeaf.hasPrefix($0 + "_") }
+            // Keep the original case so camelCase names split into words.
+            let fullLeaf = toolName.components(separatedBy: "__").last ?? ""
+            return isReadStyleMCPToolName(fullLeaf)
         }
         return false
     }

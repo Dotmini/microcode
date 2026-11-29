@@ -341,26 +341,28 @@ public final class PNSGanglionRouter: ObservableObject {
             .union([tractPotentials.max(by: { $0.value < $1.value })?.key ?? .mcpCodeAST])
 
         let taskCategory = Self.classifyTaskCategory(prompt)
-        let queryTokens = prompt.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { $0.count >= 3 }
+        let queryTokens = ToolRetrieval.tokenize(prompt)
 
-        // Stage 2: Ganglion Intra-Tract Synaptic Scoring
-        var scored: [(fullName: String, serverName: String, tract: PNSNerveTractKind, isHibernated: Bool, score: Double)] = []
+        // Stage 2: Ganglion Intra-Tract Synaptic Scoring — Okapi BM25 over server name (2×), tool name (3×) and
+        // description, with stop words removed and identifiers split, then boosted by tract gain and Hebbian W_e.
+        let documents = candidatePool.map { entry in
+            ToolRetrieval.Document(
+                id: "mcp__\(entry.serverName)__\(entry.tool.name)",
+                fields: toolSearchFields(serverName: entry.serverName, toolName: entry.tool.name, description: entry.tool.description)
+            )
+        }
+        var relevance: [String: (score: Double, strong: Bool)] = [:]
+        for hit in ToolRetrieval.rank(query: queryTokens, documents: documents) {
+            relevance[hit.id] = (hit.score, hit.strongMatch)
+        }
+        let topRelevance = relevance.values.map { $0.score }.max() ?? 0
+
+        var scored: [(fullName: String, serverName: String, tract: PNSNerveTractKind, isHibernated: Bool, score: Double, strong: Bool)] = []
 
         for entry in candidatePool {
             let fullName = "mcp__\(entry.serverName)__\(entry.tool.name)"
             let tractGain = activeTracts.contains(entry.tract) ? (tractPotentials[entry.tract] ?? 0.5) : 0.15
-
-            var lexical: Double = 1.0
-            let sLower = entry.serverName.lowercased()
-            let tLower = entry.tool.name.lowercased()
-            let dLower = entry.tool.description.lowercased()
-            for tok in queryTokens {
-                if sLower.contains(tok) { lexical += 16.0 }
-                if tLower.contains(tok) { lexical += 13.0 }
-                if dLower.contains(tok) { lexical += 4.5 }
-            }
+            let hit = relevance[fullName]
 
             // Modulate by Hebbian Synaptic Weight W_e (Myelination boost / LTD inhibition)
             var synapticMultiplier = 1.0
@@ -377,21 +379,25 @@ public final class PNSGanglionRouter: ObservableObject {
                 }
             }
 
-            // Require an actual lexical match in the prompt (or a myelinated project synapse)
-            // so unrelated external MCP servers (e.g. AlloyDB / BigQuery) are not eagerly mounted on unrelated turns.
-            guard lexical > 1.0 || isMyelinatedEdge else { continue }
+            // Require real relevance (a name/server token hit, or a description match that is both distinctive and
+            // close to the best match) or a myelinated project synapse, so unrelated external MCP servers are not
+            // eagerly mounted because the prompt shares a generic word with their descriptions.
+            let bm25 = hit?.score ?? 0
+            let strong = hit?.strong ?? false
+            let relevant = strong || (bm25 >= 1.5 && bm25 >= topRelevance * 0.35)
+            guard relevant || isMyelinatedEdge else { continue }
 
-            let baseAffinity = activeTracts.contains(entry.tract) ? 1.5 : 0.0
-            let finalScore = (lexical + baseAffinity) * (0.55 + tractGain) * synapticMultiplier
-            scored.append((fullName, entry.serverName, entry.tract, entry.isHibernated, finalScore))
+            let baseAffinity = activeTracts.contains(entry.tract) ? 0.75 : 0.0
+            let finalScore = (bm25 + baseAffinity) * (0.55 + tractGain) * synapticMultiplier
+            scored.append((fullName, entry.serverName, entry.tract, entry.isHibernated, finalScore, strong))
         }
 
-        scored.sort { $0.score > $1.score }
-        let winners = Array(scored.prefix(maxTools).filter { $0.score >= 5.0 })
+        scored.sort { $0.score == $1.score ? $0.fullName < $1.fullName : $0.score > $1.score }
+        let winners = Array(scored.prefix(maxTools).filter { $0.score >= 0.6 })
 
         // Lazy-awaken any hibernated MCP server whose tool won synaptic activation
         for winner in winners where winner.isHibernated {
-            if let conn = manager.connections[winner.serverName], !conn.isConnected, lexicalHitStrongEnough(winner.score) {
+            if let conn = manager.connections[winner.serverName], !conn.isConnected, winner.strong || lexicalHitStrongEnough(winner.score) {
                 conn.start()
                 recordMCPImpulse(serverName: winner.serverName, tract: winner.tract)
             }
@@ -402,8 +408,29 @@ public final class PNSGanglionRouter: ObservableObject {
         return selectedNames
     }
 
+    /// Tokenized BM25 fields for one tool, cached by name + description (tokenizing 1,000+ descriptions on every
+    /// turn was the router's main cost).
+    private var toolFieldCache: [String: (descriptionHash: Int, fields: [(tokens: [String], weight: Int)])] = [:]
+
+    func toolSearchFields(serverName: String, toolName: String, description: String) -> [(tokens: [String], weight: Int)] {
+        let key = "\(serverName)\u{1}\(toolName)"
+        let descHash = description.hashValue
+        if let cached = toolFieldCache[key], cached.descriptionHash == descHash {
+            return cached.fields
+        }
+        // One-line description is enough signal and keeps long schema prose from diluting BM25 length norms.
+        let fields: [(tokens: [String], weight: Int)] = [
+            (ToolRetrieval.tokenize(serverName.replacingOccurrences(of: "-", with: " ")), 2),
+            (ToolRetrieval.tokenize(toolName), 3),
+            (ToolRetrieval.tokenize(String(description.prefix(600))), 1)
+        ]
+        if toolFieldCache.count > 4_000 { toolFieldCache.removeAll(keepingCapacity: true) }
+        toolFieldCache[key] = (descHash, fields)
+        return fields
+    }
+
     private func lexicalHitStrongEnough(_ score: Double) -> Bool {
-        score >= 6.0
+        score >= 3.0
     }
 
     /// Filters tool schema dictionary list for a SubAgent so it mounts only its role's MCP Nerve Tracts.

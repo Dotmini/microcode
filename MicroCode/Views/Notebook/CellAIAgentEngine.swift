@@ -979,7 +979,6 @@ enum CellAIModelMenuPresenter {
         roleBinding: Binding<String>? = nil,
         onOpenConnections: @escaping () -> Void
     ) {
-        Task { await AIModelCatalog.shared.refreshIfNeeded(force: false) }
         let rootMenu = NSMenu(title: "Select Cell Mode AI")
         rootMenu.autoenablesItems = false
 
@@ -987,6 +986,12 @@ enum CellAIModelMenuPresenter {
         let curMode = currentSel.effectiveKeyMode(appState: appState)
         let curProv = currentSel.effectiveProvider(appState: appState)
         let curMod = currentSel.effectiveModel(appState: appState)
+
+        // Live lists: force-refresh the provider in use the moment the picker opens (others via TTL); the binder
+        // rebuilds the open submenus in place as results arrive, and refreshes a provider when its submenu opens.
+        AIModelCatalog.shared.refreshForModelPicker(activeProviderID: curProv, keyMode: curMode)
+        let liveBinder = LiveModelMenuBinder()
+        defer { liveBinder.stop() }
 
         // Optional Per-Cell Default Inheritance Item
         if let selBinding = selection {
@@ -1058,48 +1063,66 @@ enum CellAIModelMenuPresenter {
                 }
             }
 
-            if prov == .aipass {
-                let allModels = prov.modelInfos
-                let chatModels = allModels.filter { !AIClient.isAiPassMediaModel($0.modelID) && !["IMAGE", "VIDEO", "MUSIC"].contains($0.badge) }
-                let imgModels = allModels.filter { $0.badge == "IMAGE" || AIClient.isAiPassImageModel($0.modelID) }
-                let vidModels = allModels.filter { $0.badge == "VIDEO" || AIClient.isAiPassVideoModel($0.modelID) }
-                let musModels = allModels.filter { $0.badge == "MUSIC" || AIClient.isAiPassMusicModel($0.modelID) }
+            liveBinder.bind(
+                provMenu,
+                onOpen: { SubscriptionAuthManager.shared.refreshLiveModelsIfStale(for: prov) },
+                signature: {
+                    let ids = prov.modelInfos.map { "\($0.modelID)|\($0.badge)" }.joined(separator: ",")
+                    return "\(ids)#\(prov.liveModelListSummary)"
+                },
+                build: { menu in
+                    let allModels = prov.modelInfos
+                    menu.addItem(makeActionItem(prov.liveModelListSummary, systemImage: "antenna.radiowaves.left.and.right", enabled: false))
+                    menu.addItem(.separator())
+                    if prov == .aipass {
+                        let chatModels = allModels.filter { !AIClient.isAiPassMediaModel($0.modelID) && !["IMAGE", "VIDEO", "MUSIC"].contains($0.badge) }
+                        let imgModels = allModels.filter { $0.badge == "IMAGE" || AIClient.isAiPassImageModel($0.modelID) }
+                        let vidModels = allModels.filter { $0.badge == "VIDEO" || AIClient.isAiPassVideoModel($0.modelID) }
+                        let musModels = allModels.filter { $0.badge == "MUSIC" || AIClient.isAiPassMusicModel($0.modelID) }
 
-                let chatSub = NSMenu(title: "Chat")
-                chatModels.forEach { chatSub.addItem(makeSubItem($0)) }
-                provMenu.addItem(makeSubmenuItem("Chat, Coding & Reasoning (\(chatModels.count))", brandKey: "aipass", submenu: chatSub))
+                        let chatSub = NSMenu(title: "Chat")
+                        chatModels.forEach { chatSub.addItem(makeSubItem($0)) }
+                        menu.addItem(makeSubmenuItem("Chat, Coding & Reasoning (\(chatModels.count))", brandKey: "aipass", submenu: chatSub))
 
-                if !imgModels.isEmpty {
-                    let imgSub = NSMenu(title: "Image")
-                    imgModels.forEach { imgSub.addItem(makeSubItem($0)) }
-                    provMenu.addItem(makeSubmenuItem("Image Generation (\(imgModels.count))", brandKey: "aipass", submenu: imgSub))
-                }
-                if !vidModels.isEmpty {
-                    let vidSub = NSMenu(title: "Video")
-                    vidModels.forEach { vidSub.addItem(makeSubItem($0)) }
-                    provMenu.addItem(makeSubmenuItem("Video Generation (\(vidModels.count))", brandKey: "aipass", submenu: vidSub))
-                }
-                if !musModels.isEmpty {
-                    let musSub = NSMenu(title: "Music")
-                    musModels.forEach { musSub.addItem(makeSubItem($0)) }
-                    provMenu.addItem(makeSubmenuItem("Audio & Music Generation (\(musModels.count))", brandKey: "aipass", submenu: musSub))
-                }
-            } else {
-                for subModel in prov.modelInfos.prefix(100) {
-                    provMenu.addItem(makeSubItem(subModel))
-                }
-            }
+                        if !imgModels.isEmpty {
+                            let imgSub = NSMenu(title: "Image")
+                            imgModels.forEach { imgSub.addItem(makeSubItem($0)) }
+                            menu.addItem(makeSubmenuItem("Image Generation (\(imgModels.count))", brandKey: "aipass", submenu: imgSub))
+                        }
+                        if !vidModels.isEmpty {
+                            let vidSub = NSMenu(title: "Video")
+                            vidModels.forEach { vidSub.addItem(makeSubItem($0)) }
+                            menu.addItem(makeSubmenuItem("Video Generation (\(vidModels.count))", brandKey: "aipass", submenu: vidSub))
+                        }
+                        if !musModels.isEmpty {
+                            let musSub = NSMenu(title: "Music")
+                            musModels.forEach { musSub.addItem(makeSubItem($0)) }
+                            menu.addItem(makeSubmenuItem("Audio & Music Generation (\(musModels.count))", brandKey: "aipass", submenu: musSub))
+                        }
+                    } else if let families = AIModelCatalog.menuFamilyGroups(allModels, id: { $0.modelID }) {
+                        // Long lists are grouped by family instead of being cut off.
+                        for family in families {
+                            let familyMenu = NSMenu(title: family.title)
+                            familyMenu.autoenablesItems = false
+                            family.items.forEach { familyMenu.addItem(makeSubItem($0)) }
+                            menu.addItem(makeSubmenuItem(family.title, brandKey: prov.rawValue, submenu: familyMenu))
+                        }
+                    } else {
+                        allModels.forEach { menu.addItem(makeSubItem($0)) }
+                    }
 
-            provMenu.addItem(.separator())
-            if isConn {
-                provMenu.addItem(makeActionItem("Fetch Live Models Now", systemImage: "arrow.clockwise") {
-                    Task { await SubscriptionAuthManager.shared.fetchLiveModels(for: prov) }
-                })
-            } else {
-                provMenu.addItem(makeActionItem("Connect \(prov.displayName) in Agent Connections…", systemImage: "link") {
-                    onOpenConnections()
-                })
-            }
+                    menu.addItem(.separator())
+                    if isConn {
+                        menu.addItem(makeActionItem("Fetch Live Models Now", systemImage: "arrow.clockwise") {
+                            Task { await SubscriptionAuthManager.shared.fetchLiveModels(for: prov) }
+                        })
+                    } else {
+                        menu.addItem(makeActionItem("Connect \(prov.displayName) in Agent Connections…", systemImage: "link") {
+                            onOpenConnections()
+                        })
+                    }
+                }
+            )
             subMenu.addItem(makeSubmenuItem("\(prov.displayName)\(isConn ? " (Active)" : "")", brandKey: prov.rawValue, submenu: provMenu))
         }
         rootMenu.addItem(makeSubmenuItem(
@@ -1113,33 +1136,75 @@ enum CellAIModelMenuPresenter {
         let byokMenu = NSMenu(title: "BYOK")
         byokMenu.autoenablesItems = false
         let acpSet: Set<String> = ["omni", "agy", "codex", "claude_code", "opencode", "zed", "gemini_cli", "cursor", "goose", "cline", "aider", "local"]
-        let byokProviders = AIModelCatalog.shared.providers.filter { !acpSet.contains($0.id) }
+        let byokProviders = AIModelCatalog.shared.providers.filter {
+            !acpSet.contains($0.id) && !AIModelCatalog.isNamespacedEngineProviderID($0.id)
+        }
         for prov in byokProviders {
-            let hasKey = hasActiveKey(prov.id, appState: appState)
-            let provMenu = NSMenu(title: prov.name)
+            let providerID = prov.id
+            let providerName = prov.name
+            let hasKey = hasActiveKey(providerID, appState: appState)
+            let provMenu = NSMenu(title: providerName)
             provMenu.autoenablesItems = false
-            for m in prov.models.prefix(100) {
-                let label = m.badge.isEmpty ? m.name : "\(m.name) (\(m.badge))"
-                let checked = (!currentSel.useGlobal || selection == nil)
-                    && curMode == "direct"
-                    && curProv == prov.id
-                    && curMod == m.id
-                provMenu.addItem(makeActionItem(label, brandKey: prov.id, checked: checked) {
-                    commitChoice(keyMode: "direct", provider: prov.id, model: m.id)
-                })
+            liveBinder.bind(
+                provMenu,
+                onOpen: {
+                    // Opening a provider's submenu fetches its current list (at most once a minute per provider).
+                    Task { await AIModelCatalog.shared.refreshProvider(providerID, force: false, maxAge: 60) }
+                },
+                signature: {
+                    let ids = AIModelCatalog.shared.models(for: providerID).map { "\($0.id)|\($0.badge)" }.joined(separator: ",")
+                    return "\(ids)#\(AIModelCatalog.shared.statusSummary(for: providerID))"
+                },
+                build: { menu in
+                    let models = AIModelCatalog.shared.models(for: providerID)
+                    menu.addItem(makeActionItem(
+                        AIModelCatalog.shared.statusSummary(for: providerID),
+                        systemImage: "antenna.radiowaves.left.and.right",
+                        enabled: false
+                    ))
+                    menu.addItem(.separator())
+                    let addModelItem: (AIModelDefinition, NSMenu) -> Void = { m, target in
+                        let label = m.badge.isEmpty ? m.name : "\(m.name) (\(m.badge))"
+                        let checked = (!currentSel.useGlobal || selection == nil)
+                            && curMode == "direct"
+                            && curProv == providerID
+                            && curMod == m.id
+                        target.addItem(makeActionItem(label, brandKey: providerID, checked: checked) {
+                            commitChoice(keyMode: "direct", provider: providerID, model: m.id)
+                        })
+                    }
+                    if let families = AIModelCatalog.menuFamilyGroups(models, id: { $0.id }) {
+                        // Long lists (OpenRouter, Together, NVIDIA…) are grouped by family instead of being cut off.
+                        for family in families {
+                            let familyMenu = NSMenu(title: family.title)
+                            familyMenu.autoenablesItems = false
+                            family.items.forEach { addModelItem($0, familyMenu) }
+                            menu.addItem(makeSubmenuItem(family.title, brandKey: providerID, submenu: familyMenu))
+                        }
+                    } else {
+                        models.forEach { addModelItem($0, menu) }
+                    }
+                    menu.addItem(.separator())
+                    if hasKey || providerID == "9router" || providerID == "custom" {
+                        menu.addItem(makeActionItem("Fetch Live Models Now", systemImage: "arrow.clockwise") {
+                            Task { await AIModelCatalog.shared.fetchLiveModelsForProvider(providerID) }
+                        })
+                    } else {
+                        menu.addItem(makeActionItem("Set \(providerName) API Key in Settings…", systemImage: "key") {
+                            appState.showingSettingsDialog = true
+                        })
+                    }
+                }
+            )
+            let suffix = providerID == "9router" ? (hasKey ? " (Ready)" : " (localhost:20128)") : (hasKey ? "" : " (No Key)")
+            let providerItem = makeSubmenuItem("\(providerName)\(suffix)", brandKey: providerID, submenu: provMenu)
+            liveBinder.trackTitle(of: providerItem) {
+                let count = AIModelCatalog.shared.models(for: providerID).count
+                let state = AIModelCatalog.shared.status(for: providerID)
+                let liveTag = state.isRefreshing ? " ↻" : (state.isLive ? " · \(count) live" : "")
+                return "\(providerName)\(suffix)\(liveTag)"
             }
-            provMenu.addItem(.separator())
-            if hasKey || prov.id == "9router" {
-                provMenu.addItem(makeActionItem("Fetch Live Models Now", systemImage: "arrow.clockwise") {
-                    Task { await AIModelCatalog.shared.fetchLiveModelsForProvider(prov.id) }
-                })
-            } else {
-                provMenu.addItem(makeActionItem("Set \(prov.name) API Key in Settings…", systemImage: "key") {
-                    appState.showingSettingsDialog = true
-                })
-            }
-            let suffix = prov.id == "9router" ? (hasKey ? " (Ready)" : " (localhost:20128)") : (hasKey ? "" : " (No Key)")
-            byokMenu.addItem(makeSubmenuItem("\(prov.name)\(suffix)", brandKey: prov.id, submenu: provMenu))
+            byokMenu.addItem(providerItem)
         }
         rootMenu.addItem(makeSubmenuItem(
             "BYOK & Smart Routers (Gemini, Claude, OpenAI, DeepSeek, 9Router…)",
@@ -1281,7 +1346,7 @@ enum CellAIModelMenuPresenter {
         })
         rootMenu.addItem(makeActionItem("Rescan Local Engines & Cloud APIs", systemImage: "arrow.triangle.2.circlepath") {
             Task {
-                await AIModelCatalog.shared.refreshLiveProviderModels()
+                await AIModelCatalog.shared.refreshLiveProviderModels(force: true)
                 await LocalEcosystemDiscovery.shared.refresh(force: true)
                 await LocalLLMService.shared.scanForServers()
                 AIModelCatalog.shared.integrateLocalModels()
@@ -1328,6 +1393,18 @@ final class CellAgentCoordinator {
 
     private init() {}
 
+    /// Step budget of the native cell agent loop; the stall guard ends unproductive loops much earlier.
+    /// Configurable through the `MicroCode.CellAgent.MaxSteps` user default.
+    nonisolated static var defaultAgentStepBudget: Int {
+        let configured = UserDefaults.standard.integer(forKey: "MicroCode.CellAgent.MaxSteps")
+        return configured > 0 ? configured : 60
+    }
+
+    /// Per-session AIClient stream key, so stopping one cell session never cancels other chats' streams.
+    nonisolated static func streamKey(for sessionId: String) -> String {
+        "cell-agent-\(sessionId)"
+    }
+
     func isRunning(sessionId: String) -> Bool {
         activeTasks[sessionId] != nil
     }
@@ -1336,7 +1413,7 @@ final class CellAgentCoordinator {
         cancelledSessions.insert(sessionId)
         activeTasks[sessionId]?.cancel()
         activeTasks.removeValue(forKey: sessionId)
-        AIClient.shared.cancelStream()
+        AIClient.shared.cancelStream(forChatId: Self.streamKey(for: sessionId))
         ACPHostService.shared.stopActiveAgent()
     }
 
@@ -1386,7 +1463,7 @@ final class CellAgentCoordinator {
         notebookContext: String,
         workspaceRoot: String,
         conversationHistory: [(role: String, content: String)] = [],
-        maxAgentTurns: Int = 12,
+        maxAgentTurns: Int = CellAgentCoordinator.defaultAgentStepBudget,
         onStatus: @escaping @MainActor (String) -> Void,
         onThought: @escaping @MainActor (String) -> Void,
         onText: @escaping @MainActor (String) -> Void,
@@ -1682,23 +1759,39 @@ final class CellAgentCoordinator {
             )
         }()
 
-        let systemPrompt = Self.buildSystemPrompt(
+        var systemPrompt = Self.buildSystemPrompt(
             role: role,
             isAgentMode: isAgentMode,
             workspaceRoot: workspaceRoot,
             notebookContext: notebookContext
         )
+        if activeTools != nil {
+            // Agent Skills catalog (Tier 1); the model loads a matching skill with `skill_engine` read/match.
+            let skillsSnippet = AgentSkillsStore.shared.activeSkillsPromptSnippet(forPrompt: prompt, workspacePath: workspaceRoot)
+            if !skillsSnippet.isEmpty {
+                systemPrompt += "\n" + skillsSnippet
+            }
+        }
+        let streamKey = Self.streamKey(for: sessionId)
+        let historyBudget = AgentStreamTurn.historyBudget(for: provider)
+        let toolOutputBudget = provider == .local ? 2_000 : 6_000
+        var stallGuard = AgentStallGuard()
+        var forceFinal = false
 
         var history = conversationHistory
         var currentPrompt = prompt
         var accumulatedThought = ""
         var accumulatedVisibleText = ""
         var toolSteps: [CellAgentToolStep] = []
-        let maxIterations = isAgentMode && !isDirectMediaModel ? max(1, maxAgentTurns) : 1
+        // `maxAgentTurns` is a floor: callers that still pass the old fixed cap get the configured budget.
+        let maxIterations = isAgentMode && !isDirectMediaModel ? max(1, maxAgentTurns, Self.defaultAgentStepBudget) : 1
 
         for turn in 1...maxIterations {
             if Task.isCancelled || cancelledSessions.contains(sessionId) { return }
             onStatus(turn == 1 ? (isAgentMode ? "Agent analyzing cells…" : "Generating…") : "Agent reasoning (step \(turn))…")
+            if turn > 1 {
+                history = TokenOptimizer.shared.compressIterativeToolHistory(history, budget: historyBudget, pinnedObjective: prompt)
+            }
 
             let priorVisible = accumulatedVisibleText
             let priorThought = accumulatedThought
@@ -1713,9 +1806,14 @@ final class CellAgentCoordinator {
                 selection: selection,
                 effectiveKeyMode: keyMode,
                 tools: activeTools,
+                streamKey: streamKey,
                 onStreamUpdate: { liveRaw in
+                    // Called at most ~22×/s (throttled in runSingleModelCall); skip the regex split without tags.
                     let cleaned = AIStructuredTurnCodec.stripToolCallArtifacts(liveRaw)
-                    let split = Self.splitThoughtAndVisibleText(cleaned)
+                    let hasThoughtTags = cleaned.contains("<thought") || cleaned.contains("<think")
+                    let split = hasThoughtTags
+                        ? Self.splitThoughtAndVisibleText(cleaned)
+                        : (thought: "", visible: cleaned.trimmingCharacters(in: .whitespacesAndNewlines))
                     if !split.thought.isEmpty {
                         let mergedThought = priorThought.isEmpty ? split.thought : priorThought + "\n\n" + split.thought
                         onThought(mergedThought)
@@ -1782,8 +1880,8 @@ final class CellAgentCoordinator {
                 onText(accumulatedVisibleText)
             }
 
-            // If Ask mode or no tool calls requested, we're done!
-            guard isAgentMode && !toolCalls.isEmpty else {
+            // If Ask mode, no tool calls requested, or the budget/stall guard asked for a final answer, we're done!
+            guard isAgentMode && !toolCalls.isEmpty && !forceFinal else {
                 onStatus("")
                 onComplete(accumulatedVisibleText)
                 return
@@ -1796,66 +1894,86 @@ final class CellAgentCoordinator {
                 content: AIStructuredTurnCodec.encodeAssistantTurn(text: visibleTurnText, toolCalls: toolCalls)
             ))
 
-            // Execute each tool call inside @TaskLocal workspace isolation
-            var structuredResults: [AIStructuredToolResult] = []
-
-            for call in toolCalls {
-                if Task.isCancelled || cancelledSessions.contains(sessionId) { return }
-                let summary = Self.summarizeToolArgs(name: call.name, args: call.arguments)
-                let stepId = call.id
-                let startAt = Date()
-
-                toolSteps.append(CellAgentToolStep(
-                    id: stepId,
-                    toolName: call.name,
-                    summary: summary,
-                    output: "",
-                    isRunning: true,
-                    isError: false,
-                    startedAt: startAt,
-                    durationMs: nil
-                ))
-                onToolSteps(toolSteps)
-                onStatus("Executing \(call.name)…")
-
-                let (output, isErr) = await AgentExecutionContext.$workspaceRoot.withValue(workspaceRoot) {
-                    do {
-                        let out = try await toolBox.execute(call.name, params: call.arguments)
-                        return (out, false)
-                    } catch {
-                        return ("Tool error (\(call.name)): \(error.localizedDescription)", true)
+            // Execute the batch inside @TaskLocal workspace isolation. Non-conflicting calls (reads, edits of
+            // different files) run concurrently; notebook-cell, shell and other stateful tools run alone, in order.
+            let records = await ToolCallConcurrency.execute(
+                toolCalls,
+                workspaceRoot: workspaceRoot,
+                isCancelled: { Task.isCancelled || self.cancelledSessions.contains(sessionId) },
+                onStart: { _, call in
+                    toolSteps.append(CellAgentToolStep(
+                        id: call.id,
+                        toolName: call.name,
+                        summary: Self.summarizeToolArgs(name: call.name, args: call.arguments),
+                        output: "",
+                        isRunning: true,
+                        isError: false,
+                        startedAt: Date(),
+                        durationMs: nil
+                    ))
+                    onToolSteps(toolSteps)
+                    onStatus("Executing \(call.name)…")
+                },
+                onFinish: { record in
+                    if let idx = toolSteps.firstIndex(where: { $0.id == record.call.id }) {
+                        toolSteps[idx].isRunning = false
+                        toolSteps[idx].isError = !record.success
+                        toolSteps[idx].output = record.output
+                        toolSteps[idx].durationMs = record.durationMs
                     }
+                    onToolSteps(toolSteps)
+                },
+                run: { call in
+                    let result: (String, Bool) = await AgentExecutionContext.$workspaceRoot.withValue(workspaceRoot) {
+                        do {
+                            let out = try await toolBox.execute(call.name, params: call.arguments)
+                            return (out, true)
+                        } catch {
+                            return ("Tool error (\(call.name)): \(error.localizedDescription)", false)
+                        }
+                    }
+                    return (output: result.0, success: result.1)
                 }
+            )
+            if Task.isCancelled || cancelledSessions.contains(sessionId) { return }
 
-                let elapsedMs = max(1, Int(Date().timeIntervalSince(startAt) * 1000))
-                if let idx = toolSteps.firstIndex(where: { $0.id == stepId }) {
-                    toolSteps[idx].isRunning = false
-                    toolSteps[idx].isError = isErr
-                    toolSteps[idx].output = output
-                    toolSteps[idx].durationMs = elapsedMs
-                }
-                onToolSteps(toolSteps)
-
+            var structuredResults: [AIStructuredToolResult] = []
+            for record in records {
                 // Feed Hebbian signal into PNS if MCP tool was used
-                if call.name.hasPrefix("mcp__") {
-                    let parts = call.name.components(separatedBy: "__")
+                if record.call.name.hasPrefix("mcp__") {
+                    let parts = record.call.name.components(separatedBy: "__")
                     if parts.count >= 2 {
                         PNSGanglionRouter.shared.recordMCPImpulse(serverName: parts[1])
                     }
                 }
-
-                let boundedOut = output.count > 8000 ? String(output.prefix(8000)) + "\n... (output truncated)" : output
+                // Head + tail (and mid-output diagnostics for shell) so trailing errors/tracebacks are kept.
+                let boundedOut = TokenOptimizer.shared.compressToolOutput(record.output, toolName: record.call.name, budget: toolOutputBudget)
                 structuredResults.append(AIStructuredToolResult(
-                    toolCallId: call.id,
-                    name: call.name,
+                    toolCallId: record.call.id,
+                    name: record.call.name,
                     output: boundedOut,
-                    success: !isErr
+                    success: record.success
                 ))
             }
 
+            var directives: [String] = []
+            switch stallGuard.record(calls: toolCalls, results: records.map { (name: $0.call.name, output: $0.output, success: $0.success) }) {
+            case .ok:
+                break
+            case .warn(let warning):
+                directives.append(warning)
+            case .stop(let reason):
+                directives.append(reason + " Do not call more tools: give the user your final answer now, including what is still unresolved.")
+                forceFinal = true
+            }
+            if !forceFinal && turn >= maxIterations - 1 {
+                directives.append("Step budget nearly exhausted (\(turn) of \(maxIterations)). Do not call more tools: give a clear final answer summarizing what was done and what remains.")
+                forceFinal = true
+            }
+            directives.append("Review the tool execution outputs above. Continue executing tools if more steps or verification are required, or provide a clear final answer summarizing what was done.")
             currentPrompt = AIStructuredTurnCodec.encodeToolResultsTurn(
                 results: structuredResults,
-                directive: "Review the tool execution outputs above. Continue executing tools if more steps or verification are required, or provide a clear final answer summarizing what was done."
+                directive: directives.joined(separator: "\n\n")
             )
         }
 
@@ -1875,9 +1993,13 @@ final class CellAgentCoordinator {
         selection: CellAISelection,
         effectiveKeyMode: String,
         tools: [[String: Any]]?,
+        streamKey: String,
         onStreamUpdate: @escaping @MainActor (String) -> Void
     ) async -> (text: String, toolCalls: [AIToolCall], error: String?) {
-        await withCheckedContinuation { (continuation: CheckedContinuation<(String, [AIToolCall], String?), Never>) in
+        // Coalesce UI updates (~45 ms) instead of scheduling one main-actor task per token.
+        let throttle = StreamPublishThrottle { text in onStreamUpdate(text) }
+        defer { throttle.cancel() }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<(String, [AIToolCall], String?), Never>) in
             let gate = CellStreamGate(continuation)
             var streamed = ""
             var collectedCalls: [AIToolCall] = []
@@ -1907,32 +2029,35 @@ final class CellAgentCoordinator {
                 }
             }
 
-            AIClient.shared.sendMessage(
-                prompt: prompt,
-                attachments: [],
-                systemPrompt: systemPrompt,
-                conversationHistory: conversationHistory,
-                provider: provider,
-                model: model,
-                apiKey: apiKey,
-                tools: tools,
-                onToken: { token in
-                    streamed += token
-                    Task { @MainActor in
-                        onStreamUpdate(streamed)
+            AgentExecutionContext.$chatId.withValue(streamKey) {
+                AIClient.shared.sendMessage(
+                    prompt: prompt,
+                    attachments: [],
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    provider: provider,
+                    model: model,
+                    apiKey: apiKey,
+                    tools: tools,
+                    onToken: { token in
+                        guard !token.isEmpty else { return }
+                        streamed += token
+                        throttle.submit(streamed)
+                    },
+                    onToolCall: { tc in
+                        collectedCalls.append(tc)
+                    },
+                    onComplete: { full in
+                        throttle.cancel()
+                        let final = full.isEmpty ? streamed : full
+                        _ = gate.resumeOnce((final, collectedCalls, nil))
+                    },
+                    onError: { err in
+                        throttle.cancel()
+                        _ = gate.resumeOnce((streamed, collectedCalls, err))
                     }
-                },
-                onToolCall: { tc in
-                    collectedCalls.append(tc)
-                },
-                onComplete: { full in
-                    let final = full.isEmpty ? streamed : full
-                    _ = gate.resumeOnce((final, collectedCalls, nil))
-                },
-                onError: { err in
-                    _ = gate.resumeOnce((streamed, collectedCalls, err))
-                }
-            )
+                )
+            }
         }
     }
 

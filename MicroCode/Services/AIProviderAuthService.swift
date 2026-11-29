@@ -315,10 +315,9 @@ class AIProviderAuthService: ObservableObject {
             _ = KeychainManager.shared.save(key: apiKey, for: pk)
         }
         
-        // 3. Trigger live model catalog refresh so models appear immediately
-        Task { @MainActor in
-            await AIModelCatalog.shared.refreshIfNeeded(force: true)
-        }
+        // 3. Fetch this provider's live model list now with the new key (forced: never dropped even if a
+        //    catalog refresh is already running with the old key).
+        AIModelCatalog.shared.credentialsDidChange(for: [meta.streamProvider.rawValue])
         // ─────────────────────────────────────────────────────────
         
         validationMessage = isValid ? "\(meta.displayName) connected successfully!" : "Key saved but validation failed"
@@ -329,6 +328,16 @@ class AIProviderAuthService: ObservableObject {
         providers.removeAll { $0.provider == providerId }
         deleteKeyFromKeychain(providerId)
         saveProviders()
+        // Undo the bridges `addProvider` wrote, otherwise AIModelCatalog.resolveKey keeps finding the removed key.
+        UserDefaults.standard.removeObject(forKey: "\(providerId)_api_key")
+        UserDefaults(suiteName: "com.dotmini.microcode")?.removeObject(forKey: "\(providerId)_api_key")
+        UserDefaults(suiteName: "com.dotmini.codetunner")?.removeObject(forKey: "\(providerId)_api_key")
+        if let pk = KeychainManager.ProviderKey(rawValue: "\(providerId.uppercased())_API_KEY") {
+            _ = KeychainManager.shared.delete(for: pk)
+        }
+        // Re-fetch: with no key left the catalog puts this provider back to its built-in (OFFLINE) list.
+        let catalogID = AIProviderMeta(rawValue: providerId)?.streamProvider.rawValue ?? providerId
+        AIModelCatalog.shared.credentialsDidChange(for: [catalogID])
     }
     
     func getActiveKey() -> (provider: AIProviderMeta, key: String, model: String)? {

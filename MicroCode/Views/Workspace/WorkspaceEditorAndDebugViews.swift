@@ -1205,6 +1205,9 @@ struct CodeEditor: View {
     @State private var inlineCmdKPrompt: String = ""
     @State private var isRunningInlineCmdK: Bool = false
     @State private var inlinePreEditSnapshot: String? = nil
+    @State private var inlineCmdKStatus: String = ""
+    @State private var inlineCmdKPreview: String = ""
+    @State private var inlineCmdKTask: Task<Void, Never>? = nil
     @State private var activeLineBlameSummary: String = ""
 
     private var isMarkdownFile: Bool {
@@ -1428,6 +1431,13 @@ struct CodeEditor: View {
                     if isRunningInlineCmdK {
                         ProgressView()
                             .controlSize(.mini)
+                        Button(action: cancelInlineCmdKEdit) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Stop inline edit")
                     } else {
                         Button(action: runInlineCmdKEdit) {
                             Text("Generate")
@@ -1445,6 +1455,7 @@ struct CodeEditor: View {
                     if let snapshot = inlinePreEditSnapshot {
                         Button(action: {
                             inlinePreEditSnapshot = nil
+                            inlineCmdKStatus = ""
                             showInlineCmdK = false
                             try? text.write(toFile: file.path, atomically: true, encoding: .utf8)
                         }) {
@@ -1467,6 +1478,7 @@ struct CodeEditor: View {
                             text = snapshot
                             appState.updateFileContent(snapshot, for: file.id)
                             inlinePreEditSnapshot = nil
+                            inlineCmdKStatus = ""
                         }) {
                             HStack(spacing: 3) {
                                 Image(systemName: "arrow.uturn.backward")
@@ -1494,6 +1506,27 @@ struct CodeEditor: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .background(Color.accentColor.opacity(0.06))
+                if !inlineCmdKStatus.isEmpty || !inlineCmdKPreview.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if !inlineCmdKStatus.isEmpty {
+                            Text(inlineCmdKStatus)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                        }
+                        if !inlineCmdKPreview.isEmpty {
+                            Text(inlineCmdKPreview)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.secondary.opacity(0.85))
+                                .lineLimit(3)
+                                .truncationMode(.head)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+                    .background(Color.accentColor.opacity(0.06))
+                }
                 Divider()
             }
 
@@ -1598,51 +1631,114 @@ struct CodeEditor: View {
         }
     }
     
+    private func cancelInlineCmdKEdit() {
+        inlineCmdKTask?.cancel()
+        inlineCmdKTask = nil
+        isRunningInlineCmdK = false
+        inlineCmdKStatus = "Stopped."
+        inlineCmdKPreview = ""
+    }
+
+    /// Cmd-K runs through the read-only agent harness: it streams, may read other files / search the workspace
+    /// (only tools that need no approval prompt), and returns a minimal patch for the selection (or exact
+    /// search/replace edits near the cursor) that is applied to the live editor as one undo group.
     private func runInlineCmdKEdit() {
         let instruction = inlineCmdKPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !instruction.isEmpty, !isRunningInlineCmdK else { return }
+        guard !instruction.isEmpty, !isRunningInlineCmdK, !file.isReadOnly else { return }
+        let filePath = file.path
+        let fileID = file.id
+        let textView = filePath.isEmpty ? nil : InlineEditEngine.locateTextView(forFilePath: filePath)
+        let liveText = textView?.string ?? text
+        let selection = textView?.selectedRange() ?? NSRange(location: 0, length: 0)
         if inlinePreEditSnapshot == nil {
-            inlinePreEditSnapshot = text
+            inlinePreEditSnapshot = liveText
         }
         isRunningInlineCmdK = true
-        let currentCode = text
-        let provider = StreamableAIProvider(rawValue: appState.aiProvider) ?? StreamableAIProvider.detect(from: appState.aiModel)
-        let model = appState.aiModel.isEmpty ? "gemini-2.5-flash" : appState.aiModel
-        let apiKey = appState.resolveApiKey(for: appState.aiProvider)
-        
-        let sysPrompt = "You are an inline code transformation engine inside MicroCode IDE. Return ONLY the complete updated file content without surrounding markdown code fences or explanations."
-        let userPrompt = "File: \(file.name)\nInstruction: \(instruction)\n\nCurrent File Content:\n\(currentCode)"
-        
-        AIClient.shared.sendMessage(
-            prompt: userPrompt,
-            systemPrompt: sysPrompt,
-            conversationHistory: [],
+        inlineCmdKStatus = selection.length > 0 ? "Editing selection…" : "Preparing patch…"
+        inlineCmdKPreview = ""
+
+        let plan = InlineEditEngine.makePlan(
+            instruction: instruction,
+            filePath: filePath,
+            language: file.language,
+            text: liveText,
+            selection: selection
+        )
+        let providerString = appState.aiProvider
+        let provider = StreamableAIProvider(rawValue: providerString) ?? StreamableAIProvider.detect(from: appState.aiModel)
+        let model = appState.aiModel.isEmpty
+            ? (AIModelCatalog.shared.provider(providerString)?.models.first?.id ?? provider.defaultModel)
+            : appState.aiModel
+        let request = ReadOnlyHarnessRequest(
+            systemPrompt: plan.systemPrompt,
+            history: [],
+            prompt: plan.prompt,
             provider: provider,
             model: model,
-            apiKey: apiKey,
-            onToken: { _ in },
-            onComplete: { fullResponse in
-                DispatchQueue.main.async {
-                    self.isRunningInlineCmdK = false
-                    var cleaned = fullResponse.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if cleaned.hasPrefix("```") {
-                        let lines = cleaned.components(separatedBy: .newlines)
-                        if lines.count >= 2 {
-                            cleaned = lines.dropFirst().dropLast(lines.last?.trimmingCharacters(in: .whitespaces) == "```" ? 1 : 0).joined(separator: "\n")
-                        }
-                    }
-                    if !cleaned.isEmpty {
-                        self.text = cleaned
-                        self.appState.updateFileContent(cleaned, for: self.file.id)
+            apiKey: appState.resolveApiKey(for: providerString),
+            toolsEnabled: !AIClient.isAiPassMediaModel(model),
+            silentApprovalOnly: true,
+            routingQuery: instruction,
+            workspaceRoot: AgentToolBox.shared.effectiveWorkspaceRoot,
+            streamKey: "cmdk-\(fileID.uuidString)",
+            maxSteps: 6
+        )
+
+        inlineCmdKTask?.cancel()
+        inlineCmdKTask = Task { @MainActor in
+            let result = await ReadOnlyAgentHarness.run(
+                request,
+                isCancelled: { false },
+                onText: { partial in
+                    let progress = InlineEditEngine.streamingPreview(partial)
+                    self.inlineCmdKStatus = progress.status
+                    self.inlineCmdKPreview = progress.preview
+                },
+                onToolActivity: { results, running in
+                    if let running {
+                        self.inlineCmdKStatus = "Reading context (\(running))…"
+                    } else if !results.isEmpty {
+                        self.inlineCmdKStatus = "Read \(results.count) context item(s); writing patch…"
                     }
                 }
-            },
-            onError: { _ in
-                DispatchQueue.main.async {
-                    self.isRunningInlineCmdK = false
+            )
+            if Task.isCancelled || result.cancelled { return }
+            self.isRunningInlineCmdK = false
+            self.inlineCmdKTask = nil
+            self.inlineCmdKPreview = ""
+            if let error = result.error {
+                self.inlineCmdKStatus = "Inline edit failed: \(error)"
+                return
+            }
+            let liveView = filePath.isEmpty ? nil : InlineEditEngine.locateTextView(forFilePath: filePath)
+            // Without a live editor (rendered-Markdown mode) only patch the file while it is still the one on screen,
+            // and against its current buffer: never a hidden tab from this (possibly orphaned) view's stale state.
+            if liveView == nil {
+                guard self.appState.currentFile?.id == fileID,
+                      self.appState.openFiles.contains(where: { $0.id == fileID }) else {
+                    self.inlineCmdKStatus = "Inline edit not applied: the file is no longer the active editor."
+                    return
                 }
             }
-        )
+            let current = liveView?.string
+                ?? self.appState.openFiles.first(where: { $0.id == fileID })?.content
+                ?? self.text
+            switch InlineEditEngine.changes(from: result.text, plan: plan, currentText: current) {
+            case .failure(let failure):
+                self.inlineCmdKStatus = failure.message
+            case .success(let changes):
+                if let liveView {
+                    InlineEditEngine.apply(changes, to: liveView)
+                    self.text = liveView.string
+                } else {
+                    let updated = InlineEditEngine.apply(changes, to: current)
+                    self.text = updated
+                    self.appState.updateFileContent(updated, for: fileID)
+                }
+                let changedLines = changes.reduce(0) { $0 + max(1, $1.replacement.components(separatedBy: "\n").count) }
+                self.inlineCmdKStatus = "Applied \(changes.count) change(s), ~\(changedLines) line(s). ⌘Z undoes it; Accept saves, Reject restores."
+            }
+        }
     }
 
     private func formattedByteCount(_ count: Int) -> String {

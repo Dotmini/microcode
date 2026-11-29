@@ -811,8 +811,18 @@ class ExternalMCPManager: ObservableObject {
     
     @Published var connections: [String: ExternalMCPConnection] = [:]
     @Published var totalToolCount: Int = 0
+    /// Tools mounted on demand (`search_tools`, `connect`, `restart`, `synthesize`). They persist for the rest of the
+    /// agent run that mounted them and are cleared when the next run starts (`beginAgentRun`), so one task's
+    /// mounts no longer pile up in every later request.
     @Published var explicitlyMountedTools: Set<String> = []
     private var failedProbeServers: Set<String> = []
+
+    /// Called at the start of every main-agent run.
+    func beginAgentRun(otherRunsActive: Bool = false) {
+        if !otherRunsActive, !explicitlyMountedTools.isEmpty {
+            explicitlyMountedTools.removeAll()
+        }
+    }
     private var activeProbeTask: Task<Void, Never>?
 
     // A server whose probe failed used to be spawned again on every launch (node/python for up to 6.5 s each).

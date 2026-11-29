@@ -136,7 +136,7 @@ class TokenOptimizer: ObservableObject {
     private var fileReadRegistry: [String: FileReadCacheEntry] = [:]
     
     // Stop words for light prose pruning (NEVER include negations, modals, or directional prepositions)
-    private let stopWords: Set<String> = [
+    private nonisolated static let stopWords: Set<String> = [
         "the", "a", "an", "been", "being",
         "very", "just", "too", "also", "that", "this", "these", "those"
     ]
@@ -170,6 +170,11 @@ class TokenOptimizer: ObservableObject {
     // MARK: - Estimate Token Count (Unicode / Thai / CJK & Code aware, O(1) UTF-8 byte analysis)
     
     nonisolated func estimateTokens(_ text: String) -> Int {
+        Self.estimateTokenCount(text)
+    }
+
+    /// Thread-safe token estimate used by the off-main compaction paths.
+    nonisolated static func estimateTokenCount(_ text: String) -> Int {
         guard !text.isEmpty else { return 0 }
         let charCount = text.count
         let utf8Count = text.utf8.count
@@ -184,7 +189,11 @@ class TokenOptimizer: ObservableObject {
         return max(1, Int(ceil(estimated)))
     }
 
-    nonisolated private func isToolResultTurn(_ msg: (role: String, content: String)) -> Bool {
+    nonisolated static func estimateTokenCount(_ messages: [(role: String, content: String)]) -> Int {
+        messages.reduce(0) { $0 + estimateTokenCount($1.content) }
+    }
+
+    nonisolated private static func isToolResultTurn(_ msg: (role: String, content: String)) -> Bool {
         guard msg.role == "user" else { return false }
         if msg.content.contains(AIStructuredTurnCodec.markerKey),
            case .toolResults = AIStructuredTurnCodec.decode(msg.content) {
@@ -193,7 +202,7 @@ class TokenOptimizer: ObservableObject {
         return msg.content.hasPrefix("Tool execution results:")
     }
 
-    nonisolated private func isAssistantToolCallTurn(_ msg: (role: String, content: String)) -> Bool {
+    nonisolated private static func isAssistantToolCallTurn(_ msg: (role: String, content: String)) -> Bool {
         guard msg.role == "assistant" else { return false }
         if msg.content.contains(AIStructuredTurnCodec.markerKey),
            case .assistantToolCalls(_, let calls) = AIStructuredTurnCodec.decode(msg.content) {
@@ -204,7 +213,7 @@ class TokenOptimizer: ObservableObject {
 
     /// Adjusts a history split index backward so an `assistant (tool_calls)` turn and its paired `user (tool_results)`
     /// turn are never severed across summarization or epoch compaction boundaries.
-    nonisolated private func alignAtomicToolBoundary(
+    nonisolated private static func alignAtomicToolBoundary(
         _ messages: [(role: String, content: String)],
         candidateIndex: Int,
         minIndex: Int = 0
@@ -223,55 +232,136 @@ class TokenOptimizer: ObservableObject {
         }
         return idx
     }
+
+    // MARK: - Model-Aware Context Budget
+
+    /// Input context window (tokens) of the selected model. No provider API in the app reports it, so this is a
+    /// family table with conservative provider defaults; local servers use the size the server reported.
+    static func contextWindowTokens(provider: StreamableAIProvider, model: String) -> Int {
+        if provider == .local {
+            let lowerId = model.lowercased()
+            for server in LocalLLMService.shared.detectedServers {
+                if let match = server.models.first(where: { $0.id.lowercased() == lowerId }),
+                   let reported = match.contextLength, reported > 0 {
+                    return reported
+                }
+            }
+            return 32_768
+        }
+        return contextWindowTokens(providerID: provider.rawValue, model: model)
+    }
+
+    nonisolated static func contextWindowTokens(providerID: String, model: String) -> Int {
+        let m = model.lowercased()
+        // Explicit long-context variants first ("[1m]", "-1m", "1m-context").
+        if m.contains("[1m]") || m.hasSuffix("-1m") || m.contains("1m-context") || m.contains("-1m-") { return 1_000_000 }
+        if m.contains("claude") || m.contains("opus") || m.contains("sonnet") || m.contains("haiku") { return 200_000 }
+        if m.contains("gemini") { return 1_048_576 }
+        if m.contains("gemma") { return 128_000 }
+        if m.contains("gpt-4.1") { return 1_047_576 }
+        if m.contains("gpt-5") || m.contains("codex") { return 400_000 }
+        if m.contains("gpt-4o") || m.contains("gpt-4-turbo") || m.contains("chatgpt-4o") { return 128_000 }
+        if m.hasPrefix("o1") || m.hasPrefix("o3") || m.hasPrefix("o4") || m.contains("/o3") || m.contains("/o4") { return 200_000 }
+        if m.contains("gpt-3.5") { return 16_385 }
+        if m.contains("gpt-4") { return 128_000 }
+        if m.contains("minimax") { return 1_000_000 }
+        if m.contains("llama-4") || m.contains("llama4") { return 1_000_000 }
+        if m.contains("kimi-k2") || m.contains("k2-") { return 256_000 }
+        if m.contains("grok-4") { return 256_000 }
+        if m.contains("grok") { return 131_072 }
+        if m.contains("qwen3-coder") || m.contains("qwen-coder-plus") { return 256_000 }
+        if m.contains("codestral") || m.contains("devstral") { return 256_000 }
+        if m.contains("deepseek") || m.contains("qwen") || m.contains("glm") || m.contains("kimi") || m.contains("moonshot")
+            || m.contains("mistral") || m.contains("llama") || m.contains("sonar") || m.contains("typhoon") {
+            return 128_000
+        }
+        switch providerID.lowercased() {
+        case "anthropic", "claude": return 200_000
+        case "gemini", "google": return 1_048_576
+        case "openai": return 128_000
+        case "copilot": return 64_000
+        case "cerebras": return 64_000
+        case "local": return 32_768
+        default: return 128_000
+        }
+    }
+
+    /// History token budget that keeps the whole request (system + tool schemas + history + reply) at or below
+    /// `fraction` of the model's context window, so compaction happens before the provider rejects the request.
+    nonisolated static func proactiveHistoryBudget(
+        contextWindow: Int,
+        systemTokens: Int,
+        toolSchemaTokens: Int,
+        fraction: Double = 0.70
+    ) -> Int {
+        let outputReserve = min(16_000, max(2_000, contextWindow / 8))
+        let usable = Int(Double(contextWindow) * fraction) - systemTokens - toolSchemaTokens - outputReserve
+        return max(6_000, usable)
+    }
+
+    /// Approximate token cost of the tool schemas sent with each request.
+    nonisolated static func estimateToolSchemaTokens(_ tools: [[String: Any]]) -> Int {
+        guard !tools.isEmpty else { return 0 }
+        var total = 0
+        for tool in tools {
+            if let data = try? JSONSerialization.data(withJSONObject: tool, options: []) {
+                total += max(40, data.count / 4)
+            } else {
+                total += 145
+            }
+        }
+        return total
+    }
     
     // MARK: - Compress System Prompt
     
-    /// Compress system prompt by removing redundant formatting while strictly preserving negative constraints
+    /// Compress system prompt by removing redundant formatting while strictly preserving negative constraints.
+    /// When the stable/dynamic boundary is present the stable prefix (core rules + Provider Harness Contract, the
+    /// prompt-cache prefix) is never rewritten: only the per-turn context after the boundary is compacted.
     func compressSystemPrompt(_ prompt: String, budget: Int) -> String {
         let tokens = estimateTokens(prompt)
         if tokens <= budget { return prompt }
-        
-        // Strategy 1: Remove markdown formatting overhead without stripping semantic modals (NEVER/ALWAYS/MUST)
-        var compressed = prompt
-            .replacingOccurrences(of: "### ", with: "# ")
-            .replacingOccurrences(of: "## ", with: "# ")
-            .replacingOccurrences(of: "---\n", with: "\n")
-        
-        // Strategy 2: Remove only filler politeness phrases that never alter constraints
-        let verbosePatterns = [
-            "Please ensure that ", "It is important to note that ",
-            "Keep in mind that "
-        ]
-        for pattern in verbosePatterns {
-            compressed = compressed.replacingOccurrences(of: pattern, with: "")
+
+        func lightlyCompacted(_ text: String) -> String {
+            // Strategy 1: Remove markdown formatting overhead without stripping semantic modals (NEVER/ALWAYS/MUST)
+            var compacted = text
+                .replacingOccurrences(of: "### ", with: "# ")
+                .replacingOccurrences(of: "## ", with: "# ")
+                .replacingOccurrences(of: "---\n", with: "\n")
+            // Strategy 2: Remove only filler politeness phrases that never alter constraints
+            for pattern in ["Please ensure that ", "It is important to note that ", "Keep in mind that "] {
+                compacted = compacted.replacingOccurrences(of: pattern, with: "")
+            }
+            return compacted
         }
-        
+
         // Strategy 3: Head + Tail preservation if still over budget.
         // NEVER slice off the tail blindly: Pinned User Constraints and Strict Editing Scope live at the end
-        // of `buildSystemPrompt`. When the stable/dynamic boundary is present, the stable prefix (core rules +
-        // Provider Harness Contract, also the prompt-cache prefix) stays intact and only dynamic context is condensed.
-        let compressedTokens = estimateTokens(compressed)
-        if compressedTokens > budget,
-           let boundary = compressed.range(of: AISystemPromptLayout.dynamicBoundary) {
-            let stablePrefix = String(compressed[..<boundary.lowerBound])
-            let dynamicContext = String(compressed[boundary.upperBound...])
+        // of `buildSystemPrompt`.
+        if let boundary = prompt.range(of: AISystemPromptLayout.dynamicBoundary) {
+            let stablePrefix = String(prompt[..<boundary.lowerBound])
             let stableTokens = estimateTokens(stablePrefix)
             if stableTokens < budget {
-                let dynamicTokens = max(1, estimateTokens(dynamicContext))
-                let allowedChars = max(400, Int(Double(dynamicContext.count) * Double(budget - stableTokens) / Double(dynamicTokens)))
-                var condensed = dynamicContext
-                if condensed.count > allowedChars {
-                    let headChars = Int(Double(allowedChars) * 0.45)
-                    let tailChars = max(300, allowedChars - headChars)
-                    condensed = String(condensed.prefix(headChars))
-                        + "\n\n... [per-message context condensed to fit budget] ...\n\n"
-                        + String(condensed.suffix(tailChars))
+                var condensed = lightlyCompacted(String(prompt[boundary.upperBound...]))
+                let dynamicTokens = max(1, estimateTokens(condensed))
+                if stableTokens + dynamicTokens > budget {
+                    let allowedChars = max(400, Int(Double(condensed.count) * Double(budget - stableTokens) / Double(dynamicTokens)))
+                    if condensed.count > allowedChars {
+                        let headChars = Int(Double(allowedChars) * 0.45)
+                        let tailChars = max(300, allowedChars - headChars)
+                        condensed = String(condensed.prefix(headChars))
+                            + "\n\n... [per-message context condensed to fit budget] ...\n\n"
+                            + String(condensed.suffix(tailChars))
+                    }
                 }
                 let result = stablePrefix + AISystemPromptLayout.dynamicBoundary + condensed
                 stats.savedTokens += max(0, tokens - estimateTokens(result))
                 return result
             }
         }
+
+        var compressed = lightlyCompacted(prompt)
+        let compressedTokens = estimateTokens(compressed)
         if compressedTokens > budget {
             let ratio = Double(budget) / Double(max(1, compressedTokens))
             let targetChars = max(1_200, Int(Double(compressed.count) * ratio))
@@ -289,10 +379,48 @@ class TokenOptimizer: ObservableObject {
     }
     
     // MARK: - Compress Conversation History
+
+    /// Result of a pure (thread-safe) history compaction; stats are applied on the main actor afterwards.
+    struct HistoryCompaction: Sendable {
+        var messages: [(role: String, content: String)]
+        var savedTokens: Int
+        var didCompactFileReads: Bool
+        /// True when the input was returned as-is (no stats to record).
+        var isUnchanged: Bool = false
+    }
     
     /// Compress conversation history using summarization and deduplication
     func compressHistory(_ messages: [(role: String, content: String)], budget: Int) -> [(role: String, content: String)] {
-        guard !messages.isEmpty else { return [] }
+        applyHistoryCompaction(Self.compactConversationHistory(messages, budget: budget), epoch: false)
+    }
+
+    /// Same as `compressHistory`, with the CPU work (token estimation, summarization) off the main actor.
+    func compressHistoryOffMain(_ messages: [(role: String, content: String)], budget: Int) async -> [(role: String, content: String)] {
+        let compaction = await Task.detached(priority: .userInitiated) {
+            TokenOptimizer.compactConversationHistory(messages, budget: budget)
+        }.value
+        return applyHistoryCompaction(compaction, epoch: false)
+    }
+
+    private func applyHistoryCompaction(_ compaction: HistoryCompaction, epoch: Bool) -> [(role: String, content: String)] {
+        if compaction.didCompactFileReads {
+            fileReadRegistry.removeAll()
+        }
+        if compaction.savedTokens > 0 {
+            stats.savedTokens += compaction.savedTokens
+            if epoch {
+                stats.savedByEpochCompaction += compaction.savedTokens
+            }
+        }
+        if epoch {
+            updateCompressionRatio()
+            persistStats()
+        }
+        return compaction.messages
+    }
+
+    nonisolated static func compactConversationHistory(_ messages: [(role: String, content: String)], budget: Int) -> HistoryCompaction {
+        guard !messages.isEmpty else { return HistoryCompaction(messages: [], savedTokens: 0, didCompactFileReads: false) }
         
         // Strategy 0: Compact only very old, massive tool dumps (> 40,000 chars) outside the recent window
         var sanitizedMessages: [(role: String, content: String)] = []
@@ -320,13 +448,12 @@ class TokenOptimizer: ObservableObject {
                 sanitizedMessages.append(msg)
             }
         }
-        if didCompactFileReads {
-            fileReadRegistry.removeAll()
-        }
         
-        let totalTokens = sanitizedMessages.reduce(0) { $0 + estimateTokens($1.content) }
-        let effectiveBudget = budget <= 20_000 ? max(4_000, budget) : max(40_000, min(budget, 160_000))
-        if totalTokens <= effectiveBudget { return sanitizedMessages }
+        let totalTokens = estimateTokenCount(sanitizedMessages)
+        let effectiveBudget = budget <= 20_000 ? max(4_000, budget) : max(min(40_000, budget), min(budget, 160_000))
+        if totalTokens <= effectiveBudget {
+            return HistoryCompaction(messages: sanitizedMessages, savedTokens: 0, didCompactFileReads: didCompactFileReads)
+        }
         
         var result: [(role: String, content: String)] = []
         let originalTokens = totalTokens
@@ -349,11 +476,11 @@ class TokenOptimizer: ObservableObject {
         }
         
         // Add recent messages with per-message compression only if over budget (preserving structured JSON envelopes)
-        let remainingBudget = effectiveBudget - result.reduce(0) { $0 + estimateTokens($1.content) }
+        let remainingBudget = effectiveBudget - estimateTokenCount(result)
         let perMessageBudget = max(2_000, remainingBudget / max(1, recentMessages.count))
         
         for msg in recentMessages {
-            let msgTokens = estimateTokens(msg.content)
+            let msgTokens = estimateTokenCount(msg.content)
             if msgTokens > perMessageBudget {
                 if msg.content.contains(AIStructuredTurnCodec.markerKey) {
                     if msg.role == "user" {
@@ -361,14 +488,14 @@ class TokenOptimizer: ObservableObject {
                         result.append((role: msg.role, content: compacted))
                     } else if msg.role == "assistant",
                               case .assistantToolCalls(let text, let toolCalls) = AIStructuredTurnCodec.decode(msg.content) {
-                        let compressedText = compressText(text, targetTokens: max(500, perMessageBudget / 2))
+                        let compressedText = compressTextStatic(text, targetTokens: max(500, perMessageBudget / 2))
                         let reencoded = AIStructuredTurnCodec.encodeAssistantTurn(text: compressedText, toolCalls: toolCalls)
                         result.append((role: "assistant", content: reencoded))
                     } else {
                         result.append(msg)
                     }
                 } else {
-                    let compressed = compressText(msg.content, targetTokens: perMessageBudget)
+                    let compressed = compressTextStatic(msg.content, targetTokens: perMessageBudget)
                     result.append((role: msg.role, content: compressed))
                 }
             } else {
@@ -376,10 +503,8 @@ class TokenOptimizer: ObservableObject {
             }
         }
         
-        let finalTokens = result.reduce(0) { $0 + estimateTokens($1.content) }
-        stats.savedTokens += max(0, originalTokens - finalTokens)
-        
-        return result
+        let finalTokens = estimateTokenCount(result)
+        return HistoryCompaction(messages: result, savedTokens: max(0, originalTokens - finalTokens), didCompactFileReads: didCompactFileReads)
     }
     
     // MARK: - Compress File Content
@@ -493,8 +618,15 @@ class TokenOptimizer: ObservableObject {
     
     /// Compress tool execution output while preserving compiler errors, stack traces, and code context
     func compressToolOutput(_ output: String, toolName: String, budget: Int = 24_000) -> String {
-        let tokens = estimateTokens(output)
-        if tokens <= budget { return output }
+        let compressed = Self.compressToolOutputPure(output, toolName: toolName, budget: budget)
+        if compressed.savedTokens > 0 { stats.savedTokens += compressed.savedTokens }
+        return compressed.output
+    }
+
+    /// Thread-safe tool-output compression; the caller adds `savedTokens` to the stats on the main actor.
+    nonisolated static func compressToolOutputPure(_ output: String, toolName: String, budget: Int = 24_000) -> (output: String, savedTokens: Int) {
+        let tokens = estimateTokenCount(output)
+        if tokens <= budget { return (output, 0) }
         
         switch toolName {
         case "grep_search":
@@ -515,8 +647,7 @@ class TokenOptimizer: ObservableObject {
                 }
             }
             let compressed = fileOrder.flatMap { fileGroups[$0] ?? [] }.joined(separator: "\n")
-            stats.savedTokens += max(0, tokens - estimateTokens(compressed))
-            return compressed + "\n(results compressed: \(lines.count) → \(fileGroups.values.reduce(0) { $0 + $1.count }) lines)"
+            return (compressed + "\n(results compressed: \(lines.count) → \(fileGroups.values.reduce(0) { $0 + $1.count }) lines)", max(0, tokens - estimateTokenCount(compressed)))
             
         case "list_directory_tree":
             // Allow up to 250 lines so full module trees remain visible
@@ -524,8 +655,7 @@ class TokenOptimizer: ObservableObject {
             let limit = 250
             let limited = Array(lines.prefix(limit))
             let result = limited.joined(separator: "\n") + (lines.count > limit ? "\n... (\(lines.count - limit) more entries)" : "")
-            stats.savedTokens += max(0, tokens - estimateTokens(result))
-            return result
+            return (result, max(0, tokens - estimateTokenCount(result)))
             
         case "shell":
             // Preserve head, tail, AND any middle compiler/test error & warning lines with surrounding context
@@ -560,11 +690,10 @@ class TokenOptimizer: ObservableObject {
                 
                 let omittedCount = max(0, (middleEnd - middleStart) - diagnosticIndices.count)
                 let result = head + middleDiagnostics + "\n\n... (\(omittedCount) non-diagnostic lines omitted) ...\n\n" + tail
-                stats.savedTokens += max(0, tokens - estimateTokens(result))
-                return result
+                return (result, max(0, tokens - estimateTokenCount(result)))
             }
             let maxChars = max(16_000, budget * 4)
-            return output.count > maxChars ? String(output.prefix(maxChars)) : output
+            return (output.count > maxChars ? String(output.prefix(maxChars)) : output, 0)
             
         default:
             // Generic truncation with generous head + tail strategy
@@ -573,10 +702,9 @@ class TokenOptimizer: ObservableObject {
                 let headChars = (maxChars * 2) / 3
                 let tailChars = maxChars / 3
                 let result = String(output.prefix(headChars)) + "\n\n... (truncated \(output.count - maxChars) chars) ...\n\n" + String(output.suffix(tailChars))
-                stats.savedTokens += max(0, tokens - estimateTokens(result))
-                return result
+                return (result, max(0, tokens - estimateTokenCount(result)))
             }
-            return output
+            return (output, 0)
         }
     }
     
@@ -625,7 +753,7 @@ class TokenOptimizer: ObservableObject {
     
     // MARK: - Private Helpers
     
-    private func summarizeMessages(_ messages: [(role: String, content: String)]) -> String {
+    nonisolated private static func summarizeMessages(_ messages: [(role: String, content: String)]) -> String {
         // Extractive summarization: decode structured tool turns cleanly instead of summarizing raw JSON
         var summaryParts: [String] = []
         
@@ -677,7 +805,11 @@ class TokenOptimizer: ObservableObject {
     }
     
     func compressText(_ text: String, targetTokens: Int) -> String {
-        let currentTokens = estimateTokens(text)
+        Self.compressTextStatic(text, targetTokens: targetTokens)
+    }
+
+    nonisolated static func compressTextStatic(_ text: String, targetTokens: Int) -> String {
+        let currentTokens = estimateTokenCount(text)
         if currentTokens <= targetTokens { return text }
         
         // Preserve head and tail cleanly without mangling grammar via aggressive word deletion
@@ -824,18 +956,47 @@ class TokenOptimizer: ObservableObject {
         budget: Int = 120_000,
         pinnedObjective: String? = nil
     ) -> [(role: String, content: String)] {
+        let compaction = Self.compactIterativeHistory(
+            history,
+            budget: budget,
+            pinnedObjective: pinnedObjective,
+            iterativeMultiplier: mode.iterativeBudgetMultiplier
+        )
+        return compaction.isUnchanged ? compaction.messages : applyHistoryCompaction(compaction, epoch: true)
+    }
+
+    /// Same as `compressIterativeToolHistory`, with token estimation and compaction off the main actor.
+    func compressIterativeToolHistoryOffMain(
+        _ history: [(role: String, content: String)],
+        budget: Int = 120_000,
+        pinnedObjective: String? = nil
+    ) async -> [(role: String, content: String)] {
+        let multiplier = mode.iterativeBudgetMultiplier
+        let compaction = await Task.detached(priority: .userInitiated) {
+            TokenOptimizer.compactIterativeHistory(history, budget: budget, pinnedObjective: pinnedObjective, iterativeMultiplier: multiplier)
+        }.value
+        return compaction.isUnchanged ? compaction.messages : applyHistoryCompaction(compaction, epoch: true)
+    }
+
+    nonisolated static func compactIterativeHistory(
+        _ history: [(role: String, content: String)],
+        budget: Int,
+        pinnedObjective: String?,
+        iterativeMultiplier: Double
+    ) -> HistoryCompaction {
+        let unchanged = HistoryCompaction(messages: history, savedTokens: 0, didCompactFileReads: false, isUnchanged: true)
         let isTightLocalBudget = budget <= 20_000
-        if !isTightLocalBudget && history.count <= 8 { return history }
-        if history.count <= 2 { return history }
+        if !isTightLocalBudget && history.count <= 8 { return unchanged }
+        if history.count <= 2 { return unchanged }
         
         let scaledBudget = isTightLocalBudget
             ? max(4_500, budget)
-            : Int(Double(budget) * mode.iterativeBudgetMultiplier)
+            : Int(Double(budget) * iterativeMultiplier)
         let effectiveBudget = isTightLocalBudget
             ? scaledBudget
-            : max(40_000, min(scaledBudget, 200_000))
-        let totalTokens = history.reduce(0) { $0 + estimateTokens($1.content) }
-        if totalTokens <= effectiveBudget { return history }
+            : max(min(40_000, budget), min(scaledBudget, 200_000))
+        let totalTokens = history.reduce(0) { $0 + estimateTokenCount($1.content) }
+        if totalTokens <= effectiveBudget { return unchanged }
 
         // Fast compaction path for tight Local LLM KV windows (4K–12K ctx) when <= 8 turns already exceed budget
         if isTightLocalBudget && history.count <= 6 {
@@ -854,7 +1015,7 @@ class TokenOptimizer: ObservableObject {
                     compactLocal.append(item)
                 }
             }
-            return compactLocal
+            return HistoryCompaction(messages: compactLocal, savedTokens: 0, didCompactFileReads: false)
         }
         
         var optimized: [(role: String, content: String)] = []
@@ -926,7 +1087,7 @@ class TokenOptimizer: ObservableObject {
         // 5. Deep-Run Overflow Guard (for unlimited autonomous runs with 50-300+ tool turns):
         // If compacted history still exceeds effectiveBudget, fold the oldest middle-turn pairs atomically
         // into a synthetic checkpoint turn while strictly preserving role alternation and recent tool pairs.
-        let compactedTokens = optimized.reduce(0) { $0 + estimateTokens($1.content) }
+        let compactedTokens = optimized.reduce(0) { $0 + estimateTokenCount($1.content) }
         if compactedTokens > effectiveBudget {
             let protectedTailCount = max(recentTurns.count, min(12, optimized.count - 1))
             let maxFoldLimit = max(1, optimized.count - protectedTailCount)
@@ -957,16 +1118,12 @@ class TokenOptimizer: ObservableObject {
             }
         }
         
-        if didCompactEarlierFileReads {
-            fileReadRegistry.removeAll()
-        }
-        let finalTokens = optimized.reduce(0) { $0 + estimateTokens($1.content) }
-        let saved = max(0, totalTokens - finalTokens)
-        stats.savedTokens += saved
-        stats.savedByEpochCompaction += saved
-        updateCompressionRatio()
-        persistStats()
-        return optimized
+        let finalTokens = optimized.reduce(0) { $0 + estimateTokenCount($1.content) }
+        return HistoryCompaction(
+            messages: optimized,
+            savedTokens: max(0, totalTokens - finalTokens),
+            didCompactFileReads: didCompactEarlierFileReads
+        )
     }
 
     nonisolated func estimateCost(inputTokens: Int, outputTokens: Int, model: String) -> Double {

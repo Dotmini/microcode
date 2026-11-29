@@ -5307,8 +5307,19 @@ struct AIAgentView: View {
                 agent.agentPhase = .thinking
                 agent.currentToolExecution = "\(activeConfig.name) is reasoning..."
                 
+                // The session delivers coalesced chunks (one event per ~24 ms batch); the response message's
+                // index is cached so each chunk costs O(1) lookup instead of a linear scan of the transcript.
+                var cachedResponseIndex: Int?
                 for await event in stream {
-                    guard let idx = agent.messages.firstIndex(where: { $0.id == responseId }) else { continue }
+                    let idx: Int
+                    if let cached = cachedResponseIndex, cached < agent.messages.count, agent.messages[cached].id == responseId {
+                        idx = cached
+                    } else if let found = agent.messages.lastIndex(where: { $0.id == responseId }) {
+                        idx = found
+                        cachedResponseIndex = found
+                    } else {
+                        continue
+                    }
                     switch event {
                     case .text(let delta):
                         accumulatedText += delta
@@ -5558,42 +5569,98 @@ struct AIAgentView: View {
             } else {
                 simpleChatPrompt = "You are MicroCode AI — a professional software engineering assistant integrated into the MicroCode IDE. Maintain a professional, clear, and authoritative tone. Provide well-structured, accurate responses with precise technical terminology. When the user asks about code, act as a senior software engineer providing production-quality solutions with clear code blocks. When the user writes in Thai, respond in Thai. When in English, respond in English. Be thorough but concise."
             }
-            
+
+            // Chat mode runs through the read-only harness: grounded in the workspace via read/search/web/MCP-read
+            // tools and the skills catalog, but it can never write files or run commands (locked PlanModeGate).
+            let chatWorkspace = agent.currentWorkspace
+            var chatPromptParts: [String] = [simpleChatPrompt]
+            chatPromptParts.append("""
+            ## Chat mode (read-only)
+            - Ground answers in the user's real workspace\(chatWorkspace.map { " (`\($0)`)" } ?? ""). When a question concerns their code, files, errors or project, inspect it with the read-only tools (file_read, grep_search, codebase_search, list_directory_tree, find_symbol, git/LSP/diagnostics reads, web lookup, read-style MCP tools, skill_engine match/read) before answering, and cite file paths.
+            - You cannot edit files or run commands in Chat mode. When the user wants a change made, show the proposed code and say that Agent mode can apply it.
+            - Batch independent lookups in one turn, and stop calling tools once you can answer.
+            """)
+            if let ctx = agent.editorContext, let activeFile = ctx.activeFile, !activeFile.isEmpty {
+                var editorLine = "## Editor\n- Active file: `\(activeFile)`"
+                if let lang = ctx.language, !lang.isEmpty { editorLine += " (\(lang))" }
+                if let cursorLine = ctx.cursorLine { editorLine += ", cursor at line \(cursorLine)" }
+                if let selected = ctx.selectedText, !selected.isEmpty {
+                    editorLine += "\n- Selected text:\n```\n\(String(selected.prefix(4_000)))\n```"
+                }
+                chatPromptParts.append(editorLine)
+            }
+            let chatSkillsSnippet = AgentSkillsStore.shared.activeSkillsPromptSnippet(forPrompt: userText, workspacePath: chatWorkspace)
+            if !chatSkillsSnippet.isEmpty {
+                chatPromptParts.append(chatSkillsSnippet)
+            }
+
             let isDirectMediaModel = AIClient.isAiPassMediaModel(model)
-            AIClient.shared.sendMessage(
+            let chatRunId = agent.activeChatId
+            agent.isCancelled = false
+            agent.agentPhase = .thinking
+            let chatRequest = ReadOnlyHarnessRequest(
+                systemPrompt: isDirectMediaModel ? nil : chatPromptParts.joined(separator: "\n\n"),
+                history: isDirectMediaModel ? [] : history,
                 prompt: userText,
                 attachments: currentAttachments,
-                systemPrompt: isDirectMediaModel ? nil : simpleChatPrompt,
-                conversationHistory: isDirectMediaModel ? [] : history,
                 provider: provider,
                 model: model,
                 apiKey: apiKey,
-                onToken: { token in
-                    if let idx = self.agent.messages.firstIndex(where: { $0.id == responseId }) {
-                        let current = self.agent.messages[idx].content
-                        self.agent.messages[idx] = AgentMessageModel(
-                            id: responseId, role: .assistant, content: current + token,
-                            toolResults: [], pendingChanges: [], timestamp: Date()
-                        )
-                    }
-                },
-                onComplete: { _ in
-                    self.agent.isLoading = false
-                    self.agent.saveChats()
-                    self.agent.processQueue()
-                },
-                onError: { error in
-                    if let idx = self.agent.messages.firstIndex(where: { $0.id == responseId }) {
-                        self.agent.messages[idx] = AgentMessageModel(
-                            id: responseId, role: .assistant, content: "Error: \(error)",
-                            toolResults: [], pendingChanges: [], timestamp: Date()
-                        )
-                    }
-                    self.agent.isLoading = false
-                    self.agent.saveChats()
-                    self.agent.processQueue()
-                }
+                toolsEnabled: !isDirectMediaModel,
+                silentApprovalOnly: false,
+                routingQuery: userText,
+                workspaceRoot: chatWorkspace,
+                streamKey: chatRunId ?? "chat-\(responseId)",
+                maxSteps: 24
             )
+            let updateChatResponse: (String, [ToolResultModel]) -> Void = { content, toolResults in
+                guard let idx = self.agent.messages.firstIndex(where: { $0.id == responseId }) else { return }
+                let existing = self.agent.messages[idx]
+                self.agent.messages[idx] = AgentMessageModel(
+                    id: responseId, role: .assistant, content: content,
+                    toolResults: toolResults, pendingChanges: existing.pendingChanges, timestamp: existing.timestamp
+                )
+            }
+            Task { @MainActor in
+                var latestText = ""
+                var latestTools: [ToolResultModel] = []
+                let result = await ReadOnlyAgentHarness.run(
+                    chatRequest,
+                    isCancelled: { self.agent.isCancelled },
+                    onText: { text in
+                        latestText = text
+                        updateChatResponse(text, latestTools)
+                    },
+                    onToolActivity: { results, running in
+                        latestTools = results
+                        updateChatResponse(latestText, results)
+                        if let running {
+                            self.agent.currentToolExecution = "Reading (\(running))…"
+                            self.agent.agentPhase = .executing(running)
+                        } else {
+                            self.agent.currentToolExecution = nil
+                            self.agent.agentPhase = .thinking
+                        }
+                    }
+                )
+                self.agent.currentToolExecution = nil
+                self.agent.agentPhase = .idle
+                if result.cancelled {
+                    // stopGeneration already reset loading state and decides about the queue.
+                    updateChatResponse(result.text, result.toolResults)
+                    self.agent.saveChats()
+                    return
+                }
+                if let error = result.error {
+                    let body = result.text.isEmpty ? "Error: \(error)" : result.text + "\n\n⚠️ Error: \(error)"
+                    updateChatResponse(body, result.toolResults)
+                } else {
+                    updateChatResponse(result.text, result.toolResults)
+                }
+                self.agent.isLoading = false
+                self.agent.saveChats()
+                self.agent.processQueue()
+            }
         }
     }
     
@@ -5942,7 +6009,11 @@ struct AIAgentView: View {
     }
     
     private func presentNativeModelMenu() {
-        Task { await AIModelCatalog.shared.refreshIfNeeded(force: false) }
+        // Live lists: force-refresh the provider in use the moment the picker opens (others via TTL); the binder
+        // rebuilds the open submenus in place as results arrive, and refreshes a provider when its submenu opens.
+        AIModelCatalog.shared.refreshForModelPicker(activeProviderID: appState.aiProvider)
+        let liveBinder = LiveModelMenuBinder()
+        defer { liveBinder.stop() }
         let rootMenu = NSMenu(title: "Select AI Model")
         rootMenu.autoenablesItems = false
 
@@ -6020,44 +6091,65 @@ struct AIAgentView: View {
             }
             let provMenu = NSMenu(title: prov.displayName)
             provMenu.autoenablesItems = false
-            if prov == .aipass {
-                let groups = Self.groupedAiPassModels(from: prov.modelInfos)
-                let chatSub = NSMenu(title: "Chat")
-                groups.chat.forEach { chatSub.addItem(makeSubscriptionModelMenuItem($0)) }
-                provMenu.addItem(makeSubmenuItem("Chat, Coding & Reasoning (\(groups.chat.count))", brandKey: "aipass", submenu: chatSub))
-                
-                let imgSub = NSMenu(title: "Image")
-                groups.image.forEach { imgSub.addItem(makeSubscriptionModelMenuItem($0)) }
-                provMenu.addItem(makeSubmenuItem("Image Generation (\(groups.image.count))", brandKey: "aipass", submenu: imgSub))
-                
-                let vidSub = NSMenu(title: "Video")
-                groups.video.forEach { vidSub.addItem(makeSubscriptionModelMenuItem($0)) }
-                provMenu.addItem(makeSubmenuItem("Video Generation (\(groups.video.count))", brandKey: "aipass", submenu: vidSub))
-                
-                let musSub = NSMenu(title: "Music")
-                groups.music.forEach { musSub.addItem(makeSubscriptionModelMenuItem($0)) }
-                provMenu.addItem(makeSubmenuItem("Audio & Music Generation (\(groups.music.count))", brandKey: "aipass", submenu: musSub))
-            } else {
-                for subModel in prov.modelInfos.prefix(100) {
-                    provMenu.addItem(makeSubscriptionModelMenuItem(subModel))
+            liveBinder.bind(
+                provMenu,
+                onOpen: { SubscriptionAuthManager.shared.refreshLiveModelsIfStale(for: prov) },
+                signature: {
+                    let ids = prov.modelInfos.map { "\($0.modelID)|\($0.badge)" }.joined(separator: ",")
+                    return "\(ids)#\(prov.liveModelListSummary)#\(appState.aiModel)#\(currentExecutionMode == .subscription)"
+                },
+                build: { menu in
+                    let infos = prov.modelInfos
+                    menu.addItem(makeActionMenuItem(prov.liveModelListSummary, systemImage: "antenna.radiowaves.left.and.right", enabled: false))
+                    menu.addItem(.separator())
+                    if prov == .aipass {
+                        let groups = Self.groupedAiPassModels(from: infos)
+                        let chatSub = NSMenu(title: "Chat")
+                        groups.chat.forEach { chatSub.addItem(makeSubscriptionModelMenuItem($0)) }
+                        menu.addItem(makeSubmenuItem("Chat, Coding & Reasoning (\(groups.chat.count))", brandKey: "aipass", submenu: chatSub))
+
+                        let imgSub = NSMenu(title: "Image")
+                        groups.image.forEach { imgSub.addItem(makeSubscriptionModelMenuItem($0)) }
+                        menu.addItem(makeSubmenuItem("Image Generation (\(groups.image.count))", brandKey: "aipass", submenu: imgSub))
+
+                        let vidSub = NSMenu(title: "Video")
+                        groups.video.forEach { vidSub.addItem(makeSubscriptionModelMenuItem($0)) }
+                        menu.addItem(makeSubmenuItem("Video Generation (\(groups.video.count))", brandKey: "aipass", submenu: vidSub))
+
+                        let musSub = NSMenu(title: "Music")
+                        groups.music.forEach { musSub.addItem(makeSubscriptionModelMenuItem($0)) }
+                        menu.addItem(makeSubmenuItem("Audio & Music Generation (\(groups.music.count))", brandKey: "aipass", submenu: musSub))
+                    } else if let families = AIModelCatalog.menuFamilyGroups(infos, id: { $0.modelID }) {
+                        // Long lists are grouped by family instead of being cut off.
+                        for family in families {
+                            let familyMenu = NSMenu(title: family.title)
+                            familyMenu.autoenablesItems = false
+                            family.items.forEach { familyMenu.addItem(makeSubscriptionModelMenuItem($0)) }
+                            menu.addItem(makeSubmenuItem(family.title, brandKey: prov.rawValue, submenu: familyMenu))
+                        }
+                    } else {
+                        for subModel in infos {
+                            menu.addItem(makeSubscriptionModelMenuItem(subModel))
+                        }
+                    }
+                    menu.addItem(.separator())
+                    menu.addItem(makeActionMenuItem("Enter Custom Model ID...") {
+                        promptCustomModel(provider: prov.rawValue, isSubscription: true)
+                    })
+                    if isConnected {
+                        menu.addItem(makeActionMenuItem("Fetch Live Models Now") {
+                            Task { await SubscriptionAuthManager.shared.fetchLiveModels(for: prov) }
+                        })
+                    } else {
+                        menu.addItem(.separator())
+                        menu.addItem(makeActionMenuItem("Connect \(prov.displayName) in Settings...") {
+                            UserDefaults.standard.set("subscription", forKey: "aiKeyMode")
+                            appState.settingsSelectedTab = 2
+                            appState.showingSettingsDialog = true
+                        })
+                    }
                 }
-            }
-            provMenu.addItem(.separator())
-            provMenu.addItem(makeActionMenuItem("Enter Custom Model ID...") {
-                promptCustomModel(provider: prov.rawValue, isSubscription: true)
-            })
-            if isConnected {
-                provMenu.addItem(makeActionMenuItem("Fetch Live Models Now") {
-                    Task { await SubscriptionAuthManager.shared.fetchLiveModels(for: prov) }
-                })
-            } else {
-                provMenu.addItem(.separator())
-                provMenu.addItem(makeActionMenuItem("Connect \(prov.displayName) in Settings...") {
-                    UserDefaults.standard.set("subscription", forKey: "aiKeyMode")
-                    appState.settingsSelectedTab = 2
-                    appState.showingSettingsDialog = true
-                })
-            }
+            )
             subMenu.addItem(makeSubmenuItem("\(prov.displayName)\(isConnected ? " (Active)" : "")", brandKey: prov.rawValue, submenu: provMenu))
         }
         subMenu.addItem(.separator())
@@ -6077,45 +6169,87 @@ struct AIAgentView: View {
         let byokMenu = NSMenu(title: "BYOK")
         byokMenu.autoenablesItems = false
         let acpSet: Set<String> = ["omni", "agy", "codex", "claude_code", "opencode", "zed", "gemini_cli", "cursor", "goose", "cline", "aider", "local"]
-        let byokProviders = AIModelCatalog.shared.providers.filter { !acpSet.contains($0.id) }
+        let byokProviders = AIModelCatalog.shared.providers.filter {
+            !acpSet.contains($0.id) && !AIModelCatalog.isNamespacedEngineProviderID($0.id)
+        }
         for prov in byokProviders {
-            let hasKey = hasActiveKey(prov.id)
-            let provMenu = NSMenu(title: prov.name)
+            let providerID = prov.id
+            let providerName = prov.name
+            let hasKey = hasActiveKey(providerID)
+            let provMenu = NSMenu(title: providerName)
             provMenu.autoenablesItems = false
-            let displayedModels = Array(prov.models.prefix(100))
-            for m in displayedModels {
-                let label = m.badge.isEmpty ? m.name : "\(m.name) (\(m.badge))"
-                let isChecked = (currentExecutionMode == .byok && appState.aiProvider == prov.id && appState.aiModel == m.id)
-                provMenu.addItem(makeActionMenuItem(label, brandKey: prov.id, checked: isChecked) {
-                    switchToNativeMode(mode: "direct")
-                    setModel(prov.id, m.id)
-                })
+            liveBinder.bind(
+                provMenu,
+                onOpen: {
+                    // Opening a provider's submenu fetches its current list (at most once a minute per provider).
+                    Task { await AIModelCatalog.shared.refreshProvider(providerID, force: false, maxAge: 60) }
+                },
+                signature: {
+                    let models = AIModelCatalog.shared.models(for: providerID)
+                    let ids = models.map { "\($0.id)|\($0.badge)" }.joined(separator: ",")
+                    return "\(ids)#\(AIModelCatalog.shared.statusSummary(for: providerID))#\(appState.aiProvider)/\(appState.aiModel)#\(currentExecutionMode == .byok)"
+                },
+                build: { menu in
+                    let models = AIModelCatalog.shared.models(for: providerID)
+                    menu.addItem(makeActionMenuItem(
+                        AIModelCatalog.shared.statusSummary(for: providerID),
+                        systemImage: "antenna.radiowaves.left.and.right",
+                        enabled: false
+                    ))
+                    menu.addItem(.separator())
+                    let selProvider = appState.aiProvider
+                    let selModel = appState.aiModel
+                    let isByok = currentExecutionMode == .byok
+                    func addModelItem(_ m: AIModelDefinition, to target: NSMenu) {
+                        let label = m.badge.isEmpty ? m.name : "\(m.name) (\(m.badge))"
+                        let isChecked = isByok && selProvider == providerID && selModel == m.id
+                        target.addItem(makeActionMenuItem(label, brandKey: providerID, checked: isChecked) {
+                            switchToNativeMode(mode: "direct")
+                            setModel(providerID, m.id)
+                        })
+                    }
+                    if let families = AIModelCatalog.menuFamilyGroups(models, id: { $0.id }) {
+                        // Long lists (OpenRouter, Together, NVIDIA…) are grouped by family instead of being cut off.
+                        for family in families {
+                            let familyMenu = NSMenu(title: family.title)
+                            familyMenu.autoenablesItems = false
+                            family.items.forEach { addModelItem($0, to: familyMenu) }
+                            let familyActive = currentExecutionMode == .byok && appState.aiProvider == providerID
+                                && family.items.contains(where: { $0.id == appState.aiModel })
+                            menu.addItem(makeSubmenuItem(family.title, brandKey: providerID, checked: familyActive, submenu: familyMenu))
+                        }
+                    } else {
+                        models.forEach { addModelItem($0, to: menu) }
+                    }
+                    menu.addItem(.separator())
+                    menu.addItem(makeActionMenuItem("Enter Custom Model ID...") {
+                        promptCustomModel(provider: providerID, isSubscription: false)
+                    })
+                    if hasKey || providerID == "9router" || providerID == "custom" {
+                        menu.addItem(makeActionMenuItem("Fetch Live Models Now") {
+                            Task { await AIModelCatalog.shared.fetchLiveModelsForProvider(providerID) }
+                        })
+                    } else {
+                        menu.addItem(.separator())
+                        menu.addItem(makeActionMenuItem("Set \(providerName) API Key in Settings...") {
+                            appState.showingSettingsDialog = true
+                        })
+                    }
+                }
+            )
+            let statusSuffix = providerID == "9router" ? (hasKey ? " (Ready)" : " (localhost:20128)") : (hasKey ? "" : " (No Key)")
+            let providerItem = makeSubmenuItem("\(providerName)\(statusSuffix)", brandKey: providerID, submenu: provMenu)
+            liveBinder.trackTitle(of: providerItem) {
+                let count = AIModelCatalog.shared.models(for: providerID).count
+                let state = AIModelCatalog.shared.status(for: providerID)
+                let liveTag = state.isRefreshing ? " ↻" : (state.isLive ? " · \(count) live" : "")
+                return "\(providerName)\(statusSuffix)\(liveTag)"
             }
-            if prov.models.count > displayedModels.count {
-                provMenu.addItem(makeActionMenuItem("Browse All \(prov.models.count) Models in Settings...") {
-                    appState.showingSettingsDialog = true
-                })
-            }
-            provMenu.addItem(.separator())
-            provMenu.addItem(makeActionMenuItem("Enter Custom Model ID...") {
-                promptCustomModel(provider: prov.id, isSubscription: false)
-            })
-            if hasKey || prov.id == "9router" {
-                provMenu.addItem(makeActionMenuItem("Fetch Live Models Now") {
-                    Task { await AIModelCatalog.shared.fetchLiveModelsForProvider(prov.id) }
-                })
-            } else {
-                provMenu.addItem(.separator())
-                provMenu.addItem(makeActionMenuItem("Set \(prov.name) API Key in Settings...") {
-                    appState.showingSettingsDialog = true
-                })
-            }
-            let statusSuffix = prov.id == "9router" ? (hasKey ? " (Ready)" : " (localhost:20128)") : (hasKey ? "" : " (No Key)")
-            byokMenu.addItem(makeSubmenuItem("\(prov.name)\(statusSuffix)", brandKey: prov.id, submenu: provMenu))
+            byokMenu.addItem(providerItem)
         }
         byokMenu.addItem(.separator())
         byokMenu.addItem(makeActionMenuItem("Fetch All Provider Models", systemImage: "arrow.clockwise") {
-            Task { await AIModelCatalog.shared.refreshLiveProviderModels() }
+            Task { await AIModelCatalog.shared.refreshLiveProviderModels(force: true) }
         })
         rootMenu.addItem(makeSubmenuItem(
             "BYOK & Smart Routers (9Router, OpenRouter, Direct API)",
@@ -6231,19 +6365,41 @@ struct AIAgentView: View {
         for engine in LocalEcosystemDiscovery.shared.engines where engine.id != "zed" || engine.isInstalled {
             let engMenu = NSMenu(title: engine.name)
             engMenu.autoenablesItems = false
-            if engine.models.isEmpty {
-                engMenu.addItem(makeActionMenuItem("Connect \(engine.name) in Agent Connections...", brandKey: engine.id) {
-                    showingAgentConnections = true
-                })
-            } else {
-                for m in engine.models {
-                    let title = m.badge.isEmpty ? m.name : "\(m.name) (\(m.badge))"
-                    let isChecked = (currentExecutionMode == .acp && appState.aiProvider == engine.id && appState.aiModel == m.id)
-                    engMenu.addItem(makeActionMenuItem(title, brandKey: engine.id, checked: isChecked) {
-                        switchToEngine(engine.id, modelId: m.id)
-                    })
-                }
+            let engineID = engine.id
+            let engineName = engine.name
+            let currentModels: () -> [AIModelDefinition] = {
+                LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == engineID })?.models ?? []
             }
+            liveBinder.bind(
+                engMenu,
+                onOpen: {
+                    // agy / opencode re-query their model list (60 s cache); other engines return immediately.
+                    Task { await LocalEcosystemDiscovery.shared.refreshLiveModels(for: engineID) }
+                },
+                signature: {
+                    let ids = currentModels().map { "\($0.id)|\($0.badge)" }.joined(separator: ",")
+                    return "\(ids)#\(appState.aiProvider)/\(appState.aiModel)#\(currentExecutionMode == .acp)"
+                },
+                build: { menu in
+                    let models = currentModels()
+                    if models.isEmpty {
+                        menu.addItem(makeActionMenuItem("Connect \(engineName) in Agent Connections...", brandKey: engineID) {
+                            showingAgentConnections = true
+                        })
+                    } else {
+                        for m in models {
+                            let title = m.badge.isEmpty ? m.name : "\(m.name) (\(m.badge))"
+                            let selProvider = appState.aiProvider
+                            let selModel = appState.aiModel
+                            let isACP = currentExecutionMode == .acp
+                            let isChecked = isACP && selProvider == engineID && selModel == m.id
+                            menu.addItem(makeActionMenuItem(title, brandKey: engineID, checked: isChecked) {
+                                switchToEngine(engineID, modelId: m.id)
+                            })
+                        }
+                    }
+                }
+            )
             acpMenu.addItem(makeSubmenuItem(engine.name + (engine.isInstalled ? "" : " (Not Installed)"), brandKey: engine.id, submenu: engMenu))
         }
         rootMenu.addItem(makeSubmenuItem(

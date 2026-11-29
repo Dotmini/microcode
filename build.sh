@@ -458,9 +458,9 @@ elif [ -f "Package.swift" ]; then
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.5.44</string>
+    <string>2.5.45</string>
     <key>CFBundleVersion</key>
-    <string>41</string>
+    <string>42</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>

@@ -36,6 +36,19 @@ public struct SubscriptionModelInfo: Identifiable, Hashable, Codable {
         self.description = description
         self.aiProviderID = aiProviderID
     }
+
+    /// Same model with an OFFLINE / CACHED list marker on its badge (media badges are left alone: they drive grouping).
+    func withListBadge(_ marker: String) -> SubscriptionModelInfo {
+        guard !AIModelCatalog.mediaBadges.contains(badge), badge != "CUSTOM" else { return self }
+        return SubscriptionModelInfo(
+            modelID: modelID,
+            name: name,
+            provider: provider,
+            badge: AIModelCatalog.markedBadge(badge, as: marker),
+            description: description,
+            aiProviderID: aiProviderID
+        )
+    }
 }
 
 public enum SubscriptionProviderType: String, CaseIterable, Identifiable, Codable {
@@ -210,13 +223,129 @@ public enum SubscriptionProviderType: String, CaseIterable, Identifiable, Codabl
     }
     
     // MARK: - Live Model Store
-    private static var liveModelInfos: [SubscriptionProviderType: [SubscriptionModelInfo]] = [:]
+    // Lists fetched from the provider with the subscription's own credentials. Persisted so launch shows the last
+    // real list; `defaultModelInfos` is only the offline fallback (badged OFFLINE) when no live list exists.
+    private struct PersistedLiveModels: Codable {
+        var models: [String: [SubscriptionModelInfo]]
+        var fetchedAt: [String: Date]
+        var sources: [String: String]
+    }
 
-    public static func setLiveModels(for provider: SubscriptionProviderType, models: [SubscriptionModelInfo]) {
+    private static let liveModelsDefaultsKey = "microcode.subscriptionLiveModels.v1"
+    private static let persistedLiveModels: PersistedLiveModels? = {
+        guard let data = UserDefaults.standard.data(forKey: liveModelsDefaultsKey) else { return nil }
+        return try? JSONDecoder().decode(PersistedLiveModels.self, from: data)
+    }()
+    private static var liveModelInfos: [SubscriptionProviderType: [SubscriptionModelInfo]] = {
+        var result: [SubscriptionProviderType: [SubscriptionModelInfo]] = [:]
+        for (raw, models) in persistedLiveModels?.models ?? [:] {
+            if let provider = SubscriptionProviderType(rawValue: raw), !models.isEmpty { result[provider] = models }
+        }
+        return result
+    }()
+    private static var liveModelFetchedAt: [SubscriptionProviderType: Date] = {
+        var result: [SubscriptionProviderType: Date] = [:]
+        for (raw, date) in persistedLiveModels?.fetchedAt ?? [:] {
+            if let provider = SubscriptionProviderType(rawValue: raw) { result[provider] = date }
+        }
+        return result
+    }()
+    private static var liveModelSources: [SubscriptionProviderType: String] = {
+        var result: [SubscriptionProviderType: String] = [:]
+        for (raw, source) in persistedLiveModels?.sources ?? [:] {
+            if let provider = SubscriptionProviderType(rawValue: raw) { result[provider] = source }
+        }
+        return result
+    }()
+    /// Last refresh error per provider (cleared by the next success); not persisted.
+    private static var liveModelErrors: [SubscriptionProviderType: String] = [:]
+    /// Providers whose list was fetched live in this app session (a persisted list from an earlier launch is not here).
+    private static var liveModelsFetchedThisSession: Set<SubscriptionProviderType> = []
+
+    public static func setLiveModels(for provider: SubscriptionProviderType, models: [SubscriptionModelInfo], source: String? = nil) {
+        guard !models.isEmpty else { return }
         liveModelInfos[provider] = models
+        liveModelFetchedAt[provider] = Date()
+        liveModelErrors[provider] = nil
+        liveModelsFetchedThisSession.insert(provider)
+        if let source {
+            liveModelSources[provider] = source
+        } else {
+            liveModelSources.removeValue(forKey: provider)
+        }
+        persistLiveModels()
+        notifyLiveModelsChanged()
+    }
+
+    /// A live refresh failed: keep the last live list (now shown as CACHED) or the OFFLINE fallback.
+    static func recordLiveModelFailure(for provider: SubscriptionProviderType, message: String) {
+        liveModelErrors[provider] = message
+        notifyLiveModelsChanged()
+    }
+
+    /// Credentials removed: back to the offline fallback list.
+    static func clearLiveModels(for provider: SubscriptionProviderType) {
+        guard liveModelInfos[provider] != nil || liveModelErrors[provider] != nil else { return }
+        liveModelInfos.removeValue(forKey: provider)
+        liveModelFetchedAt.removeValue(forKey: provider)
+        liveModelSources.removeValue(forKey: provider)
+        liveModelErrors.removeValue(forKey: provider)
+        persistLiveModels()
+        notifyLiveModelsChanged()
+    }
+
+    private static func persistLiveModels() {
+        var models: [String: [SubscriptionModelInfo]] = [:]
+        for (provider, list) in liveModelInfos { models[provider.rawValue] = list }
+        var fetchedAt: [String: Date] = [:]
+        for (provider, date) in liveModelFetchedAt { fetchedAt[provider.rawValue] = date }
+        var sources: [String: String] = [:]
+        for (provider, source) in liveModelSources { sources[provider.rawValue] = source }
+        let payload = PersistedLiveModels(models: models, fetchedAt: fetchedAt, sources: sources)
+        if let data = try? JSONEncoder().encode(payload) {
+            UserDefaults.standard.set(data, forKey: liveModelsDefaultsKey)
+        }
+    }
+
+    private static func notifyLiveModelsChanged() {
         DispatchQueue.main.async {
             SubscriptionAuthManager.shared.objectWillChange.send()
         }
+    }
+
+    static func liveModelFetchedAtDate(for provider: SubscriptionProviderType) -> Date? {
+        liveModelFetchedAt[provider]
+    }
+
+    /// True when the list shown is one the provider returned (possibly cached after a failed refresh).
+    public var hasLiveModelList: Bool {
+        !(Self.liveModelInfos[self]?.isEmpty ?? true)
+    }
+
+    /// True when the live list exists and its last refresh succeeded.
+    public var hasFreshLiveModelList: Bool {
+        hasLiveModelList && Self.liveModelErrors[self] == nil
+    }
+
+    /// True when the provider returned this list during the current app session (not only restored from disk).
+    var hasLiveModelListFromThisSession: Bool {
+        hasFreshLiveModelList && Self.liveModelsFetchedThisSession.contains(self)
+    }
+
+    /// One line for menus / Settings, e.g. "Live from provider · updated 12s ago · Codex CLI cache".
+    public var liveModelListSummary: String {
+        if hasLiveModelList {
+            let updated = Self.liveModelFetchedAt[self].map { " · updated \(AIProviderModelStatus.ago($0))" } ?? ""
+            let via = Self.liveModelSources[self].map { " · \($0)" } ?? ""
+            if let error = Self.liveModelErrors[self] {
+                return "Cached list · refresh failed: \(error)\(updated)\(via)"
+            }
+            return "Live from provider\(updated)\(via)"
+        }
+        if let error = Self.liveModelErrors[self] {
+            return "Offline built-in list · \(error)"
+        }
+        return "Offline built-in list · fetch live models to replace it"
     }
 
     public var isAPIKeyBackedPortal: Bool {
@@ -239,21 +368,9 @@ public enum SubscriptionProviderType: String, CaseIterable, Identifiable, Codabl
             saved.append(cleanId)
             UserDefaults.standard.set(saved, forKey: customKey)
         }
-        
-        let newInfo = SubscriptionModelInfo(
-            modelID: cleanId,
-            name: AIModelCatalog.formatModelName(cleanId),
-            provider: provider,
-            badge: "CUSTOM",
-            description: "User registered custom model for \(provider.displayName)",
-            aiProviderID: provider.aiProviderID
-        )
-        
-        var current = liveModelInfos[provider] ?? provider.defaultModelInfos
-        if !current.contains(where: { $0.modelID == cleanId }) {
-            current.insert(newInfo, at: 0)
-            liveModelInfos[provider] = current
-        }
+        // `modelInfos` adds user-registered IDs on top of whatever list is shown; never write them into the live
+        // store (that used to turn the built-in fallback list into a fake "live" list).
+        notifyLiveModelsChanged()
     }
 
     public var aiProviderID: String {
@@ -286,23 +403,24 @@ public enum SubscriptionProviderType: String, CaseIterable, Identifiable, Codabl
     public var modelInfos: [SubscriptionModelInfo] {
         var res: [SubscriptionModelInfo] = []
         var seen = Set<String>()
-        // Prioritize live-fetched models from the provider API first so the newest models are always at the top
+        let mediaBadges = AIModelCatalog.mediaBadges
         if let live = Self.liveModelInfos[self], !live.isEmpty {
-            for m in live {
-                if seen.insert(m.modelID).inserted {
+            // Exactly the provider's list (flagged CACHED when its last refresh failed) — no built-in IDs mixed in.
+            let refreshFailed = Self.liveModelErrors[self] != nil
+            for m in live where seen.insert(m.modelID).inserted {
+                res.append(refreshFailed ? m.withListBadge(AIModelCatalog.cachedBadge) : m)
+            }
+            // TH-AI Passport serves media generation through separate loaders `/loaders/list-models` doesn't
+            // enumerate, so its Image / Video / Music models stay selectable.
+            if self == .aipass {
+                for m in defaultModelInfos where mediaBadges.contains(m.badge) && seen.insert(m.modelID).inserted {
                     res.append(m)
                 }
             }
-        }
-        // For TH-AI Passport, if live models have been fetched from `/loaders/list-models`,
-        // only append fallback media models so retired/renamed model IDs never clutter the chat list.
-        let hasLiveAiPass = (self == .aipass && !(Self.liveModelInfos[.aipass]?.isEmpty ?? true))
-        for m in defaultModelInfos {
-            if hasLiveAiPass && m.badge != "IMAGE" && m.badge != "VIDEO" && m.badge != "MUSIC" {
-                continue
-            }
-            if seen.insert(m.modelID).inserted {
-                res.append(m)
+        } else {
+            // No live list yet (or credentials removed): built-in offline fallback, badged OFFLINE.
+            for m in defaultModelInfos where seen.insert(m.modelID).inserted {
+                res.append(m.withListBadge(AIModelCatalog.offlineBadge))
             }
         }
         let customKey = "microcode_sub_custom_models_\(rawValue)"
@@ -930,6 +1048,11 @@ public class SubscriptionAuthManager: ObservableObject {
     private let poolLock = NSLock()
     
     private init() {
+        // Restore the subscription the user last chose; other code writes this key but nothing read it back here.
+        if let saved = UserDefaults.standard.string(forKey: "subscriptionActiveProvider"),
+           let provider = SubscriptionProviderType(rawValue: saved) {
+            activeProvider = provider
+        }
         loadSavedAccounts()
         Task {
             await self.detectLocalCLISessions()
@@ -1145,8 +1268,8 @@ public class SubscriptionAuthManager: ObservableObject {
         }
     }
     
-    public static func setLiveModels(for provider: SubscriptionProviderType, models: [SubscriptionModelInfo]) {
-        SubscriptionProviderType.setLiveModels(for: provider, models: models)
+    public static func setLiveModels(for provider: SubscriptionProviderType, models: [SubscriptionModelInfo], source: String? = nil) {
+        SubscriptionProviderType.setLiveModels(for: provider, models: models, source: source)
     }
 
     public static func registerCustomSubscriptionModel(provider: SubscriptionProviderType, modelId: String) {
@@ -1156,56 +1279,302 @@ public class SubscriptionAuthManager: ObservableObject {
     // MARK: - Live Model Fetching & Sync
     @MainActor
     public func fetchLiveModels(for provider: SubscriptionProviderType) async {
-        if provider == .copilot {
+        switch provider {
+        case .copilot:
             await AIModelCatalog.shared.fetchLiveCopilotModels()
-        } else if provider == .thai_gemini_enterprise {
-            // Thai AI Gemini Enterprise uses curated Vertex AI Search / Agentspace models (Gemini 4 Argon, Notebook, Deep Research)
-            Self.setLiveModels(for: .thai_gemini_enterprise, models: SubscriptionProviderType.thai_gemini_enterprise.defaultModelInfos)
-        } else if provider == .aipass {
+        case .aipass:
             await AIModelCatalog.shared.fetchLiveAiPassModels()
-            syncLiveModelsFromCatalog(for: .aipass)
-        } else {
+        case .thai_gemini_enterprise:
+            // Curated Vertex AI Search / Agentspace agents: there is no model-list endpoint, so the built-in list
+            // stays (badged OFFLINE) instead of being presented as live.
+            SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "no model-list endpoint for Agentspace agents")
+        case .chatgpt:
+            await fetchChatGPTSubscriptionModels()
+        case .claude:
+            await fetchClaudeSubscriptionModels()
+        case .gemini:
+            await fetchGeminiSubscriptionModels()
+        default:
             await AIModelCatalog.shared.fetchLiveModelsForProvider(provider.aiProviderID)
             syncLiveModelsFromCatalog(for: provider)
         }
+        if UserDefaults.standard.string(forKey: "aiKeyMode") == "subscription", let appState = AppState.shared {
+            revalidateSelection(appState: appState)
+        }
+    }
+
+    /// Fetches only if this provider's live list is older than `maxAge` (used when a picker submenu opens).
+    @MainActor
+    public func refreshLiveModelsIfStale(for provider: SubscriptionProviderType, maxAge: TimeInterval = 60) {
+        guard isConnected(provider) else { return }
+        if let fetchedAt = SubscriptionProviderType.liveModelFetchedAtDate(for: provider),
+           Date().timeIntervalSince(fetchedAt) < maxAge {
+            return
+        }
+        Task { @MainActor [weak self] () -> Void in
+            guard let self else { return }
+            await self.fetchLiveModels(for: provider)
+        }
+    }
+
+    /// Subscriptions whose live list comes from their own credentials (not from a BYOK catalog list).
+    @MainActor
+    public func refreshSubscriptionModelLists() async {
+        for provider in [SubscriptionProviderType.chatgpt, .claude, .gemini] where isConnected(provider) {
+            await fetchLiveModels(for: provider)
+        }
+    }
+
+    /// API-key-backed portals (DeepSeek, GLM, OpenRouter, …) use the same API as BYOK, so their live list is the
+    /// catalog's list — copied only when that list is live, never padded with built-in IDs.
+    @MainActor
+    public func syncLiveModelsFromCatalog(for provider: SubscriptionProviderType) {
+        guard provider.isAPIKeyBackedPortal else { return }
+        let catalog = AIModelCatalog.shared
+        let catalogProviderId = provider.aiProviderID
+        guard catalog.status(for: catalogProviderId).isLive, let catalogProv = catalog.provider(catalogProviderId) else { return }
+        var subModels: [SubscriptionModelInfo] = []
+        var seenIds = Set<String>()
+        for m in catalogProv.models where m.badge != "CUSTOM" {
+            guard !AIModelCatalog.legacyStaleModelIDs.contains(m.id.lowercased()), seenIds.insert(m.id).inserted else { continue }
+            subModels.append(SubscriptionModelInfo(
+                modelID: m.id,
+                name: m.name,
+                provider: provider,
+                badge: m.badge,
+                description: "\(provider.displayName) live model: \(m.id)",
+                aiProviderID: provider.aiProviderID
+            ))
+        }
+        guard !subModels.isEmpty else { return }
+        Self.setLiveModels(for: provider, models: subModels, source: "\(AIModelCatalog.friendlyProviderName(catalogProviderId)) API")
+    }
+
+    /// ChatGPT Plus / Pro: the Codex backend's model list with the ChatGPT sign-in (the same OAuth credentials the
+    /// Codex stream uses), else the list the Codex CLI cached from that backend (`~/.codex/models_cache.json`).
+    /// A pasted OpenAI API key lists `/v1/models` instead.
+    @MainActor
+    private func fetchChatGPTSubscriptionModels() async {
+        let tok = (token(for: .chatgpt) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if tok.hasPrefix("sk-"), !tok.hasPrefix("sk-ant-"), let url = URL(string: "https://api.openai.com/v1/models") {
+            let outcome = await AIModelCatalog.fetchOpenAICompatibleModels(
+                providerId: "openai", url: url,
+                headers: ["Authorization": "Bearer \(tok)", "Accept": "application/json"],
+                timeout: 12, hasCustomBase: false, apiKey: tok, baseURL: "https://api.openai.com/v1"
+            )
+            applySubscriptionOutcome(outcome, to: .chatgpt, source: "OpenAI /v1/models")
+            return
+        }
+        let codexList = await Self.fetchCodexModelList(fallbackToken: tok)
+        switch codexList {
+        case .success(let list):
+            Self.setLiveModels(for: .chatgpt, models: list.models, source: list.source)
+        case .failure(let error):
+            SubscriptionProviderType.recordLiveModelFailure(for: .chatgpt, message: error.message)
+        }
+    }
+
+    /// Claude Pro / Max: `GET https://api.anthropic.com/v1/models` with the Claude OAuth token (Bearer +
+    /// `anthropic-beta: oauth-2025-04-20`, exactly how `AIClient` calls Messages with it).
+    @MainActor
+    private func fetchClaudeSubscriptionModels() async {
+        let tok = (token(for: .claude) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if tok.hasPrefix("sk-ant-oat") || tok.hasPrefix("sk-ant-api") {
+            let outcome = await AIModelCatalog.fetchAnthropicModels(
+                baseURL: "https://api.anthropic.com/v1",
+                headers: AIModelCatalog.anthropicHeaders(key: tok, hasCustomBase: false),
+                hasCustomBase: false,
+                apiKey: tok
+            )
+            applySubscriptionOutcome(outcome, to: .claude, source: "Anthropic /v1/models")
+            return
+        }
+        if tok.hasPrefix("codeassist_oauth:") {
+            // Vertex Claude through the Google AI Ultra (Antigravity) sign-in: `agy models` is that account's list.
+            applyAntigravityModels(to: .claude) { $0.contains("claude") }
+            return
+        }
+        // Claude Code CLI bridge: the CLI keeps its OAuth token in its own Keychain item, which MicroCode never reads.
+        SubscriptionProviderType.recordLiveModelFailure(
+            for: .claude,
+            message: "Claude Code CLI sign-in exposes no model list (paste a `claude setup-token` OAuth token for a live list)"
+        )
+    }
+
+    /// Gemini: a Gemini API key lists `models.list`; the Google AI Ultra / Code Assist sign-in uses `agy models`.
+    @MainActor
+    private func fetchGeminiSubscriptionModels() async {
+        let tok = (token(for: .gemini) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if tok.hasPrefix("AIzaSy") {
+            let outcome = await AIModelCatalog.fetchGeminiModels(apiKey: tok)
+            applySubscriptionOutcome(outcome, to: .gemini, source: "Gemini models.list")
+            return
+        }
+        if tok.hasPrefix("codeassist_oauth:") {
+            applyAntigravityModels(to: .gemini) { $0.contains("gemini") || $0.contains("gemma") }
+            return
+        }
+        SubscriptionProviderType.recordLiveModelFailure(for: .gemini, message: "this sign-in exposes no model list")
     }
 
     @MainActor
-    public func syncLiveModelsFromCatalog(for provider: SubscriptionProviderType) {
-        let catalogProviderId = provider.aiProviderID
-        if let catalogProv = AIModelCatalog.shared.provider(catalogProviderId) {
-            var subModels: [SubscriptionModelInfo] = []
-            var seenIds = Set<String>()
-            
-            // Put live fetched models from AIModelCatalog FIRST so the newest models are always at the top
-            for m in catalogProv.models {
-                let lowerId = m.id.lowercased()
-                if AIModelCatalog.legacyStaleModelIDs.contains(lowerId) || lowerId.contains("ocr") || lowerId.contains("asr") {
-                    continue
-                }
-                guard seenIds.insert(m.id).inserted else { continue }
-                subModels.append(SubscriptionModelInfo(
+    private func applySubscriptionOutcome(_ outcome: AIModelListFetchOutcome, to provider: SubscriptionProviderType, source: String) {
+        switch outcome {
+        case .live(let models, _):
+            let infos = models.map { m in
+                SubscriptionModelInfo(
                     modelID: m.id,
                     name: m.name,
                     provider: provider,
                     badge: m.badge,
                     description: "\(provider.displayName) live model: \(m.id)",
                     aiProviderID: provider.aiProviderID
-                ))
+                )
             }
-            
-            // Append curated fallback models that weren't in the live list
-            if provider != .aipass {
-                for m in provider.defaultModelInfos {
-                    if seenIds.insert(m.modelID).inserted {
-                        subModels.append(m)
+            Self.setLiveModels(for: provider, models: infos, source: source)
+        case .noCredentials:
+            SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "no credentials")
+        case .noListEndpoint:
+            SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "no model-list endpoint")
+        case .failed(let message):
+            SubscriptionProviderType.recordLiveModelFailure(for: provider, message: message)
+        }
+    }
+
+    /// Models the installed Antigravity CLI reported via `agy models` (its built-in defaults don't count as live).
+    @MainActor
+    private func applyAntigravityModels(to provider: SubscriptionProviderType, matching: (String) -> Bool) {
+        guard let engine = LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == "agy" }) else {
+            SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "Antigravity CLI (`agy`) not found")
+            return
+        }
+        let reported = engine.models.filter { matching($0.id.lowercased()) }
+        let reportedIDs = Set(reported.map(\.id))
+        let builtInIDs = Set(LocalEcosystemDiscovery.defaultAGYModels.map(\.id).filter { matching($0.lowercased()) })
+        guard !reported.isEmpty, reportedIDs != builtInIDs else {
+            SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "run `agy models` to load this account's live list")
+            return
+        }
+        let infos = reported.map { m in
+            SubscriptionModelInfo(
+                modelID: m.id,
+                name: m.name,
+                provider: provider,
+                badge: m.badge,
+                description: "\(provider.displayName) model reported by `agy models`",
+                aiProviderID: provider.aiProviderID
+            )
+        }
+        Self.setLiveModels(for: provider, models: infos, source: "Antigravity `agy models`")
+    }
+
+    struct SubscriptionModelListError: Error {
+        let message: String
+    }
+
+    /// Off the main actor: Codex backend `GET /backend-api/codex/models`, else `~/.codex/models_cache.json`.
+    static func fetchCodexModelList(fallbackToken: String) async -> Result<(models: [SubscriptionModelInfo], source: String), SubscriptionModelListError> {
+        let cacheURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/models_cache.json")
+        let cache = (try? Data(contentsOf: cacheURL)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let clientVersion = (cache?["client_version"] as? String) ?? "0.1.0"
+        var liveError = "No ChatGPT sign-in (~/.codex/auth.json)"
+
+        if let creds = AIClient.loadCodexOAuthCredentials(fallbackToken: fallbackToken), !creds.accessToken.isEmpty,
+           var comps = URLComponents(string: "https://chatgpt.com/backend-api/codex/models") {
+            comps.queryItems = [URLQueryItem(name: "client_version", value: clientVersion)]
+            if let url = comps.url {
+                var request = URLRequest(url: url, timeoutInterval: 12)
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                request.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
+                if !creds.accountId.isEmpty {
+                    request.setValue(creds.accountId, forHTTPHeaderField: "ChatGPT-Account-Id")
+                }
+                request.setValue("codex_cli_rs/0.1.0", forHTTPHeaderField: "User-Agent")
+                request.setValue("application/json", forHTTPHeaderField: "Accept")
+                do {
+                    let (data, response) = try await URLSession.shared.data(for: request)
+                    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    if status == 200,
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let rows = json["models"] as? [[String: Any]] {
+                        let models = parseCodexModels(rows)
+                        if !models.isEmpty { return .success((models: models, source: "ChatGPT Codex backend")) }
+                        liveError = "Codex backend returned no models"
+                    } else {
+                        liveError = "Codex backend HTTP \(status)"
                     }
+                } catch {
+                    liveError = error.localizedDescription
                 }
             }
-            if !subModels.isEmpty {
-                Self.setLiveModels(for: provider, models: subModels)
+        }
+
+        if let rows = cache?["models"] as? [[String: Any]] {
+            let models = parseCodexModels(rows)
+            if !models.isEmpty {
+                let fetchedAt = (cache?["fetched_at"] as? String).map { " fetched \($0.prefix(10))" } ?? ""
+                return .success((models: models, source: "Codex CLI cache\(fetchedAt)"))
             }
         }
+        return .failure(SubscriptionModelListError(message: liveError))
+    }
+
+    /// Codex model rows (`slug`, `display_name`, `visibility`, `priority`) in the provider's own ranking order.
+    static func parseCodexModels(_ rows: [[String: Any]]) -> [SubscriptionModelInfo] {
+        var entries: [(info: SubscriptionModelInfo, priority: Int, index: Int)] = []
+        var seen = Set<String>()
+        for (index, item) in rows.enumerated() {
+            guard let slug = item["slug"] as? String, !slug.isEmpty, seen.insert(slug).inserted else { continue }
+            if (item["visibility"] as? String) == "hide" { continue }
+            let name = (item["display_name"] as? String) ?? AIModelCatalog.formatModelName(slug)
+            let description = (item["description"] as? String) ?? "ChatGPT subscription model"
+            let priority = (item["priority"] as? NSNumber)?.intValue ?? Int.max
+            entries.append((
+                info: SubscriptionModelInfo(
+                    modelID: slug,
+                    name: name,
+                    provider: .chatgpt,
+                    badge: AIModelCatalog.liveBadge(providerId: "openai", modelId: slug, hasCustomBase: false),
+                    description: description,
+                    aiProviderID: "openai"
+                ),
+                priority: priority,
+                index: index
+            ))
+        }
+        return entries.sorted { a, b in
+            if a.priority != b.priority { return a.priority < b.priority }
+            return a.index < b.index
+        }.map(\.info)
+    }
+
+    /// Subscription mode: if the active subscription's fresh live list no longer serves the selected model, move to
+    /// that list's first model. A model the list still serves (incl. thinking-level variants) is never switched, and
+    /// a built-in / cached list never invalidates a choice.
+    @MainActor
+    func revalidateSelection(appState: AppState) {
+        let saved = UserDefaults.standard.string(forKey: "subscriptionActiveProvider").flatMap(SubscriptionProviderType.init(rawValue:))
+        let sub = saved ?? activeProvider
+        // Only judge a selection that belongs to this subscription, and only against a list fetched this session:
+        // a list restored from disk (possibly days old, or for another subscription) must never move the user's model.
+        guard appState.aiProvider == sub.aiProviderID, sub.hasLiveModelListFromThisSession else { return }
+        let infos = sub.modelInfos
+        guard let replacement = infos.first else { return }
+        let current = appState.aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !current.isEmpty, Self.selection(current, isServedBy: infos.map(\.modelID)) { return }
+        appState.aiProvider = replacement.aiProviderID
+        appState.aiModel = replacement.modelID
+        appState.saveSettings()
+    }
+
+    static func selection(_ model: String, isServedBy ids: [String]) -> Bool {
+        let available = Set(ids.map { $0.lowercased() })
+        let lower = model.lowercased()
+        if available.contains(lower) { return true }
+        for suffix in ["-high", "-medium", "-low", "-extra", "-thinking", "@default", "[1m]"] where lower.hasSuffix(suffix) {
+            return available.contains(String(lower.dropLast(suffix.count)))
+        }
+        return false
     }
     
     /// Normalizes any pasted TH-AI Passport credential (raw session token, Cookie header, or Chrome DevTools Copy as cURL)
@@ -1493,6 +1862,17 @@ public class SubscriptionAuthManager: ObservableObject {
         accounts.removeValue(forKey: provider)
         deleteTokenFromKeychain(provider: provider.rawValue)
         persistAccounts()
+        // Signed out: that subscription's live list goes back to the offline fallback; catalog-side lists
+        // (Copilot / TH-AI Passport) are re-fetched and fall back to their built-in lists.
+        SubscriptionProviderType.clearLiveModels(for: provider)
+        if provider == .copilot || provider == .aipass {
+            let catalogID = provider.aiProviderID
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    AIModelCatalog.shared.credentialsDidChange(for: [catalogID])
+                }
+            }
+        }
     }
     
     /// Scans local CLI OAuth sessions (`codex`, `claude`, `gemini`/`agy`, `gh copilot`, `aipass`)

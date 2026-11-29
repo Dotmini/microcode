@@ -391,6 +391,10 @@ public struct AgentConnectionsView: View {
                         Text(status.label)
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
+
+                        if status.color != .secondary, let acpType = type.acpType {
+                            transportBadge(for: acpType)
+                        }
                         
                         if isConnected {
                             Text("Active in Chat")
@@ -425,6 +429,29 @@ public struct AgentConnectionsView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+    
+    /// "ACP" when a real ACP adapter will be used, "Headless CLI" otherwise (tooltip: adapter / install command).
+    private func transportBadge(for acpType: ACPAgentType) -> some View {
+        let summary = acpHost.transportSummary(for: acpType)
+        let title: String
+        switch summary.usesACP {
+        case .some(true): title = "ACP"
+        case .some(false): title = "Headless CLI"
+        case .none: title = "Checking…"
+        }
+        var tooltip = summary.label
+        if let install = summary.installCommand {
+            tooltip += "\nInstall the ACP adapter: \(install)"
+        }
+        return Text(title)
+            .font(.system(size: 9, weight: .semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Color.primary.opacity(summary.usesACP == true ? 0.12 : 0.05))
+            .foregroundColor(summary.usesACP == true ? .primary : .secondary)
+            .clipShape(Capsule())
+            .help(tooltip)
     }
     
     // MARK: - Free Model Banner Card
@@ -825,6 +852,7 @@ public struct AgentSetupWizardView: View {
     @State private var selectedPermission: ACPPermissionMode = .reviewEach
     @State private var copyFeedbackInstall: Bool = false
     @State private var copyFeedbackLogin: Bool = false
+    @State private var copyFeedbackAdapter: Bool = false
     @State private var connectionError: String? = nil
     
     private var detectedPath: String? {
@@ -861,6 +889,11 @@ public struct AgentSetupWizardView: View {
                     // Step 2: Authentication
                     if !target.loginCommand.isEmpty {
                         authenticationSection
+                    }
+
+                    // How the agent will run: real ACP adapter or headless CLI fallback
+                    if let acpType = target.acpType {
+                        protocolSection(for: acpType)
                     }
                     
                     // Step 3: Diagnostics Console
@@ -900,6 +933,9 @@ public struct AgentSetupWizardView: View {
             let host = ProcessInfo.processInfo.hostName
             terminalLog = "\(user)@\(host) ~ %\n"
             acpHost.detectInstalledAgents()
+            if let engineId = target.acpType?.engineId {
+                Task { await discovery.refreshLiveModels(for: engineId) }
+            }
         }
         .onDisappear {
             currentProcess?.terminate()
@@ -961,7 +997,7 @@ public struct AgentSetupWizardView: View {
                     }
                 }
                 
-                Text("AGENT CLIENT PROTOCOL (ACP) • LOCAL STDIO BRIDGE")
+                Text(headerProtocolCaption)
                     .font(.system(size: 9.5, weight: .bold))
                     .foregroundColor(.secondary)
                     .tracking(0.6)
@@ -987,6 +1023,90 @@ public struct AgentSetupWizardView: View {
         .background(modalBackground)
     }
     
+    private var headerProtocolCaption: String {
+        guard let acpType = target.acpType else { return "LOCAL STDIO BRIDGE" }
+        switch acpHost.transportSummary(for: acpType).usesACP {
+        case .some(true): return "AGENT CLIENT PROTOCOL (ACP) • LOCAL STDIO BRIDGE"
+        case .some(false): return "HEADLESS CLI • LOCAL STDIO BRIDGE"
+        case .none: return "LOCAL STDIO BRIDGE"
+        }
+    }
+
+    // MARK: - Agent Protocol (ACP adapter vs headless CLI)
+
+    private func protocolSection(for acpType: ACPAgentType) -> some View {
+        let summary = acpHost.transportSummary(for: acpType)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("AGENT PROTOCOL")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(.secondary)
+                .tracking(0.6)
+
+            HStack(spacing: 6) {
+                Image(systemName: summary.usesACP == true ? "checkmark.seal" : "terminal")
+                    .font(.system(size: 11))
+                    .foregroundColor(summary.usesACP == true ? .primary : .secondary)
+                Text(summary.label)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.primary)
+                    .textSelection(.enabled)
+            }
+
+            if summary.usesACP == true {
+                Text("Runs over the Agent Client Protocol: the model list, modes and permission prompts come from the agent itself.")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+            } else if summary.usesACP == false {
+                if let install = summary.installCommand {
+                    Text("No ACP adapter found, so this agent runs as a headless CLI. To run it over ACP (live model list, modes, in-app permission prompts), install the adapter in Terminal, then reopen this sheet:")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Text(install)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.primary)
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(cardSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(cardBorder, lineWidth: 1)
+                            )
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(install, forType: .string)
+                            copyFeedbackAdapter = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copyFeedbackAdapter = false }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: copyFeedbackAdapter ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 10))
+                                Text(copyFeedbackAdapter ? "Copied" : "Copy")
+                                    .font(.system(size: 10.5))
+                            }
+                            .frame(width: 65, height: 26)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                } else {
+                    Text("This agent has no ACP adapter; it runs as a headless CLI.")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+            } else {
+                Text("Checking for an installed ACP adapter…")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
     // MARK: - Security Notice Banner
     
     private var securityNoticeBanner: some View {
@@ -1333,6 +1453,8 @@ public struct AgentSetupWizardView: View {
                 self.currentProcess = nil
                 self.currentStdin = nil
                 self.acpHost.detectInstalledAgents()
+                // A just-installed adapter / CLI must be picked up now, not after the probe cache expires.
+                self.acpHost.refreshAdapterResolutions(force: true)
             }
         }
         

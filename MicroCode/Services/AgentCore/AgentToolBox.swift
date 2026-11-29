@@ -450,16 +450,19 @@ class AgentToolBox: ObservableObject {
                 throw ToolBoxError.executionFailed(staleReason)
             }
         }
+        // A locked read-only gate (Chat mode, Cmd-K, unapproved /plan) promises no writes: don't save the user's
+        // unsaved buffers to disk just because the model read a file.
+        let mayFlushBuffers = !(AgentExecutionContext.planModeGate?.isLocked ?? false)
         if !isRemoteTarget && (toolName == "file_read" || toolName == "multi_file_read") {
             if let readPath = resolvedParams["path"] as? String {
-                AppState.flushAllUnsavedBuffersBeforeAgentAccess(path: readPath)
+                if mayFlushBuffers { AppState.flushAllUnsavedBuffersBeforeAgentAccess(path: readPath) }
                 if EnterpriseAIAuthService.shared.isConfidentialPath(readPath) {
                     EnterpriseAIAuthService.shared.markConfidentialFileAccessed(readPath)
                 }
             }
             if let readPaths = resolvedParams["paths"] as? [String] {
                 for p in readPaths {
-                    AppState.flushAllUnsavedBuffersBeforeAgentAccess(path: p)
+                    if mayFlushBuffers { AppState.flushAllUnsavedBuffersBeforeAgentAccess(path: p) }
                     if EnterpriseAIAuthService.shared.isConfidentialPath(p) {
                         EnterpriseAIAuthService.shared.markConfidentialFileAccessed(p)
                     }
@@ -6842,7 +6845,7 @@ struct SkillEngineTool: AgentTool {
 
 struct MCPOrchestratorTool: AgentTool {
     let name = "mcp_orchestrator"
-    let description = "Hyper-Mesh MCP Engine 2.0: Discover & inspect external MCP servers across MicroCode, Antigravity plugins, Claude, Cursor & Codex ('status' / 'discover'), connect a remote HTTP or local stdio MCP server ('connect'), sign in to an OAuth-protected remote server in the user's browser ('authenticate'), search external MCP tools ('search_tools'), restart a server ('restart'), or synthesize a custom Python MCP server ('synthesize')."
+    let description = "Hyper-Mesh MCP Engine 2.0: Discover & inspect external MCP servers across MicroCode, Antigravity plugins, Claude, Cursor & Codex ('status' / 'discover'), connect a remote HTTP or local stdio MCP server ('connect'), sign in to an OAuth-protected remote server in the user's browser ('authenticate'), search MicroCode and external MCP tools by keyword and attach the matches for your next step ('search_tools' — use it whenever a tool you need is not in your tool list), restart a server ('restart'), or synthesize a custom Python MCP server ('synthesize')."
     let parameters = [
         ToolParameter(name: "action", type: "string", description: "Action: 'status', 'discover', 'connect', 'authenticate', 'search_tools', 'restart', or 'synthesize'", required: true),
         ToolParameter(name: "server_name", type: "string", description: "Target or new MCP server name (e.g. 'canva', 'github', 'figma')", required: false),
@@ -6850,12 +6853,69 @@ struct MCPOrchestratorTool: AgentTool {
         ToolParameter(name: "command", type: "string", description: "Local executable command for stdio 'connect' (e.g. 'npx')", required: false),
         ToolParameter(name: "args", type: "string", description: "Space-separated arguments for stdio 'connect'", required: false),
         ToolParameter(name: "bearer_token", type: "string", description: "Optional OAuth/Bearer access token for 'connect' on authenticated HTTP MCP endpoints", required: false),
-        ToolParameter(name: "query", type: "string", description: "Keyword query for 'search_tools'", required: false),
+        ToolParameter(name: "query", type: "string", description: "Keywords for 'search_tools' (e.g. 'github pull request', 'simulator screenshot', 'notebook cell')", required: false),
         ToolParameter(name: "description", type: "string", description: "Description of the new MCP server (for 'synthesize')", required: false),
         ToolParameter(name: "tools_spec_json", type: "string", description: "JSON array of MCP tool definitions [{\"name\":\"...\",\"description\":\"...\",\"inputSchema\":{...}}] (for 'synthesize')", required: false),
         ToolParameter(name: "python_handler_body", type: "string", description: "Python body for `def handle_tool_call(name, args):` returning a string result (for 'synthesize')", required: false)
     ]
     
+    /// BM25 search over external MCP tools (live + hibernated manifests) and MicroCode's own tools that are not
+    /// attached this turn. Matches are mounted (`explicitlyMountedTools`) so the agent's next model call carries them.
+    @MainActor
+    static func searchTools(query: String, limit: Int) -> String {
+        let router = PNSGanglionRouter.shared
+        var documents: [ToolRetrieval.Document] = []
+        var info: [String: (server: String, description: String)] = [:]
+        for item in ExternalMCPManager.shared.allTools {
+            let fullName = "mcp__\(item.serverName)__\(item.tool.name)"
+            guard info[fullName] == nil else { continue }
+            info[fullName] = (item.serverName, item.tool.description)
+            documents.append(ToolRetrieval.Document(
+                id: fullName,
+                fields: router.toolSearchFields(serverName: item.serverName, toolName: item.tool.name, description: item.tool.description)
+            ))
+        }
+        let externalCount = documents.count
+        for (name, tool) in AgentToolBox.shared.tools where info[name] == nil {
+            let isExternal = name.hasPrefix("mcp__") && !name.hasPrefix("mcp__local__")
+            guard !isExternal, name != "mcp_orchestrator" else { continue }
+            let server = name.hasPrefix("mcp__local__") ? "microcode-local" : "microcode"
+            info[name] = (server, tool.description)
+            documents.append(ToolRetrieval.Document(
+                id: name,
+                fields: router.toolSearchFields(serverName: server, toolName: name, description: tool.description)
+            ))
+        }
+
+        let tokens = ToolRetrieval.tokenize(query)
+        let ranked: [String]
+        if tokens.isEmpty {
+            // No usable keywords: list the external catalogue (first `limit`), as before but capped.
+            ranked = documents.prefix(externalCount).map(\.id).sorted().prefix(limit).map { $0 }
+        } else {
+            let hits = ToolRetrieval.rank(query: tokens, documents: documents)
+            let top = hits.first?.score ?? 0
+            ranked = hits.filter { $0.strongMatch || $0.score >= top * 0.25 }.prefix(limit).map { $0.id }
+        }
+        guard !ranked.isEmpty else {
+            return query.isEmpty
+                ? "No external MCP tools are available. Use action 'status' or 'connect'."
+                : "No MicroCode or external MCP tools matched '\(query)'. Try other keywords, 'status' to list servers, or 'connect'."
+        }
+        for name in ranked {
+            ExternalMCPManager.shared.explicitlyMountedTools.insert(name)
+        }
+        let lines = ranked.map { name -> String in
+            let entry = info[name] ?? ("", "")
+            let firstLine = entry.description
+                .split(whereSeparator: \.isNewline).first.map(String.init)?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            let oneLine = firstLine.count > 160 ? String(firstLine.prefix(157)) + "..." : firstLine
+            return "- `\(name)` [\(entry.server)]: \(oneLine)"
+        }
+        return "Top \(ranked.count) tool(s) for '\(query)' (attached from your next step):\n" + lines.joined(separator: "\n")
+    }
+
     func execute(params: [String: Any]) async throws -> String {
         let action = (params["action"] as? String ?? "status").lowercased()
         let ws = await MainActor.run { AgentToolBox.shared.effectiveWorkspaceRoot }
@@ -6888,24 +6948,11 @@ struct MCPOrchestratorTool: AgentTool {
                 workspacePath: ws
             )
         case "search_tools", "search":
-            let q = (params["query"] as? String ?? "").lowercased()
-            await ExternalMCPManager.shared.probeServersNowIfNeeded(matching: q)
+            let rawQuery = (params["query"] as? String ?? (params["server_name"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            await ExternalMCPManager.shared.probeServersNowIfNeeded(matching: rawQuery.lowercased())
             return await MainActor.run {
-                let all = ExternalMCPManager.shared.allTools
-                let filtered = q.isEmpty ? all : all.filter {
-                    $0.serverName.lowercased().contains(q) ||
-                    $0.tool.name.lowercased().contains(q) ||
-                    $0.tool.description.lowercased().contains(q)
-                }
-                if filtered.isEmpty {
-                    return "No external MCP tools matched '\(q)'."
-                }
-                for item in filtered.prefix(16) {
-                    ExternalMCPManager.shared.explicitlyMountedTools.insert("mcp__\(item.serverName)__\(item.tool.name)")
-                }
-                return filtered.map {
-                    "- `mcp__\($0.serverName)__\($0.tool.name)`: \($0.tool.description)"
-                }.joined(separator: "\n")
+                Self.searchTools(query: rawQuery, limit: 12)
             }
         case "authenticate", "login", "sign_in", "signin":
             let serverName = ((params["server_name"] as? String) ?? (params["query"] as? String) ?? "")

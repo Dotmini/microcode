@@ -217,21 +217,15 @@ class ACPServerService: ObservableObject {
                 sessionId: sid, cwd: cwd, title: nil, createdAt: now, updatedAt: now,
                 modeId: "agent", modelId: nil, transcript: []
             ))
-            writeNDJSON([
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": [
-                    "sessionId": sid,
-                    "modes": [
-                        "currentModeId": "agent",
-                        "availableModes": [
-                            ["id": "agent", "name": "Autonomous Agent", "description": "Full workspace read/edit/terminal/MCP agentic execution"],
-                            ["id": "plan", "name": "Architect Plan", "description": "Read-only codebase research & architectural blueprint"],
-                            ["id": "arena", "name": "Best-of-N Arena", "description": "Parallel cross-vendor Git Worktree Arena"]
-                        ]
-                    ]
-                ]
-            ])
+            var newResult: [String: Any] = [
+                "sessionId": sid,
+                "modes": modesPayload(currentModeId: "agent")
+            ]
+            // Advertise the configured provider's models so clients can offer `session/set_model`.
+            if let models = modelsPayload(sessionId: sid) {
+                newResult["models"] = models
+            }
+            writeNDJSON(["jsonrpc": "2.0", "id": id, "result": newResult])
             
         case "session/load", "session/resume":
             guard let id = reqId else { return }
@@ -250,7 +244,11 @@ class ACPServerService: ObservableObject {
                     writeNDJSON(notification)
                 }
             }
-            writeNDJSON(["jsonrpc": "2.0", "id": id, "result": [:] as [String: Any]])
+            var restoredResult: [String: Any] = ["modes": modesPayload(currentModeId: sessionModes[sid] ?? "agent")]
+            if let models = modelsPayload(sessionId: sid) {
+                restoredResult["models"] = models
+            }
+            writeNDJSON(["jsonrpc": "2.0", "id": id, "result": restoredResult])
             if let title = record.title {
                 emitSessionInfo(sessionId: sid, title: title, updatedAt: record.updatedAt)
             }
@@ -357,6 +355,50 @@ class ACPServerService: ObservableObject {
         }
     }
     
+    private func modesPayload(currentModeId: String) -> [String: Any] {
+        [
+            "currentModeId": currentModeId,
+            "availableModes": [
+                ["id": "agent", "name": "Autonomous Agent", "description": "Full workspace read/edit/terminal/MCP agentic execution"],
+                ["id": "plan", "name": "Architect Plan", "description": "Read-only codebase research & architectural blueprint"],
+                ["id": "arena", "name": "Best-of-N Arena", "description": "Parallel cross-vendor Git Worktree Arena"]
+            ]
+        ]
+    }
+
+    /// Provider the ACP server's turns run on (`provider: "inherit"`), resolved like SubAgentHarness does.
+    private var configuredProviderId: String {
+        let keyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
+        let subscriptionProvider = UserDefaults.standard.string(forKey: "subscriptionActiveProvider") ?? ""
+        if keyMode == "subscription" && (subscriptionProvider == "aipass" || subscriptionProvider == "thai_gemini_enterprise") {
+            return "aipass"
+        }
+        if keyMode == "subscription" && subscriptionProvider == "tokenme" {
+            return "tokenme"
+        }
+        return UserDefaults.standard.string(forKey: "aiProvider") ?? "gemini"
+    }
+
+    /// ACP `models` state for a session: the configured provider's models from AIModelCatalog.
+    /// nil when the catalog has no models for that provider (the field is then omitted).
+    private func modelsPayload(sessionId: String) -> [String: Any]? {
+        let provider = configuredProviderId
+        let catalogModels = AIModelCatalog.shared.models(for: provider)
+        guard !catalogModels.isEmpty else { return nil }
+        var available: [[String: Any]] = catalogModels.map { model in
+            var entry: [String: Any] = ["modelId": model.id, "name": model.name]
+            if !model.badge.isEmpty { entry["description"] = "\(provider) · \(model.badge)" }
+            return entry
+        }
+        let globalModel = UserDefaults.standard.string(forKey: "aiModel") ?? ""
+        let current = sessionModels[sessionId]
+            ?? (globalModel.isEmpty ? catalogModels[0].id : globalModel)
+        if !catalogModels.contains(where: { $0.id == current }) {
+            available.insert(["modelId": current, "name": AIModelCatalog.formatModelName(current)], at: 0)
+        }
+        return ["currentModelId": current, "availableModels": available]
+    }
+
     private func handleAcpSessionPrompt(requestId: Any, sessionId: String, promptText: String, workspacePath: String) {
         cancelledSessions.remove(sessionId)
         turnAgentText[sessionId] = ""

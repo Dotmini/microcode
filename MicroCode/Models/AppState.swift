@@ -1735,7 +1735,8 @@ class AppState: ObservableObject {
             // Allow initial UI render to settle before running background services
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             
-            await AIModelCatalog.shared.refreshLiveProviderModels()
+            // Through the TTL: the catalog itself already refreshes at launch, and a refresh < 15 min old is reused.
+            await AIModelCatalog.shared.refreshIfNeeded(force: false)
             await MainActor.run {
                 guard let self else { return }
                 let refreshedAI = AIModelCatalog.shared.normalizedSelection(provider: self.aiProvider, model: self.aiModel)

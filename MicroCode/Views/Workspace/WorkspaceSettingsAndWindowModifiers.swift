@@ -713,7 +713,8 @@ struct SettingsView: View {
     }
     
     private var aiProviders: [AIProviderInfo] {
-        modelCatalog.providers.map { provider in
+        // CLI engines that share an API provider's id are kept under "acp_<id>"; they're not BYOK key providers.
+        modelCatalog.providers.filter { !AIModelCatalog.isNamespacedEngineProviderID($0.id) }.map { provider in
             AIProviderInfo(
                 id: provider.id,
                 name: provider.name,
@@ -1188,7 +1189,14 @@ struct SettingsView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    
+
+                    // Where this provider's model list comes from right now (live / cached / offline) and when.
+                    Text(modelCatalog.statusSummary(for: selectedProvider))
+                        .font(.system(size: 10))
+                        .foregroundColor(modelCatalog.status(for: selectedProvider).isLive ? .secondary : .orange)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
                     // ── Per-Provider Custom Base URL / Cloudflare Tunnel & Custom Model Override ──
                     byokCustomEndpointBox(for: selectedProvider)
                     
@@ -3001,8 +3009,9 @@ struct SettingsView: View {
             await AIModelCatalog.shared.fetchLiveModelsForProvider(providerId)
             await MainActor.run {
                 isTestingByokEndpoint = false
+                let listStatus = modelCatalog.status(for: providerId)
                 if let p = modelCatalog.provider(providerId), !p.models.isEmpty {
-                    let liveCount = p.models.filter { $0.badge == "LIVE" || $0.badge == "CUSTOM" }.count
+                    let liveCount = listStatus.isLive ? p.models.filter { $0.badge != "CUSTOM" }.count : 0
                     if let first = p.models.first {
                         let customOverride = (providerCustomModels[providerId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         selectedModel = customOverride.isEmpty ? first.id : customOverride
@@ -3011,7 +3020,8 @@ struct SettingsView: View {
                     if liveCount > 0 {
                         byokEndpointStatusMessage = "Connected to \(resolvedURL) — loaded \(liveCount) live models."
                     } else {
-                        byokEndpointStatusMessage = "Endpoint ready (\(resolvedURL)). Select a model or enter a Custom Model ID."
+                        // Not live: say why (no key / HTTP error / no list endpoint) instead of implying success.
+                        byokEndpointStatusMessage = "\(listStatus.summary()) (\(resolvedURL)). Select a model or enter a Custom Model ID."
                     }
                 } else {
                     byokEndpointStatusMessage = "Failed to fetch models — verify URL or enter a Custom Model ID manually."
@@ -3291,10 +3301,15 @@ struct SettingsView: View {
             "openrouter", "groq", "mistral", "kimi", "perplexity", "perch", "tokenme", "typhoon",
             "cerebras", "together", "fireworks", "minimax", "nvidia", "grok", "qwen", "deepseek", "glm"
         ]
+        // Every provider whose key or base URL changed gets a forced live-model fetch below (not only the selected one).
+        var providersWithChangedCredentials: Set<String> = []
         for (provider, rawKey) in providerKeys {
             let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
             if !key.isEmpty {
                 let existingKey = appState.apiKeys[provider]
+                if existingKey != key || defaults.string(forKey: "\(provider)_api_key") != key {
+                    providersWithChangedCredentials.insert(provider)
+                }
                 if existingKey != key {
                     appState.apiKeys[provider] = key
                 }
@@ -3314,6 +3329,7 @@ struct SettingsView: View {
             } else if appState.apiKeys[provider] != nil {
                 appState.apiKeys.removeValue(forKey: provider)
                 defaults.removeObject(forKey: "\(provider)_api_key")
+                providersWithChangedCredentials.insert(provider)
             }
         }
         if let openai = providerKeys["openai"]?.trimmingCharacters(in: .whitespacesAndNewlines), !openai.isEmpty {
@@ -3322,6 +3338,9 @@ struct SettingsView: View {
         
         for (provider, rawURL) in providerBaseURLs {
             let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (defaults.string(forKey: "byok_base_url_\(provider)") ?? "") != trimmed {
+                providersWithChangedCredentials.insert(provider)
+            }
             if !trimmed.isEmpty {
                 defaults.set(trimmed, forKey: "byok_base_url_\(provider)")
                 if provider == "custom" {
@@ -3353,10 +3372,8 @@ struct SettingsView: View {
         
         defaults.set(selectedProvider, forKey: "aiProvider")
         defaults.set(selectedModel, forKey: "aiModel")
-        let providerToRefresh = selectedProvider
-        Task {
-            await AIModelCatalog.shared.fetchLiveModelsForProvider(providerToRefresh)
-        }
+        providersWithChangedCredentials.insert(selectedProvider)
+        AIModelCatalog.shared.credentialsDidChange(for: Array(providersWithChangedCredentials))
         defaults.set(fontSize, forKey: "fontSize")
         defaults.set(fontFamily, forKey: "fontFamily")
         defaults.set(showLineNumbers, forKey: "showLineNumbers")

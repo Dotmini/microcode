@@ -13,6 +13,7 @@
 
 import Foundation
 import Combine
+import AppKit
 
 struct AIModelDefinition: Identifiable, Codable, Hashable {
     let id: String
@@ -98,6 +99,206 @@ struct AIProviderDefinition: Identifiable, Codable, Hashable {
     var models: [AIModelDefinition]
 }
 
+/// Where one provider's model list currently comes from. Pickers and Settings show `summary()` next to the list so a
+/// built-in or cached list is never mistaken for the provider's real, current one.
+struct AIProviderModelStatus: Codable, Equatable {
+    enum State: String, Codable {
+        /// The last fetch succeeded: the list is exactly what the provider returned.
+        case live
+        /// The last fetch failed: showing the last list the provider returned (models badged CACHED).
+        case cached
+        /// No credentials, or never fetched successfully: showing the built-in list (models badged OFFLINE).
+        case offline
+        /// The provider has no model-list endpoint: showing the built-in list (models badged OFFLINE).
+        case notLive
+    }
+
+    var state: State = .offline
+    var lastSuccess: Date?
+    var lastAttempt: Date?
+    var lastError: String?
+    var source: String?
+    /// In-flight flag; never persisted.
+    var isRefreshing = false
+
+    enum CodingKeys: String, CodingKey {
+        case state, lastSuccess, lastAttempt, lastError, source
+    }
+
+    var isLive: Bool { state == .live }
+
+    /// One line for menus / Settings, e.g. "Live from provider · updated 12s ago".
+    func summary(now: Date = Date()) -> String {
+        if isRefreshing {
+            if let lastSuccess { return "Refreshing live models… (last live list \(Self.ago(lastSuccess, now)))" }
+            return "Fetching live models…"
+        }
+        switch state {
+        case .live:
+            let updated = lastSuccess.map { " · updated \(Self.ago($0, now))" } ?? ""
+            let via = source.map { " · \($0)" } ?? ""
+            return "Live from provider\(updated)\(via)"
+        case .cached:
+            let live = lastSuccess.map { " · last live list \(Self.ago($0, now))" } ?? ""
+            return "Cached list · refresh failed: \(lastError ?? "unknown error")\(live)"
+        case .offline:
+            if let lastError { return "Offline built-in list · \(lastError)" }
+            return "Offline built-in list · add credentials to load the provider's live models"
+        case .notLive:
+            return "Built-in list · this provider has no model-list endpoint"
+        }
+    }
+
+    static func ago(_ date: Date, _ now: Date = Date()) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        if seconds < 60 { return "\(seconds)s ago" }
+        if seconds < 3600 { return "\(seconds / 60)m ago" }
+        if seconds < 86_400 { return "\(seconds / 3600)h ago" }
+        return "\(seconds / 86_400)d ago"
+    }
+}
+
+/// What one provider's live model-list fetch produced.
+enum AIModelListFetchOutcome {
+    case live([AIModelDefinition], source: String?)
+    case noCredentials
+    case noListEndpoint
+    case failed(String)
+}
+
+struct AIModelListHTTPError: Error {
+    let message: String
+    let isMissingEndpoint: Bool
+}
+
+enum AIModelListPagination {
+    case none
+    /// Anthropic `/v1/models`: `has_more` + `last_id` -> `after_id`.
+    case anthropic
+    /// Gemini `models.list`: `nextPageToken` -> `pageToken`.
+    case gemini
+    /// OpenAI-style lists: `has_more` + `last_id` -> `after`, or an absolute `next` URL.
+    case openAICompatible
+}
+
+fileprivate extension URL {
+    func replacingQueryItem(_ name: String, with value: String) -> URL? {
+        guard var comps = URLComponents(url: self, resolvingAgainstBaseURL: false) else { return nil }
+        var items = (comps.queryItems ?? []).filter { $0.name != name }
+        items.append(URLQueryItem(name: name, value: value))
+        comps.queryItems = items
+        return comps.url
+    }
+}
+
+/// Keeps an open model-picker `NSMenu` in sync with the live catalog. The picker starts forced refreshes when it
+/// opens; each bound submenu is rebuilt in place (only when its content changed) as results arrive, so the user never
+/// has to close and reopen the menu to see the provider's current list.
+@MainActor
+final class LiveModelMenuBinder: NSObject, NSMenuDelegate {
+    private struct Binding {
+        let signature: () -> String
+        let build: (NSMenu) -> Void
+        let onOpen: (() -> Void)?
+        var lastSignature: String
+    }
+
+    private var bindings: [ObjectIdentifier: Binding] = [:]
+    private var menus: [NSMenu] = []
+    private var titleTrackers: [(item: NSMenuItem, title: () -> String)] = []
+    private var cancellables: Set<AnyCancellable> = []
+    private var rebuildScheduled = false
+
+    override init() {
+        super.init()
+        observe(AIModelCatalog.shared.objectWillChange)
+        observe(SubscriptionAuthManager.shared.objectWillChange)
+        observe(LocalLLMService.shared.objectWillChange)
+        observe(LocalEcosystemDiscovery.shared.objectWillChange)
+    }
+
+    /// Fills `menu` with `build` now and again whenever `signature` changes while the picker is open.
+    /// `onOpen` runs each time the submenu opens (used to start a refresh of that provider).
+    func bind(_ menu: NSMenu, onOpen: (() -> Void)? = nil, signature: @escaping () -> String, build: @escaping (NSMenu) -> Void) {
+        menu.delegate = self
+        let current = signature()
+        menu.removeAllItems()
+        build(menu)
+        bindings[ObjectIdentifier(menu)] = Binding(signature: signature, build: build, onOpen: onOpen, lastSignature: current)
+        menus.append(menu)
+    }
+
+    /// Keeps a parent item's title (e.g. "OpenAI (No Key)") current without rebuilding its parent menu, which would
+    /// close an open child submenu.
+    func trackTitle(of item: NSMenuItem, _ title: @escaping () -> String) {
+        item.title = title()
+        titleTrackers.append((item: item, title: title))
+    }
+
+    /// Call once the menu has closed (`popUp` returned).
+    func stop() {
+        cancellables.removeAll()
+        for menu in menus where menu.delegate === self {
+            menu.delegate = nil
+        }
+        bindings.removeAll()
+        menus.removeAll()
+        titleTrackers.removeAll()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        bindings[ObjectIdentifier(menu)]?.onOpen?()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        rebuildIfChanged(menu)
+    }
+
+    private func observe<P: Publisher>(_ publisher: P) where P.Failure == Never {
+        publisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.scheduleRebuild()
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func scheduleRebuild() {
+        guard !rebuildScheduled else { return }
+        rebuildScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.rebuildScheduled = false
+                self.refreshAll()
+            }
+        }
+    }
+
+    private func refreshAll() {
+        for tracker in titleTrackers {
+            let title = tracker.title()
+            if tracker.item.title != title { tracker.item.title = title }
+        }
+        for menu in menus {
+            rebuildIfChanged(menu)
+        }
+    }
+
+    private func rebuildIfChanged(_ menu: NSMenu) {
+        let key = ObjectIdentifier(menu)
+        guard var binding = bindings[key] else { return }
+        let current = binding.signature()
+        guard current != binding.lastSignature else { return }
+        binding.lastSignature = current
+        bindings[key] = binding
+        menu.removeAllItems()
+        binding.build(menu)
+    }
+}
+
 /// The single source of truth for every model picker and usage record.
 /// Dotmini's OpenAI-compatible `/models` response is preferred; a versioned
 /// built-in catalog keeps the IDE usable offline and before sign-in.
@@ -111,6 +312,9 @@ final class AIModelCatalog: ObservableObject {
     @Published private(set) var isRefreshing = false
     @Published private(set) var source = "Built-in catalog"
     @Published private(set) var cloudSource = "Fetching live models…"
+    /// Per-provider provenance of each model list (live / cached / offline / no list endpoint), last success, last
+    /// error and whether a fetch is in flight.
+    @Published private(set) var providerStatus: [String: AIProviderModelStatus] = [:]
 
     /// 100% pure live models served by `microcode.dotmini.net/v1/models` — zero hardcoded placeholders.
     var dotminiCloudModels: [AIModelDefinition] {
@@ -136,13 +340,50 @@ final class AIModelCatalog: ObservableObject {
         }
     }
 
-    private let cacheKey = "microcode.aiModelCatalog.v18"
+    // v19: v18 persisted live lists mixed with built-in IDs and CLI-engine lists stored under API provider ids.
+    private let cacheKey = "microcode.aiModelCatalog.v19"
     private let cloudGatewayCacheKey = "microcode.cloudGatewayModels.v2"
-    private let refreshDateKey = "microcode.aiModelCatalogRefreshDate.v18"
+    private let refreshDateKey = "microcode.aiModelCatalogRefreshDate.v19"
+    private let providerStatusKey = "microcode.aiModelCatalogProviderStatus.v1"
     private let refreshInterval: TimeInterval = 15 * 60 // 15-minute live model refresh TTL
+    /// A full refresh where every fetch failed is not "fresh"; automatic (non-forced) retries wait this long.
+    private let failedRefreshRetryInterval: TimeInterval = 60
+    private var lastFullRefreshAttempt: Date?
+    private var liveRefreshTask: Task<Void, Never>?
+    private var pendingForcedRefresh: Task<Void, Never>?
+    private var providerRefreshTasks: [String: Task<Void, Never>] = [:]
+    private var pendingForcedProviderRefresh: [String: Task<Void, Never>] = [:]
+    private var inFlightCounts: [String: Int] = [:]
+    /// Per-provider fetch generations: a fetch that started earlier never overwrites the result of one that started
+    /// later (e.g. a full refresh using the old key landing after the forced fetch for a just-changed/removed key).
+    private var fetchGenerationCounter: [String: Int] = [:]
+    private var subscriptionPickerFetchInFlight: Set<SubscriptionProviderType> = []
+    private var subscriptionPickerFetchAt: [SubscriptionProviderType: Date] = [:]
+    private var appliedFetchGeneration: [String: Int] = [:]
+
+    /// Providers whose model list is fetched from a provider API in a full refresh.
+    nonisolated static let liveRefreshProviderIDs: [String] = [
+        "openai", "gemini", "anthropic", "deepseek", "glm", "groq", "grok", "qwen", "copilot", "aipass",
+        "9router", "openrouter", "mistral", "kimi", "perch", "tokenme", "typhoon", "cerebras", "together",
+        "fireworks", "nvidia", "perplexity", "minimax", "custom"
+    ]
+
+    /// CLI engines whose id equals an API provider id ("copilot", "qwen") are stored under this prefix so they never
+    /// overwrite that provider's live API list.
+    nonisolated static let ecosystemEngineProviderPrefix = "acp_"
+
+    nonisolated static func isNamespacedEngineProviderID(_ id: String) -> Bool {
+        id.hasPrefix(ecosystemEngineProviderPrefix)
+    }
+
+    nonisolated static let offlineBadge = "OFFLINE"
+    nonisolated static let cachedBadge = "CACHED"
+    nonisolated static let mediaBadges: Set<String> = ["IMAGE", "VIDEO", "MUSIC"]
 
     private init() {
-        providers = Self.fallbackProviders
+        providers = Self.fallbackProviders.map(Self.builtInMarked)
+        UserDefaults.standard.removeObject(forKey: "microcode.aiModelCatalog.v18")
+        UserDefaults.standard.removeObject(forKey: "microcode.aiModelCatalogRefreshDate.v18")
         loadCachedCatalog()
         // Fetch live Dotmini Cloud gateway models immediately on launch; refresh full provider catalog shortly after
         Task { @MainActor [weak self] in
@@ -166,10 +407,128 @@ final class AIModelCatalog: ObservableObject {
         if let match = providers.lazy.filter({ $0.id != "omni" }).flatMap(\.models).first(where: { $0.id == id }) {
             return match
         }
-        return providers.lazy.flatMap(\.models).first { $0.id == id }
+        if let match = providers.lazy.flatMap(\.models).first(where: { $0.id == id }) {
+            return match
+        }
+        // Cloud gateway models are no longer merged into BYOK lists; still resolvable for pricing / display.
+        return cloudGatewayModels.first { $0.id == id }
     }
 
-    public static let legacyStaleModelIDs: Set<String> = [
+    /// Provenance of `providerID`'s current model list.
+    func status(for providerID: String) -> AIProviderModelStatus {
+        providerStatus[Self.canonicalProviderID(providerID)] ?? AIProviderModelStatus()
+    }
+
+    /// e.g. "Live from provider · updated 12s ago" / "Offline built-in list · add credentials …".
+    func statusSummary(for providerID: String) -> String {
+        status(for: providerID).summary()
+    }
+
+    nonisolated static func canonicalProviderID(_ id: String) -> String {
+        let lower = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "github" ? "copilot" : lower
+    }
+
+    // MARK: - List badges (OFFLINE / CACHED)
+
+    /// "FAST" -> "OFFLINE · FAST"; re-marking replaces an earlier OFFLINE/CACHED marker.
+    nonisolated static func markedBadge(_ badge: String, as marker: String) -> String {
+        let base = unmarkedBadge(badge)
+        return base.isEmpty ? marker : "\(marker) · \(base)"
+    }
+
+    nonisolated static func unmarkedBadge(_ badge: String) -> String {
+        for marker in [offlineBadge, cachedBadge] {
+            if badge == marker { return "" }
+            let prefix = "\(marker) · "
+            if badge.hasPrefix(prefix) { return String(badge.dropFirst(prefix.count)) }
+        }
+        return badge
+    }
+
+    nonisolated static func marking(_ model: AIModelDefinition, as marker: String) -> AIModelDefinition {
+        // Media badges drive the Image / Video / Music grouping, so they are never rewritten.
+        guard !mediaBadges.contains(model.badge) else { return model }
+        return AIModelDefinition(
+            id: model.id,
+            name: model.name,
+            provider: model.provider,
+            badge: markedBadge(model.badge, as: marker),
+            inputPricePerMillion: model.inputPricePerMillion,
+            outputPricePerMillion: model.outputPricePerMillion,
+            inputTHBPerMillion: model.inputTHBPerMillion,
+            outputTHBPerMillion: model.outputTHBPerMillion
+        )
+    }
+
+    /// Built-in list as shown before / without a live fetch (Dotmini Cloud and Local are rebuilt from live sources).
+    nonisolated static func builtInMarked(_ provider: AIProviderDefinition) -> AIProviderDefinition {
+        guard provider.id != "omni", provider.id != "local" else { return provider }
+        var copy = provider
+        copy.models = provider.models.map { marking($0, as: offlineBadge) }
+        return copy
+    }
+
+    // MARK: - Menu grouping (instead of truncating long lists)
+
+    /// Splits a long list into provider/family groups (keeping the list order inside each group); nil when the list is
+    /// short enough to show flat.
+    nonisolated static func menuFamilyGroups<T>(_ items: [T], id: (T) -> String, threshold: Int = 60) -> [(title: String, items: [T])]? {
+        guard items.count > threshold else { return nil }
+        var order: [String] = []
+        var groups: [String: [T]] = [:]
+        for item in items {
+            let key = familyKey(id(item))
+            if groups[key] == nil { order.append(key) }
+            groups[key, default: []].append(item)
+        }
+        guard order.count > 1 else { return nil }
+        let collapseSingles = order.count > 24
+        var result: [(title: String, items: [T])] = []
+        var other: [T] = []
+        for key in order {
+            let list = groups[key] ?? []
+            if collapseSingles && list.count == 1 {
+                other.append(contentsOf: list)
+            } else {
+                result.append((title: "\(familyTitle(key)) (\(list.count))", items: list))
+            }
+        }
+        if !other.isEmpty {
+            result.append((title: "Other (\(other.count))", items: other))
+        }
+        return result
+    }
+
+    nonisolated static func familyKey(_ rawID: String) -> String {
+        var id = rawID.lowercased()
+        if id.hasPrefix("models/") { id.removeFirst("models/".count) }
+        if id.hasPrefix("accounts/"), let range = id.range(of: "/models/") {
+            id = String(id[range.upperBound...])
+        }
+        if let slash = id.firstIndex(of: "/") {
+            return String(id[..<slash])
+        }
+        let letters = id.prefix(while: { $0.isLetter })
+        if letters.count >= 2 { return String(letters) }
+        if id.range(of: #"^o[0-9]"#, options: .regularExpression) != nil { return "o-series" }
+        return id.split(whereSeparator: { "-_.:".contains($0) }).first.map(String.init) ?? id
+    }
+
+    nonisolated static func familyTitle(_ key: String) -> String {
+        switch key {
+        case "gpt": return "GPT"
+        case "o-series": return "OpenAI o-series"
+        case "glm": return "GLM"
+        case "qwq": return "QwQ"
+        case "deepseek", "deepseek-ai": return "DeepSeek"
+        case "meta-llama": return "Meta Llama"
+        case "x-ai": return "xAI"
+        default: return key.capitalized
+        }
+    }
+
+    nonisolated public static let legacyStaleModelIDs: Set<String> = [
         "gemini-2.0-flash",
         "gemini-1.5-flash",
         "gemini-1.5-pro",
@@ -267,65 +626,334 @@ final class AIModelCatalog: ObservableObject {
     }
 
     func refreshIfNeeded(force: Bool = false) async {
-        guard !isRefreshing else { return }
-        if !force, let lastUpdated, Date().timeIntervalSince(lastUpdated) < refreshInterval { return }
-
-        isRefreshing = true
-        defer { isRefreshing = false }
-
+        if !force, liveRefreshTask == nil, pendingForcedRefresh == nil {
+            if let lastUpdated, Date().timeIntervalSince(lastUpdated) < refreshInterval { return }
+            // The last full refresh failed everywhere (offline?): don't hammer providers on every caller.
+            if let lastFullRefreshAttempt, Date().timeIntervalSince(lastFullRefreshAttempt) < failedRefreshRetryInterval { return }
+        }
         await refreshLiveProviderModels(force: force)
     }
 
-    /// Dynamically fetches models directly from active provider APIs (OpenAI, Gemini, Anthropic, DeepSeek, Groq, Grok, GLM, Qwen, Copilot, TH-AI Passport)
-    /// and local installed engines (Codex, AGY, Claude Code, OpenCode, Zed, Ollama, LM Studio) in parallel.
+    /// Dynamically fetches models directly from every provider API (OpenAI, Gemini, Anthropic, DeepSeek, Groq, Grok,
+    /// GLM, Qwen, Copilot, TH-AI Passport, OpenAI-compatible routers, Perplexity, MiniMax, Custom URL), subscription
+    /// lists and local installed engines in parallel.
+    ///
+    /// Single flight: a caller arriving mid-refresh shares the running one. A forced refresh arriving mid-refresh is
+    /// never dropped: it waits for the running one and then runs a fresh refresh (all forced callers arriving during
+    /// the same run share that one follow-up).
     public func refreshLiveProviderModels(force: Bool = false) async {
-        async let cloudTask: Void = refreshCloudProxyModels(forceRefresh: force)
-        async let openAITask: Void = fetchLiveOpenAIModels()
-        async let geminiTask: Void = fetchLiveGeminiModels()
-        async let anthropicTask: Void = fetchLiveAnthropicModels()
-        async let deepSeekTask: Void = fetchLiveDeepSeekModels()
-        async let glmTask: Void = fetchLiveGLMModels()
-        async let groqTask: Void = fetchLiveGroqModels()
-        async let grokTask: Void = fetchLiveGrokModels()
-        async let qwenTask: Void = fetchLiveQwenModels()
-        async let copilotTask: Void = fetchLiveCopilotModels()
-        async let aipassTask: Void = fetchLiveAiPassModels()
+        if let pending = pendingForcedRefresh {
+            await pending.value
+            return
+        }
+        if let running = liveRefreshTask {
+            guard force else {
+                await running.value
+                return
+            }
+            let pending = Task { @MainActor [weak self] () -> Void in
+                await running.value
+                guard let self else { return }
+                self.pendingForcedRefresh = nil
+                await self.startLiveRefresh(force: true)
+            }
+            pendingForcedRefresh = pending
+            await pending.value
+            return
+        }
+        await startLiveRefresh(force: force)
+    }
+
+    private func startLiveRefresh(force: Bool) async {
+        let task = Task { @MainActor [weak self] () -> Void in
+            guard let self else { return }
+            await self.performLiveProviderRefresh(force: force)
+        }
+        liveRefreshTask = task
+        isRefreshing = true
+        await task.value
+        if liveRefreshTask == task {
+            liveRefreshTask = nil
+            isRefreshing = false
+        }
+    }
+
+    private func performLiveProviderRefresh(force: Bool) async {
+        lastFullRefreshAttempt = Date()
+        let ids = Self.liveRefreshProviderIDs
+        var generations: [String: Int] = [:]
+        for id in ids { generations[id] = beginFetch(id) }
+
+        async let cloudTask: Bool = fetchCloudGatewayModels(forceRefresh: force)
         async let ecosystemTask: Void = LocalEcosystemDiscovery.shared.refresh()
 
-        _ = await (
-            cloudTask,
-            openAITask,
-            geminiTask,
-            anthropicTask,
-            deepSeekTask,
-            glmTask,
-            groqTask,
-            grokTask,
-            qwenTask,
-            copilotTask,
-            aipassTask,
-            ecosystemTask
-        )
-        await fetchLiveAdditionalProviderModels()
+        var successes = 0
+        var failures = 0
+        await withTaskGroup(of: (String, AIModelListFetchOutcome).self) { group in
+            for id in ids {
+                group.addTask { [weak self] () -> (String, AIModelListFetchOutcome) in
+                    guard let self else { return (id, .failed("Cancelled")) }
+                    return (id, await self.fetchOutcome(for: id))
+                }
+            }
+            for await (id, outcome) in group {
+                switch outcome {
+                case .live: successes += 1
+                case .failed: failures += 1
+                case .noCredentials, .noListEndpoint: break
+                }
+                apply(outcome, to: id, generation: generations[id] ?? 0)
+                endFetch(id)
+            }
+        }
+
+        let cloudSucceeded = await cloudTask
+        _ = await ecosystemTask
+        await SubscriptionAuthManager.shared.refreshSubscriptionModelLists()
         integrateLocalModels()
         rebuildOmniCloudCatalog()
         syncAllSubscriptionModels()
         syncActiveAppStateSelection()
-        lastUpdated = Date()
-        source = "Live API & CLI Discovery (\(providers.flatMap(\.models).count) models)"
+        // A refresh where every fetch failed must not make a stale catalog look fresh for 15 minutes.
+        if successes > 0 || cloudSucceeded || failures == 0 {
+            lastUpdated = Date()
+        }
+        let liveCount = providerStatus.values.filter(\.isLive).count
+        source = "Live API & CLI Discovery (\(providers.flatMap(\.models).count) models · \(liveCount) live providers)"
         saveCachedCatalog()
         IdleStateCompactor.relieveAllMallocZones()
     }
 
+    /// Refreshes one provider's live list. With `force: false` the fetch is skipped when its last attempt is younger
+    /// than `maxAge`. A forced request arriving while that provider is already being fetched waits for it and then
+    /// fetches again (so a just-changed key is always used).
+    public func refreshProvider(_ providerID: String, force: Bool = true, maxAge: TimeInterval = 60) async {
+        let id = Self.canonicalProviderID(providerID)
+        guard !id.isEmpty else { return }
+        if !force, let last = providerStatus[id]?.lastAttempt, Date().timeIntervalSince(last) < maxAge { return }
+        if let pending = pendingForcedProviderRefresh[id] {
+            await pending.value
+            return
+        }
+        if let running = providerRefreshTasks[id] {
+            guard force else {
+                await running.value
+                return
+            }
+            let pending = Task { @MainActor [weak self] () -> Void in
+                await running.value
+                guard let self else { return }
+                self.pendingForcedProviderRefresh[id] = nil
+                await self.startProviderRefresh(id)
+            }
+            pendingForcedProviderRefresh[id] = pending
+            await pending.value
+            return
+        }
+        await startProviderRefresh(id)
+    }
+
+    private func startProviderRefresh(_ id: String) async {
+        let task = Task { @MainActor [weak self] () -> Void in
+            guard let self else { return }
+            await self.performProviderRefresh(id)
+        }
+        providerRefreshTasks[id] = task
+        await task.value
+        if providerRefreshTasks[id] == task {
+            providerRefreshTasks[id] = nil
+        }
+    }
+
+    private func performProviderRefresh(_ id: String) async {
+        switch id {
+        case "local":
+            beginFetch("local")
+            await LocalLLMService.shared.scanForServers()
+            endFetch("local")
+            integrateLocalModels()
+        case "omni", "cloud":
+            _ = await fetchCloudGatewayModels(forceRefresh: true)
+        case _ where Self.acpProviderIDs.contains(id) || Self.isNamespacedEngineProviderID(id):
+            await LocalEcosystemDiscovery.shared.refresh()
+        case _ where Self.liveRefreshProviderIDs.contains(id):
+            let generation = beginFetch(id)
+            let outcome = await fetchOutcome(for: id)
+            apply(outcome, to: id, generation: generation)
+            endFetch(id)
+        default:
+            // Unknown id (e.g. a Dotmini Cloud upstream name): the gateway is the only live source for it.
+            _ = await fetchCloudGatewayModels(forceRefresh: false)
+        }
+        syncAllSubscriptionModels()
+        syncActiveAppStateSelection()
+        saveCachedCatalog()
+    }
+
+    /// Model picker opened: force-refresh the provider(s) the user is on right now, TTL-refresh everything else.
+    /// Open menus bound through `LiveModelMenuBinder` update in place as results land.
+    public func refreshForModelPicker(activeProviderID: String, keyMode: String? = nil) {
+        let mode = keyMode ?? UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
+        Task { @MainActor [weak self] () -> Void in
+            guard let self else { return }
+            switch mode {
+            case "subscription":
+                // Single flight + 15 s floor: rapid picker open/close must not fan out parallel requests with the
+                // user's OAuth token (failures do not update the provider's fetchedAt, so its own TTL can't throttle).
+                let sub = SubscriptionAuthManager.shared.activeProvider
+                if self.subscriptionPickerFetchInFlight.contains(sub) { break }
+                if let last = self.subscriptionPickerFetchAt[sub], Date().timeIntervalSince(last) < 15 { break }
+                self.subscriptionPickerFetchInFlight.insert(sub)
+                self.subscriptionPickerFetchAt[sub] = Date()
+                await SubscriptionAuthManager.shared.fetchLiveModels(for: sub)
+                self.subscriptionPickerFetchInFlight.remove(sub)
+            case "cloud":
+                _ = await self.fetchCloudGatewayModels(forceRefresh: true)
+            case "acp":
+                // Local agents that can list their models (agy, opencode) re-query on picker open (60 s cache);
+                // ACP agents report their own list in-session, so this returns immediately for them.
+                await LocalEcosystemDiscovery.shared.refreshLiveModels(for: activeProviderID)
+            case "enterprise":
+                break
+            default:
+                let id = activeProviderID.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !id.isEmpty {
+                    await self.refreshProvider(id, force: true)
+                }
+            }
+            await self.refreshIfNeeded(force: false)
+        }
+    }
+
+    /// A key / base URL / sign-in for these providers was added, changed or removed: fetch each one now (forced).
+    /// A removed credential resolves to "no credentials" and puts that provider back to its built-in, OFFLINE list.
+    public func credentialsDidChange(for providerIDs: [String]) {
+        for id in Set(providerIDs.map(Self.canonicalProviderID)) where !id.isEmpty {
+            Task { @MainActor [weak self] () -> Void in
+                guard let self else { return }
+                await self.refreshProvider(id, force: true)
+            }
+        }
+    }
+
+    // MARK: - Per-provider state
+
+    @discardableResult
+    private func beginFetch(_ id: String) -> Int {
+        defer {
+            var status = providerStatus[id] ?? AIProviderModelStatus()
+            if !status.isRefreshing {
+                status.isRefreshing = true
+                providerStatus[id] = status
+            }
+        }
+        inFlightCounts[id, default: 0] += 1
+        let generation = (fetchGenerationCounter[id] ?? 0) + 1
+        fetchGenerationCounter[id] = generation
+        return generation
+    }
+
+    private func endFetch(_ id: String) {
+        let remaining = max(0, (inFlightCounts[id] ?? 1) - 1)
+        inFlightCounts[id] = remaining
+        guard remaining == 0 else { return }
+        var status = providerStatus[id] ?? AIProviderModelStatus()
+        status.isRefreshing = false
+        providerStatus[id] = status
+    }
+
+    private func apply(_ outcome: AIModelListFetchOutcome, to providerID: String, generation: Int) {
+        // A newer fetch for this provider already landed: this older result (e.g. made with a since-changed key) is stale.
+        guard generation > (appliedFetchGeneration[providerID] ?? 0) else { return }
+        appliedFetchGeneration[providerID] = generation
+        var status = providerStatus[providerID] ?? AIProviderModelStatus()
+        status.lastAttempt = Date()
+        switch outcome {
+        case .live(let models, let via):
+            setModels(models, for: providerID)
+            status.state = .live
+            status.lastSuccess = Date()
+            status.lastError = nil
+            status.source = via
+        case .noCredentials:
+            resetToBuiltIn(providerID)
+            status.state = .offline
+            status.lastError = nil
+            status.source = nil
+        case .noListEndpoint:
+            resetToBuiltIn(providerID)
+            status.state = .notLive
+            status.lastError = nil
+            status.source = nil
+        case .failed(let message):
+            status.lastError = message
+            let showingLiveList = status.state == .live || status.state == .cached
+            if showingLiveList, let idx = providers.firstIndex(where: { $0.id == providerID }), !providers[idx].models.isEmpty {
+                // Keep the last list the provider really returned, flagged as cached.
+                providers[idx].models = providers[idx].models.map { $0.badge == "CUSTOM" ? $0 : Self.marking($0, as: Self.cachedBadge) }
+                status.state = .cached
+            } else {
+                resetToBuiltIn(providerID)
+                status.state = .offline
+            }
+        }
+        providerStatus[providerID] = status
+    }
+
+    /// The provider's live list, exactly, plus the user's own registered custom model IDs on top.
+    private func setModels(_ models: [AIModelDefinition], for providerID: String) {
+        let finalModels = withUserCustomModels(models, providerID: providerID)
+        if let idx = providers.firstIndex(where: { $0.id == providerID }) {
+            providers[idx].models = finalModels
+        } else if let fallback = Self.fallbackProviders.first(where: { $0.id == providerID }) {
+            var def = fallback
+            def.models = finalModels
+            providers.append(def)
+        } else {
+            providers.append(AIProviderDefinition(
+                id: providerID,
+                name: Self.friendlyProviderName(providerID),
+                icon: "sparkles",
+                endpoint: StreamableAIProvider(rawValue: providerID)?.directBaseURL ?? providerID,
+                models: finalModels
+            ))
+        }
+    }
+
+    /// Back to the built-in list (badged OFFLINE): no key, key removed, never fetched, or no list endpoint.
+    private func resetToBuiltIn(_ providerID: String) {
+        guard let idx = providers.firstIndex(where: { $0.id == providerID }) else { return }
+        if let fallback = Self.fallbackProviders.first(where: { $0.id == providerID }) {
+            providers[idx].models = withUserCustomModels(Self.builtInMarked(fallback).models, providerID: providerID)
+        } else {
+            providers[idx].models = providers[idx].models.map { $0.badge == "CUSTOM" ? $0 : Self.marking($0, as: Self.offlineBadge) }
+        }
+    }
+
+    private func withUserCustomModels(_ models: [AIModelDefinition], providerID: String) -> [AIModelDefinition] {
+        let customs = UserDefaults.standard.stringArray(forKey: "microcode_custom_models_\(providerID)") ?? []
+        guard !customs.isEmpty else { return models }
+        var result = models
+        for cid in customs where !result.contains(where: { $0.id == cid }) {
+            result.insert(AIModelDefinition(id: cid, name: Self.formatModelName(cid), provider: providerID, badge: "CUSTOM"), at: 0)
+        }
+        return result
+    }
+
     public func integrateEcosystemEngines(_ engines: [EcosystemEngineInfo]) {
+        let apiProviderIDs = Set(Self.fallbackProviders.map(\.id))
         for engine in engines {
             guard !engine.models.isEmpty else { continue }
-            if let idx = providers.firstIndex(where: { $0.id == engine.id }) {
+            // A CLI engine named like an API provider ("copilot", "qwen") gets its own namespaced entry instead of
+            // overwriting that provider's live API list.
+            let collides = apiProviderIDs.contains(engine.id)
+            let providerID = collides ? Self.ecosystemEngineProviderPrefix + engine.id : engine.id
+            if let idx = providers.firstIndex(where: { $0.id == providerID }) {
                 providers[idx].models = engine.models
             } else {
                 let newProvider = AIProviderDefinition(
-                    id: engine.id,
-                    name: engine.name,
+                    id: providerID,
+                    name: collides ? "\(engine.name) (CLI)" : engine.name,
                     icon: engine.icon,
                     endpoint: "local://\(engine.id)",
                     models: engine.models
@@ -334,7 +962,7 @@ final class AIModelCatalog: ObservableObject {
                 providers.append(newProvider)
             }
         }
-        
+
         rebuildOmniCloudCatalog()
         syncAllSubscriptionModels()
         syncActiveAppStateSelection()
@@ -352,7 +980,8 @@ final class AIModelCatalog: ObservableObject {
         guard let appState = AppState.shared else { return }
         let mode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? ""
         if mode == "subscription" {
-            // Never overwrite Subscription mode's provider/model selection during catalog refresh
+            // Re-validated against the active subscription's live list only; a still-served model is never switched.
+            SubscriptionAuthManager.shared.revalidateSelection(appState: appState)
             return
         }
         let currentProv = appState.aiProvider
@@ -372,12 +1001,18 @@ final class AIModelCatalog: ObservableObject {
     }
 
     public func refreshCloudProxyModels(forceRefresh: Bool = false) async {
+        _ = await fetchCloudGatewayModels(forceRefresh: forceRefresh)
+    }
+
+    /// Dotmini Cloud gateway list. Feeds the Cloud menu / Omni entries only — never injected into BYOK provider lists.
+    @discardableResult
+    private func fetchCloudGatewayModels(forceRefresh: Bool) async -> Bool {
         let base = StreamableAIProvider.cloudProxyURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let urlString = forceRefresh ? "\(base)/models?refresh=1" : "\(base)/models"
-        guard let url = URL(string: urlString) else { return }
+        guard let url = URL(string: urlString) else { return false }
         var request = URLRequest(url: url, timeoutInterval: 12)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        
+
         let sessionToken = await SupabaseAuthService.shared.refreshAccessTokenIfNeeded()
         let authorization = DotminiPlatformKeyService.shared.authorizationToken
             ?? sessionToken
@@ -389,10 +1024,9 @@ final class AIModelCatalog: ObservableObject {
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return false }
             let entries = try Self.decodeRemoteModels(data)
-            guard !entries.isEmpty else { return }
-            providers = Self.mergeLive(remoteEntries: entries, fallback: providers)
+            guard !entries.isEmpty else { return false }
             var gatewayList: [AIModelDefinition] = []
             var seenGateway = Set<String>()
             var seenProviders = Set<String>()
@@ -426,112 +1060,611 @@ final class AIModelCatalog: ObservableObject {
                 UserDefaults.standard.set(encoded, forKey: cloudGatewayCacheKey)
             }
             rebuildOmniCloudCatalog()
-        } catch {}
+            return true
+        } catch {
+            return false
+        }
     }
 
-    /// Fetches the latest live models directly from OpenAI (or custom OpenAI / Cloudflare Tunnel Base URL) using the user's active API key
-    private func fetchLiveOpenAIModels() async {
+    // MARK: - Live fetch: shared HTTP + parsing (off the main actor)
+
+    /// GETs a model list and follows its pagination to the end. Any failed page fails the whole fetch, so a
+    /// truncated list is never presented as the provider's live list.
+    nonisolated static func fetchModelRows(
+        firstURL: URL,
+        headers: [String: String],
+        timeout: TimeInterval,
+        pagination: AIModelListPagination
+    ) async -> Result<[[String: Any]], AIModelListHTTPError> {
+        var rows: [[String: Any]] = []
+        var nextURL: URL? = firstURL
+        var seenCursors = Set<String>()
+        var pages = 0
+        while let url = nextURL, pages < 100 {
+            pages += 1
+            var request = URLRequest(url: url, timeoutInterval: timeout)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            for (field, value) in headers {
+                request.setValue(value, forHTTPHeaderField: field)
+            }
+            let fetched: (Data, URLResponse)
+            do {
+                fetched = try await URLSession.shared.data(for: request)
+            } catch {
+                return .failure(AIModelListHTTPError(message: error.localizedDescription, isMissingEndpoint: false))
+            }
+            let (data, response) = fetched
+            guard let http = response as? HTTPURLResponse else {
+                return .failure(AIModelListHTTPError(message: "No HTTP response", isMissingEndpoint: false))
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                let reason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+                return .failure(AIModelListHTTPError(
+                    message: "HTTP \(http.statusCode) (\(reason))",
+                    isMissingEndpoint: [404, 405, 501].contains(http.statusCode)
+                ))
+            }
+            guard let object = try? JSONSerialization.jsonObject(with: data) else {
+                return .failure(AIModelListHTTPError(message: "Model list is not JSON", isMissingEndpoint: false))
+            }
+            var envelope: [String: Any] = [:]
+            var pageRows: [[String: Any]] = []
+            if let array = object as? [[String: Any]] {
+                pageRows = array
+            } else if let dict = object as? [String: Any] {
+                envelope = dict
+                if let list = (dict["data"] as? [[String: Any]]) ?? (dict["models"] as? [[String: Any]]) {
+                    pageRows = list
+                } else if dict["error"] != nil {
+                    return .failure(AIModelListHTTPError(message: "Provider returned an error", isMissingEndpoint: false))
+                } else if dict["data"] != nil || dict["models"] != nil {
+                    pageRows = []
+                } else {
+                    return .failure(AIModelListHTTPError(message: "Unexpected model-list format", isMissingEndpoint: false))
+                }
+            } else {
+                return .failure(AIModelListHTTPError(message: "Unexpected model-list format", isMissingEndpoint: false))
+            }
+            rows.append(contentsOf: pageRows)
+            nextURL = nextPageURL(after: url, envelope: envelope, pageRows: pageRows, pagination: pagination, seenCursors: &seenCursors)
+        }
+        return .success(rows)
+    }
+
+    nonisolated private static func nextPageURL(
+        after url: URL,
+        envelope: [String: Any],
+        pageRows: [[String: Any]],
+        pagination: AIModelListPagination,
+        seenCursors: inout Set<String>
+    ) -> URL? {
+        guard !pageRows.isEmpty else { return nil }
+        switch pagination {
+        case .none:
+            return nil
+        case .gemini:
+            guard let token = envelope["nextPageToken"] as? String, !token.isEmpty, seenCursors.insert(token).inserted else { return nil }
+            return url.replacingQueryItem("pageToken", with: token)
+        case .anthropic, .openAICompatible:
+            if pagination == .openAICompatible,
+               let next = envelope["next"] as? String, !next.isEmpty,
+               let nextURL = URL(string: next, relativeTo: url)?.absoluteURL,
+               // The next page is fetched with the same Authorization header: never follow it to another origin
+               // (or downgrade https -> http), or a relay could harvest the user's key.
+               nextURL.scheme?.lowercased() == url.scheme?.lowercased(),
+               nextURL.host?.lowercased() == url.host?.lowercased(),
+               nextURL.port == url.port,
+               seenCursors.insert(nextURL.absoluteString).inserted {
+                return nextURL
+            }
+            guard (envelope["has_more"] as? Bool) == true,
+                  let last = (envelope["last_id"] as? String) ?? (pageRows.last?["id"] as? String),
+                  seenCursors.insert(last).inserted else { return nil }
+            return url.replacingQueryItem(pagination == .anthropic ? "after_id" : "after", with: last)
+        }
+    }
+
+    /// `created` (Unix s / ms) or `created_at` (ISO 8601) as Unix seconds.
+    nonisolated static func createdTimestamp(_ item: [String: Any]) -> Double? {
+        for key in ["created", "created_at", "createdAt"] {
+            if let number = item[key] as? NSNumber {
+                let value = number.doubleValue
+                guard value > 0 else { continue }
+                return value > 100_000_000_000 ? value / 1000 : value
+            }
+            if let text = item[key] as? String, !text.isEmpty {
+                if let date = try? Date(text, strategy: .iso8601) { return date.timeIntervalSince1970 }
+                if let date = try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) {
+                    return date.timeIntervalSince1970
+                }
+                if let value = Double(text), value > 0 { return value > 100_000_000_000 ? value / 1000 : value }
+            }
+        }
+        return nil
+    }
+
+    /// Newest first by the API's own timestamp; the version-score ladder only breaks ties / orders undated lists.
+    nonisolated static func sortNewestFirst(_ entries: [(model: AIModelDefinition, created: Double?)], score: (String) -> Int) -> [AIModelDefinition] {
+        let scored = entries.map { (model: $0.model, created: $0.created ?? 0, score: score($0.model.id)) }
+        return scored.sorted { a, b in
+            if a.created != b.created { return a.created > b.created }
+            if a.score != b.score { return a.score > b.score }
+            return a.model.id.localizedStandardCompare(b.model.id) == .orderedDescending
+        }.map(\.model)
+    }
+
+    nonisolated static func tieBreakScore(providerId: String, modelId: String) -> Int {
+        switch providerId {
+        case "openai": return openAIModelSortScore(modelId)
+        case "anthropic": return claudeModelSortScore(modelId)
+        case "gemini": return geminiModelSortScore(modelId)
+        case "glm": return glmModelSortScore(modelId)
+        default: return universalModelPriorityScore(modelId)
+        }
+    }
+
+    /// Capability data from the API itself. true = chat-capable, false = not, nil = the API says nothing.
+    nonisolated static func chatCapabilityVerdict(_ item: [String: Any]) -> Bool? {
+        if let methods = item["supportedGenerationMethods"] as? [String] {             // Gemini
+            return methods.contains("generateContent")
+        }
+        if let arch = item["architecture"] as? [String: Any] {                           // OpenRouter
+            if let output = arch["output_modalities"] as? [String] {
+                let input = (arch["input_modalities"] as? [String]) ?? ["text"]
+                return output.contains("text") && input.contains("text")
+            }
+            if let modality = arch["modality"] as? String, let arrow = modality.range(of: "->") {
+                return modality[arrow.upperBound...].contains("text") && modality[..<arrow.lowerBound].contains("text")
+            }
+        }
+        if let caps = item["capabilities"] as? [String: Any] {
+            if let chat = caps["completion_chat"] as? Bool { return chat }                // Mistral
+            if let type = (caps["type"] as? String)?.lowercased() { return type == "chat" } // GitHub Copilot
+            if let chat = caps["chat"] as? Bool { return chat }
+        }
+        if let type = (item["type"] as? String)?.lowercased() {                          // Together and others
+            if ["chat", "language", "code"].contains(type) { return true }
+            if ["embedding", "embeddings", "image", "moderation", "rerank", "audio", "transcribe", "video", "tts", "stt"].contains(type) {
+                return false
+            }
+        }
+        if let active = item["active"] as? Bool, !active { return false }                 // Groq: retired models
+        return nil
+    }
+
+    /// Lower-cased alphanumeric tokens of a model id ("text-embedding-3-small" -> text, embedding, 3, small).
+    nonisolated static func nameTokens(_ id: String) -> Set<String> {
+        Set(id.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+    }
+
+    /// OpenAI families that are not chat models, matched as id prefixes (never bare substrings).
+    nonisolated static let openAINonChatPattern = #"^(dall-e|whisper|tts|text-embedding|omni-moderation|text-moderation|babbage|davinci|gpt-image|chatgpt-image|sora)"#
+
+    nonisolated static func isOpenAIChatModel(_ id: String) -> Bool {
+        let lower = id.lowercased()
+        if lower.range(of: openAINonChatPattern, options: .regularExpression) != nil { return false }
+        if lower.contains("computer-use") { return false }       // Responses-only computer-use tool model
+        let tokens = nameTokens(lower)
+        if tokens.contains("realtime") || tokens.contains("transcribe") { return false }
+        return isChatModel(lower)
+    }
+
+    nonisolated static func isGeminiChatModel(_ id: String) -> Bool {
+        let lower = id.lowercased()
+        let tokens = nameTokens(lower)
+        let excluded: Set<String> = ["tts", "image", "embedding", "embed", "lyria", "veo", "imagen", "antigravity", "aqa"]
+        if !tokens.isDisjoint(with: excluded) { return false }
+        if lower.contains("computer-use") || lower.contains("deep-research") || lower.contains("native-audio") { return false }
+        return true
+    }
+
+    nonisolated static func liveBadge(providerId: String, modelId: String, hasCustomBase: Bool) -> String {
+        if hasCustomBase {
+            return (providerId == "openai" || providerId == "anthropic") ? "CUSTOM URL" : "TUNNEL / URL"
+        }
+        let lower = modelId.lowercased()
+        switch providerId {
+        case "openai":
+            if lower.contains("reason") || lower.range(of: #"^o[0-9]"#, options: .regularExpression) != nil { return "REASONING" }
+            if lower.contains("codex") { return "AGENT" }
+            if lower.contains("mini") || lower.contains("flash") || lower.contains("nano") || lower.contains("luna") { return "FAST" }
+            if lower.contains("astra") || lower.contains("sol") || lower.contains("pro") || lower.contains("plus") || lower.contains("max") { return "FLAGSHIP" }
+            if lower.contains("preview") || lower.contains("exp") { return "PREVIEW" }
+            return "CHAT"
+        case "anthropic":
+            if lower.contains("opus") { return "REASONING" }
+            if lower.contains("sonnet") { return "AGENT" }
+            if lower.contains("haiku") { return "FAST" }
+            return "CLAUDE"
+        case "gemini":
+            if lower.contains("argon") { return "FLAGSHIP" }
+            if lower.contains("thinking") { return "THINKING" }
+            if lower.contains("pro") { return "PRO" }
+            if lower.contains("flash") { return "FAST" }
+            return "GEMINI"
+        case "deepseek":
+            if lower.contains("reasoner") || lower.contains("r1") { return "REASONING" }
+            if lower.contains("pro") { return "FLAGSHIP" }
+            if lower.contains("flash") { return "FAST" }
+            return "CHAT"
+        case "glm":
+            if lower.contains("5.3") || lower.contains("5.2") || lower.contains("5.1") || lower.contains("plus") { return "FLAGSHIP" }
+            if lower.contains("codegeex") { return "CODE" }
+            if lower.contains("air") || lower.contains("turbo") { return "FAST" }
+            return "CHAT"
+        case "grok":
+            if lower.contains("mini") { return "FAST" }
+            if lower.contains("reason") || lower.contains("think") { return "REASONING" }
+            return "GROK"
+        case "groq":
+            if lower.contains("deepseek") { return "REASONING" }
+            if lower.contains("llama") { return "LLAMA" }
+            return "FAST"
+        case "qwen":
+            return lower.contains("coder") ? "CODE" : "QWEN"
+        case "copilot":
+            if lower.contains("sonnet") { return "AGENT" }
+            if lower.contains("o3") || lower.contains("o1") { return "REASONING" }
+            return "COPILOT"
+        case "typhoon":
+            return "THAI"
+        case "tokenme" where lower.contains("nvfp4"):
+            return "NVFP4"
+        default:
+            if lower.contains("code") || lower.contains("devstral") { return "CODE" }
+            if lower.contains("reason") || lower.contains("r1") || lower.contains("thinking") { return "REASONING" }
+            if lower.contains("flash") || lower.contains("mini") || lower.contains("8b") || lower.contains("small") { return "FAST" }
+            return providerId.uppercased()
+        }
+    }
+
+    /// Any OpenAI-compatible `GET {base}/models` (OpenAI, DeepSeek, Groq, xAI, DashScope, routers, Perplexity,
+    /// MiniMax, Custom URL / tunnels). Falls back to Ollama `/api/tags` for custom endpoints.
+    nonisolated static func fetchOpenAICompatibleModels(
+        providerId: String,
+        url: URL,
+        headers: [String: String],
+        timeout: TimeInterval,
+        hasCustomBase: Bool,
+        apiKey: String,
+        baseURL: String
+    ) async -> AIModelListFetchOutcome {
+        let result = await fetchModelRows(firstURL: url, headers: headers, timeout: timeout, pagination: .openAICompatible)
+        var rows: [[String: Any]] = []
+        var fetchError: AIModelListHTTPError?
+        switch result {
+        case .success(let fetchedRows): rows = fetchedRows
+        case .failure(let error): fetchError = error
+        }
+        if rows.isEmpty && hasCustomBase {
+            rows = await probeOllamaTagsFallback(baseURL: baseURL, apiKey: apiKey)
+        }
+        if rows.isEmpty {
+            if let fetchError {
+                return fetchError.isMissingEndpoint ? .noListEndpoint : .failed(fetchError.message)
+            }
+            return .failed("Provider returned no models")
+        }
+
+        var entries: [(model: AIModelDefinition, created: Double?)] = []
+        var seen = Set<String>()
+        for item in rows {
+            guard let rawID = ((item["id"] as? String) ?? (item["name"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawID.isEmpty else { continue }
+            let mid = rawID.hasPrefix("models/") ? String(rawID.dropFirst("models/".count)) : rawID
+            guard seen.insert(mid).inserted else { continue }
+            let lower = mid.lowercased()
+            if !hasCustomBase {
+                if legacyStaleModelIDs.contains(lower) { continue }
+                if let verdict = chatCapabilityVerdict(item) {
+                    if !verdict { continue }
+                } else if providerId == "openai" {
+                    if !isOpenAIChatModel(mid) { continue }
+                } else if !isChatModel(mid) {
+                    continue
+                }
+            }
+            let rawName = (item["display_name"] as? String) ?? (item["name"] as? String)
+            let displayName: String
+            if hasCustomBase {
+                displayName = mid
+            } else if providerId != "openai", let rawName, !rawName.isEmpty, rawName.lowercased() != lower {
+                displayName = rawName
+            } else {
+                displayName = formatModelName(mid)
+            }
+            entries.append((
+                model: AIModelDefinition(
+                    id: mid,
+                    name: displayName,
+                    provider: providerId,
+                    badge: liveBadge(providerId: providerId, modelId: mid, hasCustomBase: hasCustomBase)
+                ),
+                created: createdTimestamp(item)
+            ))
+        }
+        guard !entries.isEmpty else { return .failed("Provider returned no chat models") }
+        // A custom server's own order is kept; provider APIs are shown newest first.
+        let models = hasCustomBase
+            ? entries.map(\.model)
+            : sortNewestFirst(entries, score: { tieBreakScore(providerId: providerId, modelId: $0) })
+        return .live(models, source: nil)
+    }
+
+    nonisolated static func fetchAnthropicModels(
+        baseURL: String,
+        headers: [String: String],
+        hasCustomBase: Bool,
+        apiKey: String
+    ) async -> AIModelListFetchOutcome {
+        let urlString = hasCustomBase ? "\(baseURL)/models" : "\(baseURL)/models?limit=1000"
+        guard let url = URL(string: urlString) else { return .failed("Invalid base URL") }
+        let result = await fetchModelRows(firstURL: url, headers: headers, timeout: 12, pagination: .anthropic)
+        var rows: [[String: Any]] = []
+        var fetchError: AIModelListHTTPError?
+        switch result {
+        case .success(let fetchedRows): rows = fetchedRows
+        case .failure(let error): fetchError = error
+        }
+        if rows.isEmpty && hasCustomBase {
+            rows = await probeOllamaTagsFallback(baseURL: baseURL, apiKey: apiKey)
+        }
+        if rows.isEmpty {
+            if let fetchError {
+                return fetchError.isMissingEndpoint ? .noListEndpoint : .failed(fetchError.message)
+            }
+            return .failed("Provider returned no models")
+        }
+        var entries: [(model: AIModelDefinition, created: Double?)] = []
+        var seen = Set<String>()
+        for item in rows {
+            guard let mid = (item["id"] as? String) ?? (item["name"] as? String), !mid.isEmpty, seen.insert(mid).inserted else { continue }
+            let displayName = (item["display_name"] as? String) ?? (hasCustomBase ? mid : formatModelName(mid))
+            entries.append((
+                model: AIModelDefinition(
+                    id: mid,
+                    name: displayName,
+                    provider: "anthropic",
+                    badge: liveBadge(providerId: "anthropic", modelId: mid, hasCustomBase: hasCustomBase)
+                ),
+                created: createdTimestamp(item)
+            ))
+        }
+        let models = hasCustomBase
+            ? entries.map(\.model)
+            : sortNewestFirst(entries, score: { claudeModelSortScore($0) })
+        return .live(models, source: nil)
+    }
+
+    /// Gemini `models.list` on v1beta and v1alpha, every page, keeping models whose `supportedGenerationMethods`
+    /// include `generateContent`.
+    nonisolated static func fetchGeminiModels(apiKey: String) async -> AIModelListFetchOutcome {
+        var entries: [(model: AIModelDefinition, created: Double?)] = []
+        var seen = Set<String>()
+        var anySuccess = false
+        var lastError: AIModelListHTTPError?
+        for version in ["v1beta", "v1alpha"] {
+            guard let url = URL(string: "https://generativelanguage.googleapis.com/\(version)/models?pageSize=1000") else { continue }
+            // Key in a header (not the query string) so it never lands in URL logs.
+            let result = await fetchModelRows(
+                firstURL: url,
+                headers: ["Accept": "application/json", "x-goog-api-key": apiKey],
+                timeout: 12,
+                pagination: .gemini
+            )
+            switch result {
+            case .failure(let error):
+                lastError = error
+            case .success(let rows):
+                anySuccess = true
+                for item in rows {
+                    guard let rawName = item["name"] as? String else { continue }
+                    let mid = rawName.replacingOccurrences(of: "models/", with: "")
+                    guard !mid.isEmpty, !seen.contains(mid) else { continue }
+                    if let verdict = chatCapabilityVerdict(item), !verdict { continue }
+                    guard isGeminiChatModel(mid) else { continue }
+                    seen.insert(mid)
+                    let displayName = (item["displayName"] as? String) ?? formatModelName(mid)
+                    entries.append((
+                        model: AIModelDefinition(
+                            id: mid,
+                            name: displayName,
+                            provider: "gemini",
+                            badge: liveBadge(providerId: "gemini", modelId: mid, hasCustomBase: false)
+                        ),
+                        created: createdTimestamp(item)
+                    ))
+                }
+            }
+        }
+        guard anySuccess else {
+            if let lastError, lastError.isMissingEndpoint { return .noListEndpoint }
+            return .failed(lastError?.message ?? "Request failed")
+        }
+        guard !entries.isEmpty else { return .failed("Provider returned no chat models") }
+        return .live(sortNewestFirst(entries, score: { geminiModelSortScore($0) }), source: nil)
+    }
+
+    // MARK: - Live fetch: per provider (credentials resolved on the main actor, network off it)
+
+    private func fetchOutcome(for id: String) async -> AIModelListFetchOutcome {
+        switch id {
+        case "openai": return await fetchOpenAIOutcome()
+        case "gemini": return await fetchGeminiOutcome()
+        case "anthropic": return await fetchAnthropicOutcome()
+        case "glm": return await fetchGLMOutcome()
+        case "copilot": return await fetchCopilotOutcome()
+        case "aipass": return await fetchAiPassOutcome()
+        default: return await fetchOpenAICompatibleOutcome(providerId: id)
+        }
+    }
+
+    private func fetchOpenAIOutcome() async -> AIModelListFetchOutcome {
         let key = resolveKey("openai")
         let baseURL = StreamableAIProvider.openai.directBaseURL
         let hasCustomBase = StreamableAIProvider.hasCustomByokBaseURL(for: "openai")
-        guard (!key.isEmpty || hasCustomBase), let url = URL(string: "\(baseURL)/models") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 10)
+        guard !key.isEmpty || hasCustomBase else { return .noCredentials }
+        guard let url = URL(string: "\(baseURL)/models") else { return .failed("Invalid base URL") }
+        var headers = ["Accept": "application/json"]
         if !key.isEmpty {
-            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            headers["Authorization"] = "Bearer \(key)"
         }
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        
-        var list: [[String: Any]] = []
-        if let (data, resp) = try? await URLSession.shared.data(for: req),
-           let http = resp as? HTTPURLResponse, http.statusCode == 200,
-           let rawJSON = try? JSONSerialization.jsonObject(with: data) {
-            if let arr = rawJSON as? [[String: Any]] {
-                list = arr
-            } else if let json = rawJSON as? [String: Any],
-                      let nested = (json["data"] as? [[String: Any]]) ?? (json["models"] as? [[String: Any]]) {
-                list = nested
-            }
-        }
-        if list.isEmpty && hasCustomBase {
-            list = await Self.probeOllamaTagsFallback(baseURL: baseURL, apiKey: key)
-        }
-        guard !list.isEmpty else { return }
-        
-        var liveModelsWithDate: [(model: AIModelDefinition, score: Int, created: Int)] = []
-        for item in list {
-            guard let mid = (item["id"] as? String) ?? (item["name"] as? String), !mid.isEmpty else { continue }
-            let lower = mid.lowercased()
-            // Filter out non-chat/utility/image/realtime endpoints that cannot be called on /v1/chat/completions
-            if !hasCustomBase && (lower.contains("whisper") || lower.contains("tts") || lower.contains("dall-e") ||
-               lower.contains("embedding") || lower.contains("moderation") || lower.contains("babbage") ||
-               lower.contains("davinci") || lower.hasPrefix("ft:") || lower.contains("transcribe") ||
-               lower.contains("audio") || lower.contains("realtime") || lower.contains("search") ||
-               lower.contains("image") || lower.contains("gpt-live") || lower.contains("sora") ||
-               lower.contains("computer-use")) {
-                continue
-            }
-            
-            let created = item["created"] as? Int ?? 0
-            let badge: String
-            if hasCustomBase {
-                badge = "CUSTOM URL"
-            } else if lower.contains("reason") || lower.range(of: #"^o[0-9]"#, options: .regularExpression) != nil {
-                badge = "REASONING"
-            } else if lower.contains("codex") {
-                badge = "AGENT"
-            } else if lower.contains("mini") || lower.contains("flash") || lower.contains("nano") || lower.contains("luna") {
-                badge = "FAST"
-            } else if lower.contains("astra") || lower.contains("sol") || lower.contains("pro") || lower.contains("plus") || lower.contains("max") {
-                badge = "FLAGSHIP"
-            } else if lower.contains("preview") || lower.contains("exp") {
-                badge = "PREVIEW"
-            } else {
-                badge = "CHAT"
-            }
-            
-            liveModelsWithDate.append((
-                AIModelDefinition(id: mid, name: hasCustomBase ? mid : Self.formatModelName(mid), provider: "openai", badge: badge),
-                Self.openAIModelSortScore(mid),
-                created
-            ))
-        }
-        
-        // Sort newest generation models first (canonical aliases before dated snapshots), then by `created` timestamp
-        if !hasCustomBase {
-            liveModelsWithDate.sort { a, b in
-                if a.score != b.score { return a.score > b.score }
-                if a.created != b.created { return a.created > b.created }
-                return a.model.id.localizedStandardCompare(b.model.id) == .orderedDescending
-            }
-        }
-        var liveModels = liveModelsWithDate.map(\.model)
-        let isByokMode = (UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct") == "direct"
-        
-        if !hasCustomBase {
-            // In BYOK mode, keep live API models at the top and append fallback models after;
-            // only prepend Codex CLI models when in Subscription mode.
-            if !isByokMode, let codexModels = LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == "codex" })?.models {
-                for cm in codexModels.reversed() {
-                    if !liveModels.contains(where: { $0.id == cm.id }) {
-                        liveModels.insert(AIModelDefinition(id: cm.id, name: cm.name, provider: "openai", badge: cm.badge), at: 0)
-                    }
-                }
-            }
-            if let fallbackModels = Self.fallbackProviders.first(where: { $0.id == "openai" })?.models {
-                for fm in fallbackModels {
-                    if !liveModels.contains(where: { $0.id == fm.id }) {
-                        liveModels.append(fm)
-                    }
-                }
-            }
-        }
-        
-        if !liveModels.isEmpty, let idx = providers.firstIndex(where: { $0.id == "openai" }) {
-            providers[idx].models = liveModels
-        }
+        return await Self.fetchOpenAICompatibleModels(
+            providerId: "openai", url: url, headers: headers, timeout: 12,
+            hasCustomBase: hasCustomBase, apiKey: key, baseURL: baseURL
+        )
     }
 
-    private static func probeOllamaTagsFallback(baseURL: String, apiKey: String) async -> [[String: Any]] {
+    private func fetchGeminiOutcome() async -> AIModelListFetchOutcome {
+        let key = resolveKey("gemini")
+        guard !key.isEmpty else { return .noCredentials }
+        return await Self.fetchGeminiModels(apiKey: key)
+    }
+
+    private func fetchAnthropicOutcome() async -> AIModelListFetchOutcome {
+        let key = resolveKey("anthropic")
+        let baseURL = StreamableAIProvider.anthropic.directBaseURL
+        let hasCustomBase = StreamableAIProvider.hasCustomByokBaseURL(for: "anthropic")
+        guard !key.isEmpty || hasCustomBase else { return .noCredentials }
+        return await Self.fetchAnthropicModels(
+            baseURL: baseURL,
+            headers: Self.anthropicHeaders(key: key, hasCustomBase: hasCustomBase),
+            hasCustomBase: hasCustomBase,
+            apiKey: key
+        )
+    }
+
+    /// Same auth rules as `AIClient` uses for Messages: OAuth token -> Bearer + `oauth-2025-04-20` beta;
+    /// API key -> `x-api-key` (plus Bearer for custom gateways).
+    nonisolated static func anthropicHeaders(key: String, hasCustomBase: Bool) -> [String: String] {
+        var headers = ["anthropic-version": "2023-06-01", "Accept": "application/json"]
+        guard !key.isEmpty else { return headers }
+        if key.hasPrefix("sk-ant-oat") {
+            headers["Authorization"] = "Bearer \(key)"
+            headers["anthropic-beta"] = "oauth-2025-04-20"
+        } else if hasCustomBase {
+            headers["x-api-key"] = key
+            headers["Authorization"] = "Bearer \(key)"
+        } else {
+            headers["x-api-key"] = key
+        }
+        return headers
+    }
+
+    private func fetchGLMOutcome() async -> AIModelListFetchOutcome {
+        if StreamableAIProvider.hasCustomByokBaseURL(for: "glm") {
+            return await fetchOpenAICompatibleOutcome(providerId: "glm")
+        }
+        let key = credentialKey(for: "glm")
+        guard !key.isEmpty else { return .noCredentials }
+        let headers = ["Authorization": "Bearer \(key)", "Accept": "application/json"]
+        var last: AIModelListFetchOutcome = .failed("Request failed")
+        for endpoint in ["https://api.z.ai/api/paas/v4/models", "https://open.bigmodel.cn/api/paas/v4/models"] {
+            guard let url = URL(string: endpoint) else { continue }
+            let outcome = await Self.fetchOpenAICompatibleModels(
+                providerId: "glm", url: url, headers: headers, timeout: 10,
+                hasCustomBase: false, apiKey: key, baseURL: endpoint
+            )
+            if case .live = outcome { return outcome }
+            last = outcome
+        }
+        return last
+    }
+
+    /// BYOK key; in Subscription mode ONLY the sealed Web Subscription portal key (strictly isolated from BYOK keys,
+    /// as before this refactor).
+    private func credentialKey(for providerId: String) -> String {
+        let isSubMode = (UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct") == "subscription"
+        return isSubMode ? Self.resolveSubscriptionPortalKey(providerId) : resolveKey(providerId)
+    }
+
+    private func fetchOpenAICompatibleOutcome(providerId: String) async -> AIModelListFetchOutcome {
+        let isSubMode = (UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct") == "subscription"
+        if providerId == "custom", StreamableAIProvider.customByokBaseURL(for: "custom") == nil {
+            return .noCredentials
+        }
+        let key = credentialKey(for: providerId)
+        let hasCustomBase = !isSubMode && (providerId == "custom" || StreamableAIProvider.hasCustomByokBaseURL(for: providerId))
+        let allowNoKey = providerId == "9router" || providerId == "typhoon" || hasCustomBase
+        guard !key.isEmpty || allowNoKey else { return .noCredentials }
+        // Subscription portal keys only ever go to the provider's official endpoint, never a user BYOK relay/tunnel.
+        let streamable = StreamableAIProvider(rawValue: providerId)
+        let rawBase = (isSubMode && providerId != "custom" ? streamable?.defaultOfficialBaseURL : streamable?.directBaseURL) ?? ""
+        let baseURL = rawBase.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !baseURL.isEmpty, let url = URL(string: "\(baseURL)/models") else { return .failed("No base URL configured") }
+        var headers = ["Accept": "application/json"]
+        if !key.isEmpty {
+            headers["Authorization"] = "Bearer \(key)"
+        }
+        if providerId == "openrouter" {
+            headers["HTTP-Referer"] = "https://dotmini.net"
+            headers["X-Title"] = "MicroCode IDE"
+        }
+        let outcome = await Self.fetchOpenAICompatibleModels(
+            providerId: providerId, url: url, headers: headers,
+            timeout: providerId == "9router" ? 3.5 : 12,
+            hasCustomBase: hasCustomBase, apiKey: key, baseURL: baseURL
+        )
+        if case .failed(let message) = outcome, providerId == "9router", key.isEmpty {
+            return .failed("9Router not reachable at \(baseURL) (\(message))")
+        }
+        return outcome
+    }
+
+    private func fetchCopilotOutcome() async -> AIModelListFetchOutcome {
+        guard let token = SubscriptionAuthManager.shared.token(for: .copilot), !token.isEmpty else { return .noCredentials }
+        let sessionToken: String
+        do {
+            sessionToken = try await SubscriptionAuthManager.shared.getCopilotSessionToken(githubToken: token)
+        } catch {
+            return .failed("Copilot session: \(error.localizedDescription)")
+        }
+        guard let url = URL(string: "https://api.githubcopilot.com/models") else { return .failed("Invalid URL") }
+        let headers = [
+            "Authorization": "Bearer \(sessionToken)",
+            "Editor-Version": "vscode/1.96.2",
+            "Editor-Plugin-Version": "copilot-chat/0.24.0",
+            "User-Agent": "GitHubCopilot/1.250.0",
+            "Accept": "application/json"
+        ]
+        let result = await Self.fetchModelRows(firstURL: url, headers: headers, timeout: 12, pagination: .none)
+        let rows: [[String: Any]]
+        switch result {
+        case .success(let fetchedRows): rows = fetchedRows
+        case .failure(let error): return error.isMissingEndpoint ? .noListEndpoint : .failed(error.message)
+        }
+        var entries: [(model: AIModelDefinition, created: Double?)] = []
+        var seen = Set<String>()
+        for item in rows {
+            guard let mid = item["id"] as? String, !mid.isEmpty, seen.insert(mid).inserted else { continue }
+            if let verdict = Self.chatCapabilityVerdict(item), !verdict { continue }
+            let name = (item["name"] as? String) ?? Self.formatModelName(mid)
+            entries.append((
+                model: AIModelDefinition(id: mid, name: name, provider: "copilot", badge: Self.liveBadge(providerId: "copilot", modelId: mid, hasCustomBase: false)),
+                created: Self.createdTimestamp(item)
+            ))
+        }
+        guard !entries.isEmpty else { return .failed("Copilot returned no chat models") }
+        var liveModels = Self.sortNewestFirst(entries, score: { Self.universalModelPriorityScore($0) })
+        // Copilot's own server-side router ("auto"), not a built-in model ID.
+        if !seen.contains("auto") {
+            liveModels.insert(AIModelDefinition(id: "auto", name: "Copilot Auto", provider: "copilot", badge: "AUTO"), at: 0)
+        }
+        let subModels = liveModels.map { m in
+            SubscriptionModelInfo(
+                modelID: m.id,
+                name: m.name,
+                provider: .copilot,
+                badge: m.badge,
+                description: m.id == "auto" ? "GitHub Copilot dynamic routing" : "GitHub Copilot live subscription model",
+                aiProviderID: "copilot"
+            )
+        }
+        SubscriptionAuthManager.setLiveModels(for: .copilot, models: subModels, source: "GitHub Copilot /models")
+        return .live(liveModels, source: nil)
+    }
+
+    nonisolated private static func probeOllamaTagsFallback(baseURL: String, apiKey: String) async -> [[String: Any]] {
         var origin = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if origin.lowercased().hasSuffix("/v1") {
             origin = String(origin.dropLast(3))
@@ -665,85 +1798,6 @@ final class AIModelCatalog: ObservableObject {
         Self.resolveKey(provider)
     }
 
-    /// Fetches the latest live models directly from Google Gemini API (both v1beta and v1alpha with pageSize=1000)
-    private func fetchLiveGeminiModels() async {
-        let key = resolveKey("gemini")
-        var liveModels: [AIModelDefinition] = []
-        var seenIds = Set<String>()
-        
-        // First include any Gemini models discovered from installed Antigravity (AGY) CLI (e.g. gemini-4-argon-*, gemini-3.8-flash-*)
-        if let agyModels = LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == "agy" })?.models {
-            for m in agyModels where m.id.lowercased().contains("gemini") || m.id.lowercased().contains("gemma") {
-                if seenIds.insert(m.id).inserted {
-                    liveModels.append(AIModelDefinition(id: m.id, name: m.name, provider: "gemini", badge: m.badge))
-                }
-            }
-        }
-        
-        if !key.isEmpty {
-            let endpoints = [
-                "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&key=\(key)",
-                "https://generativelanguage.googleapis.com/v1alpha/models?pageSize=1000&key=\(key)"
-            ]
-            for endpoint in endpoints {
-                guard let url = URL(string: endpoint) else { continue }
-                var req = URLRequest(url: url, timeoutInterval: 10)
-                req.setValue("application/json", forHTTPHeaderField: "Accept")
-                
-                guard let (data, resp) = try? await URLSession.shared.data(for: req),
-                      let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let list = json["models"] as? [[String: Any]] else { continue }
-                
-                for item in list {
-                    guard let rawName = item["name"] as? String else { continue }
-                    let mid = rawName.replacingOccurrences(of: "models/", with: "")
-                    guard !seenIds.contains(mid) else { continue }
-                    let lower = mid.lowercased()
-                    
-                    // Only generative chat/content models
-                    if let methods = item["supportedGenerationMethods"] as? [String], !methods.contains("generateContent") {
-                        continue
-                    }
-                    if lower.contains("tts") || lower.contains("embed") || lower.contains("transcribe") ||
-                       lower.contains("audio") || lower.contains("aqa") || lower.contains("imagen") ||
-                       lower.contains("veo") || lower.contains("learnlm") || lower.contains("image") ||
-                       lower.contains("banana") || lower.contains("lyria") || lower.contains("robotics") ||
-                       lower.contains("computer-use") || lower.contains("deep-research") || lower.contains("antigravity") {
-                        continue
-                    }
-                    
-                    seenIds.insert(mid)
-                    let displayName = (item["displayName"] as? String) ?? Self.formatModelName(mid)
-                    let badge: String
-                    if lower.contains("argon") {
-                        badge = "FLAGSHIP"
-                    } else if lower.contains("thinking") {
-                        badge = "THINKING"
-                    } else if lower.contains("pro") {
-                        badge = "PRO"
-                    } else if lower.contains("flash") {
-                        badge = "FAST"
-                    } else {
-                        badge = "GEMINI"
-                    }
-                    liveModels.append(AIModelDefinition(id: mid, name: displayName, provider: "gemini", badge: badge))
-                }
-            }
-        }
-        
-        liveModels.sort { a, b in
-            let aScore = Self.geminiModelSortScore(a.id)
-            let bScore = Self.geminiModelSortScore(b.id)
-            if aScore != bScore { return aScore > bScore }
-            return a.id.localizedStandardCompare(b.id) == .orderedDescending
-        }
-        
-        if !liveModels.isEmpty, let idx = providers.firstIndex(where: { $0.id == "gemini" }) {
-            providers[idx].models = liveModels
-        }
-    }
-
     nonisolated public static func openAIModelSortScore(_ id: String) -> Int {
         let lower = id.lowercased()
         var score = 0
@@ -871,141 +1925,6 @@ final class AIModelCatalog: ObservableObject {
         return score - datePenalty
     }
 
-    /// Fetches live Anthropic Claude models using user's API key (or custom Anthropic / Cloudflare Tunnel Base URL)
-    private func fetchLiveAnthropicModels() async {
-        let key = resolveKey("anthropic")
-        let baseURL = StreamableAIProvider.anthropic.directBaseURL
-        let hasCustomBase = StreamableAIProvider.hasCustomByokBaseURL(for: "anthropic")
-        var liveModelsWithDate: [(model: AIModelDefinition, created: String)] = []
-        var seenIds = Set<String>()
-        
-        let modelsURLStr = hasCustomBase ? "\(baseURL)/models" : "\(baseURL)/models?limit=100"
-        if (!key.isEmpty || hasCustomBase), let url = URL(string: modelsURLStr) {
-            var req = URLRequest(url: url, timeoutInterval: 10)
-            if !key.isEmpty {
-                req.setValue(key, forHTTPHeaderField: "x-api-key")
-                req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            }
-            req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            
-            var list: [[String: Any]] = []
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse, http.statusCode == 200,
-               let rawJSON = try? JSONSerialization.jsonObject(with: data) {
-                if let arr = rawJSON as? [[String: Any]] {
-                    list = arr
-                } else if let json = rawJSON as? [String: Any],
-                          let nested = (json["data"] as? [[String: Any]]) ?? (json["models"] as? [[String: Any]]) {
-                    list = nested
-                }
-            }
-            if list.isEmpty && hasCustomBase {
-                list = await Self.probeOllamaTagsFallback(baseURL: baseURL, apiKey: key)
-            }
-            for item in list {
-                guard let mid = (item["id"] as? String) ?? (item["name"] as? String), !seenIds.contains(mid) else { continue }
-                seenIds.insert(mid)
-                let lower = mid.lowercased()
-                let displayName = (item["display_name"] as? String) ?? (hasCustomBase ? mid : Self.formatModelName(mid))
-                let createdAt = (item["created_at"] as? String) ?? ""
-                
-                let badge: String
-                if hasCustomBase {
-                    badge = "CUSTOM URL"
-                } else if lower.contains("opus") {
-                    badge = "REASONING"
-                } else if lower.contains("sonnet") {
-                    badge = "AGENT"
-                } else if lower.contains("haiku") {
-                    badge = "FAST"
-                } else {
-                    badge = "CLAUDE"
-                }
-                
-                liveModelsWithDate.append((
-                    AIModelDefinition(id: mid, name: displayName, provider: "anthropic", badge: badge),
-                    createdAt
-                ))
-            }
-        }
-        
-        var liveModels = liveModelsWithDate.map(\.model)
-        
-        if !hasCustomBase {
-            // Merge any Claude models discovered from Antigravity CLI and built-in flagship fallback models
-            if let agyModels = LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == "agy" })?.models {
-                for m in agyModels where m.id.lowercased().contains("claude") {
-                    if !liveModels.contains(where: { $0.id == m.id }) {
-                        liveModels.append(AIModelDefinition(id: m.id, name: m.name, provider: "anthropic", badge: m.badge))
-                    }
-                }
-            }
-            if let fallbackModels = Self.fallbackProviders.first(where: { $0.id == "anthropic" })?.models {
-                for fm in fallbackModels {
-                    if !liveModels.contains(where: { $0.id == fm.id }) {
-                        liveModels.append(fm)
-                    }
-                }
-            }
-            
-            liveModels.sort { a, b in
-                let sa = Self.claudeModelSortScore(a.id)
-                let sb = Self.claudeModelSortScore(b.id)
-                if sa != sb { return sa > sb }
-                return a.id.localizedStandardCompare(b.id) == .orderedDescending
-            }
-        }
-        
-        if !liveModels.isEmpty, let idx = providers.firstIndex(where: { $0.id == "anthropic" }) {
-            providers[idx].models = liveModels
-        }
-    }
-
-    /// Fetches live DeepSeek models using user's API key
-    private func fetchLiveDeepSeekModels() async {
-        let key = resolveKey("deepseek")
-        guard !key.isEmpty, let url = URL(string: "https://api.deepseek.com/models") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["data"] as? [[String: Any]] else { return }
-        
-        var liveModels: [AIModelDefinition] = []
-        var seen = Set<String>()
-        for item in list {
-            guard let mid = item["id"] as? String, seen.insert(mid).inserted else { continue }
-            let lower = mid.lowercased()
-            let rawName = (item["name"] as? String)?.replacingOccurrences(of: "-", with: " ")
-            let displayName = (rawName?.isEmpty == false) ? rawName! : Self.formatModelName(mid)
-            let badge: String
-            if lower.contains("reasoner") || lower.contains("r1") {
-                badge = "REASONING"
-            } else if lower.contains("pro") {
-                badge = "FLAGSHIP"
-            } else if lower.contains("flash") {
-                badge = "FAST"
-            } else {
-                badge = "CHAT"
-            }
-            liveModels.append(AIModelDefinition(id: mid, name: displayName, provider: "deepseek", badge: badge))
-        }
-        // Always include standard DeepSeek V4 / V3.2 Chat & R1 Reasoner models
-        if let fallbackModels = Self.fallbackProviders.first(where: { $0.id == "deepseek" })?.models {
-            for fallback in fallbackModels where seen.insert(fallback.id).inserted {
-                liveModels.append(fallback)
-            }
-        }
-        
-        if !liveModels.isEmpty, let idx = providers.firstIndex(where: { $0.id == "deepseek" }) {
-            providers[idx].models = liveModels
-        }
-    }
-
     nonisolated private static func glmModelSortScore(_ id: String) -> Int {
         let lower = id.lowercased()
         if lower == "glm-5.3-flash" { return 5350 }
@@ -1021,230 +1940,43 @@ final class AIModelCatalog: ObservableObject {
         return 3000
     }
 
-    /// Fetches live Zhipu GLM / Z.AI models using user's API key
-    private func fetchLiveGLMModels() async {
-        let key = resolveKey("glm")
-        guard !key.isEmpty else { return }
-        let endpoints = [
-            "https://api.z.ai/api/paas/v4/models",
-            "https://open.bigmodel.cn/api/paas/v4/models"
-        ]
-        var list: [[String: Any]] = []
-        for ep in endpoints {
-            guard let url = URL(string: ep) else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 10)
-            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse, http.statusCode == 200,
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let items = json["data"] as? [[String: Any]], !items.isEmpty {
-                list = items
-                break
-            }
-        }
-        guard !list.isEmpty else { return }
-        
-        var liveModels: [AIModelDefinition] = []
-        var seen = Set<String>()
-        // Include GLM-5.3-Flash at the top (supported on Z.AI chat/completions even if omitted from /models list)
-        let topFlash = AIModelDefinition(id: "glm-5.3-flash", name: "GLM 5.3 Flash", provider: "glm", badge: "FAST")
-        seen.insert(topFlash.id)
-        liveModels.append(topFlash)
-        
-        for item in list {
-            guard let mid = item["id"] as? String, seen.insert(mid).inserted else { continue }
-            let lower = mid.lowercased()
-            let badge = (lower.contains("5.3") || lower.contains("5.2") || lower.contains("5.1") || lower.contains("plus")) ? "FLAGSHIP" : (lower.contains("codegeex") ? "CODE" : (lower.contains("air") || lower.contains("turbo") ? "FAST" : "CHAT"))
-            liveModels.append(AIModelDefinition(id: mid, name: Self.formatModelName(mid), provider: "glm", badge: badge))
-        }
-        if let fallbackModels = Self.fallbackProviders.first(where: { $0.id == "glm" })?.models {
-            for fallback in fallbackModels where seen.insert(fallback.id).inserted {
-                liveModels.append(fallback)
-            }
-        }
-        liveModels.sort { Self.glmModelSortScore($0.id) > Self.glmModelSortScore($1.id) }
-        
-        if !liveModels.isEmpty, let idx = providers.firstIndex(where: { $0.id == "glm" }) {
-            providers[idx].models = liveModels
-        }
-    }
-
-    /// Fetches live xAI Grok models using user's API key
-    private func fetchLiveGrokModels() async {
-        let key = resolveKey("grok")
-        guard !key.isEmpty, let url = URL(string: "https://api.x.ai/v1/models") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["data"] as? [[String: Any]] else { return }
-        
-        var liveModelsWithDate: [(model: AIModelDefinition, created: Int)] = []
-        for item in list {
-            guard let mid = item["id"] as? String else { continue }
-            let lower = mid.lowercased()
-            if lower.contains("embed") || lower.contains("image") { continue }
-            let created = item["created"] as? Int ?? 0
-            let badge = lower.contains("mini") ? "FAST" : (lower.contains("reason") || lower.contains("think") ? "REASONING" : "GROK")
-            liveModelsWithDate.append((
-                AIModelDefinition(id: mid, name: Self.formatModelName(mid), provider: "grok", badge: badge),
-                created
-            ))
-        }
-        
-        liveModelsWithDate.sort { a, b in
-            if a.created != b.created { return a.created > b.created }
-            return a.model.id.localizedStandardCompare(b.model.id) == .orderedDescending
-        }
-        let liveModels = liveModelsWithDate.map(\.model)
-        
-        if !liveModels.isEmpty, let idx = providers.firstIndex(where: { $0.id == "grok" }) {
-            providers[idx].models = liveModels
-        }
-    }
-
-    /// Fetches live Groq models using user's API key
-    private func fetchLiveGroqModels() async {
-        let key = resolveKey("groq")
-        guard !key.isEmpty, let url = URL(string: "https://api.groq.com/openai/v1/models") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["data"] as? [[String: Any]] else { return }
-        
-        var liveModels: [AIModelDefinition] = []
-        for item in list {
-            guard let mid = item["id"] as? String else { continue }
-            let lower = mid.lowercased()
-            if lower.contains("whisper") || lower.contains("tts") || lower.contains("embed") { continue }
-            let badge = lower.contains("deepseek") ? "REASONING" : (lower.contains("llama") ? "LLAMA" : "FAST")
-            liveModels.append(AIModelDefinition(id: mid, name: Self.formatModelName(mid), provider: "groq", badge: badge))
-        }
-        
-        liveModels.sort { a, b in a.id.localizedStandardCompare(b.id) == .orderedDescending }
-        
-        if !liveModels.isEmpty {
-            if let idx = providers.firstIndex(where: { $0.id == "groq" }) {
-                providers[idx].models = liveModels
-            } else {
-                providers.append(AIProviderDefinition(
-                    id: "groq",
-                    name: "Groq (Ultra-Fast)",
-                    icon: "bolt.fill",
-                    endpoint: "https://api.groq.com/openai/v1",
-                    models: liveModels
-                ))
-            }
-        }
-    }
-
-    /// Fetches live Qwen models using user's API key
-    private func fetchLiveQwenModels() async {
-        let key = resolveKey("qwen")
-        guard !key.isEmpty, let url = URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1/models") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["data"] as? [[String: Any]] else { return }
-        
-        var liveModels: [AIModelDefinition] = []
-        for item in list {
-            guard let mid = item["id"] as? String else { continue }
-            let lower = mid.lowercased()
-            if lower.contains("embedding") || lower.contains("audio") || lower.contains("tts") { continue }
-            let badge = lower.contains("coder") ? "CODE" : "QWEN"
-            liveModels.append(AIModelDefinition(id: mid, name: Self.formatModelName(mid), provider: "qwen", badge: badge))
-        }
-        
-        liveModels.sort { a, b in a.id.localizedStandardCompare(b.id) == .orderedDescending }
-        
-        if !liveModels.isEmpty, let idx = providers.firstIndex(where: { $0.id == "qwen" }) {
-            providers[idx].models = liveModels
-        }
-    }
-
     /// Fetches live authorized models from user's GitHub Copilot subscription
     public func fetchLiveCopilotModels() async {
-        guard let token = SubscriptionAuthManager.shared.token(for: .copilot), !token.isEmpty else { return }
-        let sessionToken: String
-        do {
-            sessionToken = try await SubscriptionAuthManager.shared.getCopilotSessionToken(githubToken: token)
-        } catch {
-            return
-        }
-        guard let url = URL(string: "https://api.githubcopilot.com/models") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.setValue("Bearer \(sessionToken)", forHTTPHeaderField: "Authorization")
-        req.setValue("vscode/1.96.2", forHTTPHeaderField: "Editor-Version")
-        req.setValue("copilot-chat/0.24.0", forHTTPHeaderField: "Editor-Plugin-Version")
-        req.setValue("GitHubCopilot/1.250.0", forHTTPHeaderField: "User-Agent")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["data"] as? [[String: Any]] else { return }
-        
-        var liveModels: [AIModelDefinition] = [
-            AIModelDefinition(id: "auto", name: "Copilot Auto", provider: "copilot", badge: "AUTO")
-        ]
-        var subModels: [SubscriptionModelInfo] = [
-            SubscriptionModelInfo(modelID: "auto", name: "Copilot Auto", provider: .copilot, badge: "AUTO", description: "GitHub Copilot dynamic routing", aiProviderID: "copilot")
-        ]
-        
-        for item in list {
-            guard let mid = item["id"] as? String else { continue }
-            let name = (item["name"] as? String) ?? Self.formatModelName(mid)
-            let lower = mid.lowercased()
-            let badge = lower.contains("sonnet") ? "AGENT" : (lower.contains("o3") || lower.contains("o1") ? "REASONING" : "COPILOT")
-            liveModels.append(AIModelDefinition(id: mid, name: name, provider: "copilot", badge: badge))
-            subModels.append(SubscriptionModelInfo(modelID: mid, name: name, provider: .copilot, badge: badge, description: "GitHub Copilot live subscription model", aiProviderID: "copilot"))
-        }
-        
-        if !liveModels.isEmpty, let idx = providers.firstIndex(where: { $0.id == "copilot" }) {
-            providers[idx].models = liveModels
-        }
-        SubscriptionAuthManager.setLiveModels(for: .copilot, models: subModels)
+        await refreshProvider("copilot", force: true)
     }
 
     /// Fetches live authorized models from TH-AI Passport (`https://de.aipass.net/loaders/list-models`)
     public func fetchLiveAiPassModels() async {
+        await refreshProvider("aipass", force: true)
+    }
+
+    private func fetchAiPassOutcome() async -> AIModelListFetchOutcome {
         let rawToken = SubscriptionAuthManager.shared.token(for: .aipass) ?? resolveKey("aipass")
         let cookieHeader = SubscriptionAuthManager.normalizeAiPassToken(rawToken)
-        guard !cookieHeader.isEmpty, let url = URL(string: "https://de.aipass.net/loaders/list-models") else { return }
-        
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
-        req.setValue("https://de.aipass.net/chat", forHTTPHeaderField: "Referer")
-        req.setValue("https://de.aipass.net", forHTTPHeaderField: "Origin")
-        req.setValue("*/*", forHTTPHeaderField: "Accept")
-        req.setValue("th-TH,th;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
-        req.setValue("empty", forHTTPHeaderField: "sec-fetch-dest")
-        req.setValue("cors", forHTTPHeaderField: "sec-fetch-mode")
-        req.setValue("same-origin", forHTTPHeaderField: "sec-fetch-site")
-        
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["data"] as? [[String: Any]] else { return }
-        
+        guard !cookieHeader.isEmpty else { return .noCredentials }
+        guard let url = URL(string: "https://de.aipass.net/loaders/list-models") else { return .failed("Invalid URL") }
+        let headers = [
+            "Cookie": cookieHeader,
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Referer": "https://de.aipass.net/chat",
+            "Origin": "https://de.aipass.net",
+            "Accept": "*/*",
+            "Accept-Language": "th-TH,th;q=0.9,en;q=0.8",
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-origin"
+        ]
+        let result = await Self.fetchModelRows(firstURL: url, headers: headers, timeout: 12, pagination: .none)
+        let list: [[String: Any]]
+        switch result {
+        case .success(let rows): list = rows
+        case .failure(let error): return error.isMissingEndpoint ? .noListEndpoint : .failed(error.message)
+        }
+
         var liveModels: [AIModelDefinition] = []
         var subModels: [SubscriptionModelInfo] = []
         var seen = Set<String>()
-        
+
         for item in list {
             guard let mid = item["id"] as? String else { continue }
             let ready = (item["ready"] as? Bool) ?? true
@@ -1342,193 +2074,15 @@ final class AIModelCatalog: ObservableObject {
             if ga != gb { return ga < gb }
             return Self.universalModelPriorityScore(a.modelID) > Self.universalModelPriorityScore(b.modelID)
         }
-        
-        if !liveModels.isEmpty {
-            if let idx = providers.firstIndex(where: { $0.id == "aipass" }) {
-                providers[idx].models = liveModels
-            } else {
-                providers.append(AIProviderDefinition(
-                    id: "aipass",
-                    name: "TH-AI Passport",
-                    icon: "aipass",
-                    endpoint: "https://de.aipass.net",
-                    models: liveModels
-                ))
-            }
-            SubscriptionAuthManager.setLiveModels(for: .aipass, models: subModels)
-        }
+
+        guard !liveModels.isEmpty else { return .failed("TH-AI Passport returned no models") }
+        SubscriptionAuthManager.setLiveModels(for: .aipass, models: subModels, source: "TH-AI Passport /loaders/list-models")
+        return .live(liveModels, source: nil)
     }
 
-    /// Fetches live models for 9Router, OpenRouter, Mistral, Kimi, TokenMe, Typhoon, Cerebras, Together, Fireworks, MiniMax, and NVIDIA NIM.
-    private func fetchLiveAdditionalProviderModels() async {
-        let nineRouterBase = UserDefaults.standard.string(forKey: "9router_base_url") ?? "http://127.0.0.1:20128/v1"
-        let perchBase = UserDefaults.standard.string(forKey: "perch_base_url") ?? "https://api.perchai.app/v1"
-        let tokenmeBase = UserDefaults.standard.string(forKey: "tokenme_base_url") ?? "https://api.tokenme.limited/api/v1"
-        let targets: [(id: String, endpoint: String)] = [
-            ("9router", "\(nineRouterBase)/models"),
-            ("openrouter", "https://openrouter.ai/api/v1/models"),
-            ("mistral", "https://api.mistral.ai/v1/models"),
-            ("kimi", "https://api.moonshot.ai/v1/models"),
-            ("perch", "\(perchBase)/models"),
-            ("tokenme", "\(tokenmeBase)/models"),
-            ("typhoon", "https://api.opentyphoon.ai/v1/models"),
-            ("cerebras", "https://api.cerebras.ai/v1/models"),
-            ("together", "https://api.together.xyz/v1/models"),
-            ("fireworks", "https://api.fireworks.ai/inference/v1/models"),
-            ("nvidia", "https://integrate.api.nvidia.com/v1/models")
-        ]
-        await withTaskGroup(of: Void.self) { group in
-            for t in targets {
-                group.addTask { [weak self] in
-                    await self?.fetchLiveOpenAICompatibleModels(providerId: t.id, endpoint: t.endpoint)
-                }
-            }
-        }
-    }
-
-    private func fetchLiveOpenAICompatibleModels(providerId: String, endpoint: String) async {
-        let isSubMode = (UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct") == "subscription"
-        let key = isSubMode ? Self.resolveSubscriptionPortalKey(providerId) : resolveKey(providerId)
-        let hasCustomBase = !isSubMode && ((providerId == "custom") || StreamableAIProvider.hasCustomByokBaseURL(for: providerId))
-        let allowNoKey = (providerId == "9router" || providerId == "typhoon" || hasCustomBase)
-        guard (!key.isEmpty || allowNoKey), let url = URL(string: endpoint) else { return }
-        var req = URLRequest(url: url, timeoutInterval: providerId == "9router" ? 3.5 : 10)
-        if !key.isEmpty {
-            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        }
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if providerId == "openrouter" {
-            req.setValue("https://dotmini.net", forHTTPHeaderField: "HTTP-Referer")
-            req.setValue("MicroCode IDE", forHTTPHeaderField: "X-Title")
-        }
-
-        var list: [[String: Any]] = []
-        if let (data, resp) = try? await URLSession.shared.data(for: req),
-           let http = resp as? HTTPURLResponse, http.statusCode == 200,
-           let rawJSON = try? JSONSerialization.jsonObject(with: data) {
-            if let topArray = rawJSON as? [[String: Any]] {
-                list = topArray
-            } else if let json = rawJSON as? [String: Any],
-                      let nested = (json["data"] as? [[String: Any]]) ?? (json["models"] as? [[String: Any]]) {
-                list = nested
-            }
-        }
-        if list.isEmpty && hasCustomBase {
-            let base = endpoint.hasSuffix("/models") ? String(endpoint.dropLast("/models".count)) : endpoint
-            list = await Self.probeOllamaTagsFallback(baseURL: base, apiKey: key)
-        }
-        guard !list.isEmpty else { return }
-
-        if providers.firstIndex(where: { $0.id == providerId }) == nil,
-           let fb = Self.fallbackProviders.first(where: { $0.id == providerId }) {
-            providers.append(fb)
-        }
-        guard let idx = providers.firstIndex(where: { $0.id == providerId }) else { return }
-        var liveModels: [AIModelDefinition] = []
-        var seen = Set<String>()
-
-        for item in list.prefix(120) {
-            guard let mid = (item["id"] as? String) ?? (item["name"] as? String), !mid.isEmpty else { continue }
-            let lower = mid.lowercased()
-            if !hasCustomBase && (Self.legacyStaleModelIDs.contains(lower) || !Self.isChatModel(mid)) {
-                continue
-            }
-            if !hasCustomBase && (lower.contains("embed") || lower.contains("whisper") || lower.contains("tts") || lower.contains("moderation") || lower.contains("rerank") || lower.contains("ocr") || lower.contains("asr")) {
-                continue
-            }
-            guard seen.insert(mid).inserted else { continue }
-            let rawName = (item["name"] as? String) ?? (item["display_name"] as? String)
-            let displayName: String
-            if hasCustomBase {
-                displayName = mid
-            } else if let rawName, !rawName.isEmpty, rawName.lowercased() != lower {
-                displayName = rawName
-            } else {
-                displayName = Self.formatModelName(mid)
-            }
-            let badge: String
-            if providerId == "custom" || hasCustomBase {
-                badge = "TUNNEL / URL"
-            } else if providerId == "typhoon" {
-                badge = "THAI"
-            } else if providerId == "tokenme" && lower.contains("nvfp4") {
-                badge = "NVFP4"
-            } else if lower.contains("code") || lower.contains("devstral") {
-                badge = "CODE"
-            } else if lower.contains("reason") || lower.contains("r1") || lower.contains("thinking") {
-                badge = "REASONING"
-            } else if lower.contains("flash") || lower.contains("mini") || lower.contains("8b") || lower.contains("small") {
-                badge = "FAST"
-            } else {
-                badge = providerId.uppercased()
-            }
-            liveModels.append(AIModelDefinition(id: mid, name: displayName, provider: providerId, badge: badge))
-        }
-
-        if !hasCustomBase {
-            // Append non-stale curated fallback models after live-discovered models
-            for existing in providers[idx].models where !Self.legacyStaleModelIDs.contains(existing.id.lowercased()) {
-                if seen.insert(existing.id).inserted {
-                    liveModels.append(existing)
-                }
-            }
-        }
-
-        if !liveModels.isEmpty {
-            providers[idx].models = liveModels
-        }
-    }
-
-    /// Fetches live models dynamically for a specific provider via direct HTTP API calls
+    /// Fetches live models dynamically for a specific provider via direct HTTP API calls (always a fresh fetch).
     public func fetchLiveModelsForProvider(_ providerId: String) async {
-        switch providerId.lowercased() {
-        case "openai": await fetchLiveOpenAIModels()
-        case "gemini": await fetchLiveGeminiModels()
-        case "anthropic": await fetchLiveAnthropicModels()
-        case "deepseek":
-            if StreamableAIProvider.hasCustomByokBaseURL(for: "deepseek") {
-                await fetchLiveOpenAICompatibleModels(providerId: "deepseek", endpoint: "\(StreamableAIProvider.deepseek.directBaseURL)/models")
-            } else {
-                await fetchLiveDeepSeekModels()
-            }
-        case "custom":
-            let base = StreamableAIProvider.custom.directBaseURL
-            await fetchLiveOpenAICompatibleModels(providerId: "custom", endpoint: "\(base)/models")
-        case "glm": await fetchLiveGLMModels()
-        case "grok": await fetchLiveGrokModels()
-        case "groq": await fetchLiveGroqModels()
-        case "qwen": await fetchLiveQwenModels()
-        case "9router":
-            let base = UserDefaults.standard.string(forKey: "9router_base_url") ?? "http://127.0.0.1:20128/v1"
-            await fetchLiveOpenAICompatibleModels(providerId: "9router", endpoint: "\(base)/models")
-        case "openrouter": await fetchLiveOpenAICompatibleModels(providerId: "openrouter", endpoint: "https://openrouter.ai/api/v1/models")
-        case "mistral": await fetchLiveOpenAICompatibleModels(providerId: "mistral", endpoint: "https://api.mistral.ai/v1/models")
-        case "kimi": await fetchLiveOpenAICompatibleModels(providerId: "kimi", endpoint: "https://api.moonshot.ai/v1/models")
-        case "perch":
-            let base = UserDefaults.standard.string(forKey: "perch_base_url") ?? "https://api.perchai.app/v1"
-            await fetchLiveOpenAICompatibleModels(providerId: "perch", endpoint: "\(base)/models")
-        case "tokenme":
-            let base = UserDefaults.standard.string(forKey: "tokenme_base_url") ?? "https://api.tokenme.limited/api/v1"
-            await fetchLiveOpenAICompatibleModels(providerId: "tokenme", endpoint: "\(base)/models")
-        case "typhoon": await fetchLiveOpenAICompatibleModels(providerId: "typhoon", endpoint: "https://api.opentyphoon.ai/v1/models")
-        case "cerebras": await fetchLiveOpenAICompatibleModels(providerId: "cerebras", endpoint: "https://api.cerebras.ai/v1/models")
-        case "together": await fetchLiveOpenAICompatibleModels(providerId: "together", endpoint: "https://api.together.xyz/v1/models")
-        case "fireworks": await fetchLiveOpenAICompatibleModels(providerId: "fireworks", endpoint: "https://api.fireworks.ai/inference/v1/models")
-        case "nvidia": await fetchLiveOpenAICompatibleModels(providerId: "nvidia", endpoint: "https://integrate.api.nvidia.com/v1/models")
-        case "perplexity", "minimax": break
-        case "copilot", "github": await fetchLiveCopilotModels()
-        case "aipass": await fetchLiveAiPassModels()
-        case "agy", "codex", "claude_code", "opencode", "zed", "gemini_cli", "cursor", "goose", "cline", "aider":
-            await LocalEcosystemDiscovery.shared.refresh()
-        case "local":
-            await LocalLLMService.shared.scanForServers()
-            integrateLocalModels()
-        default:
-            await refreshCloudProxyModels()
-        }
-        syncAllSubscriptionModels()
-        lastUpdated = Date()
-        saveCachedCatalog()
+        await refreshProvider(providerId, force: true)
     }
 
     /// Allows users to register any custom or newly released model ID dynamically
@@ -1599,13 +2153,16 @@ final class AIModelCatalog: ObservableObject {
                 }
             }
         }
+        let hasLiveLocalModels = !seenModelIds.isEmpty
         if localModels.isEmpty {
             localModels = [
                 AIModelDefinition(id: "local-model", name: "Default Local Model (Ollama / LM Studio)", provider: "local", badge: "LOCAL")
             ]
         }
         if let idx = providers.firstIndex(where: { $0.id == "local" }) {
-            providers[idx].models = localModels
+            if providers[idx].models != localModels {
+                providers[idx].models = localModels
+            }
         } else {
             providers.append(AIProviderDefinition(
                 id: "local",
@@ -1614,6 +2171,26 @@ final class AIModelCatalog: ObservableObject {
                 endpoint: LocalLLMService.cachedEndpoint,
                 models: localModels
             ))
+        }
+
+        // Status: the list is live exactly when it came from running servers' own model lists.
+        var status = providerStatus["local"] ?? AIProviderModelStatus()
+        let previous = status
+        status.lastAttempt = Date()
+        if hasLiveLocalModels {
+            status.state = .live
+            status.lastSuccess = Date()
+            status.lastError = nil
+            status.source = "\(detected.count) local server\(detected.count == 1 ? "" : "s")"
+        } else {
+            status.state = .offline
+            status.lastError = "no running local LLM server found"
+            status.source = nil
+        }
+        // Avoid republishing for timestamp-only changes (this runs on every local pool update).
+        let successIsStale = hasLiveLocalModels && (previous.lastSuccess.map { Date().timeIntervalSince($0) > 30 } ?? true)
+        if previous.state != status.state || previous.source != status.source || previous.lastError != status.lastError || successIsStale {
+            providerStatus["local"] = status
         }
     }
 
@@ -1705,44 +2282,6 @@ final class AIModelCatalog: ObservableObject {
             return rows.compactMap { parseRemoteModelDict($0, allowNameFallback: true) }
         }
         return []
-    }
-
-    private static func mergeLive(remoteEntries: [RemoteModelItem], fallback: [AIProviderDefinition]) -> [AIProviderDefinition] {
-        var result = fallback
-        var known: [String: AIModelDefinition] = [:]
-        for provider in fallback {
-            for m in provider.models {
-                if known[m.id] == nil {
-                    known[m.id] = m
-                }
-            }
-        }
-        var touchedProviders = Set<Int>()
-        for item in remoteEntries {
-            let rawID = item.id.replacingOccurrences(of: "models/", with: "")
-            guard isChatModel(rawID) else { continue }
-            
-            let providerID = inferProvider(rawID, ownedBy: item.ownedBy)
-            let formattedName = formatModelName(rawID)
-            let modelDef = known[rawID] ?? AIModelDefinition(id: rawID, name: formattedName, provider: providerID, badge: "LIVE")
-            
-            // Add strictly to its true provider (e.g. gemini, anthropic, openai, deepseek) — never rebrand under Dotmini
-            if let providerIndex = result.firstIndex(where: { $0.id == providerID }) {
-                if !result[providerIndex].models.contains(where: { $0.id == rawID }) {
-                    result[providerIndex].models.append(modelDef)
-                    touchedProviders.insert(providerIndex)
-                }
-            }
-        }
-        for idx in touchedProviders {
-            result[idx].models.sort { a, b in
-                let sa = universalModelPriorityScore(a.id)
-                let sb = universalModelPriorityScore(b.id)
-                if sa != sb { return sa > sb }
-                return a.id.localizedStandardCompare(b.id) == .orderedDescending
-            }
-        }
-        return result
     }
 
     nonisolated public static func friendlyProviderName(_ provider: String) -> String {
@@ -1927,10 +2466,15 @@ final class AIModelCatalog: ObservableObject {
         return "omni"
     }
 
-    private static func isChatModel(_ id: String) -> Bool {
-        let excluded = ["embedding", "moderation", "tts", "whisper", "audio", "transcribe", "dall-e", "ocr", "asr"]
-        let lower = id.lowercased()
-        return !excluded.contains { lower.contains($0) }
+    /// Non-chat families matched as whole id tokens ("text-embedding-3" -> embedding), never as bare substrings, so a
+    /// new chat model whose name merely contains one of these letters is not hidden.
+    nonisolated static let nonChatNameTokens: Set<String> = [
+        "embed", "embedding", "embeddings", "moderation", "tts", "whisper", "transcribe", "transcription",
+        "dall", "ocr", "asr", "rerank", "reranker", "diarize"
+    ]
+
+    nonisolated static func isChatModel(_ id: String) -> Bool {
+        nameTokens(id).isDisjoint(with: nonChatNameTokens)
     }
 
     private func loadCachedCatalog() {
@@ -1941,6 +2485,10 @@ final class AIModelCatalog: ObservableObject {
             let provCount = Set(cachedCloud.map(\.provider)).count
             cloudSource = "\(cachedCloud.count) live models · \(provCount) providers"
         }
+        if let statusData = UserDefaults.standard.data(forKey: providerStatusKey),
+           let cachedStatus = try? JSONDecoder().decode([String: AIProviderModelStatus].self, from: statusData) {
+            providerStatus = cachedStatus
+        }
         if let data = UserDefaults.standard.data(forKey: cacheKey),
            var cached = try? JSONDecoder().decode([AIProviderDefinition].self, from: data),
            !cached.isEmpty {
@@ -1948,14 +2496,17 @@ final class AIModelCatalog: ObservableObject {
             for (fallbackIdx, fallbackProv) in Self.fallbackProviders.enumerated() {
                 if !cached.contains(where: { $0.id == fallbackProv.id }) {
                     let insertIdx = min(fallbackIdx, cached.count)
-                    cached.insert(fallbackProv, at: insertIdx)
+                    cached.insert(Self.builtInMarked(fallbackProv), at: insertIdx)
                 }
             }
             providers = cached
             lastUpdated = UserDefaults.standard.object(forKey: refreshDateKey) as? Date
             source = "Persistent Cache (\(cached.flatMap(\.models).count) models)"
+        } else {
+            // No persisted lists to go with any persisted provenance.
+            providerStatus = [:]
         }
-        
+
         // Restore user registered custom models for each provider
         for provider in providers {
             let customKey = "microcode_custom_models_\(provider.id)"
@@ -1975,6 +2526,9 @@ final class AIModelCatalog: ObservableObject {
         guard let data = try? JSONEncoder().encode(providers) else { return }
         UserDefaults.standard.set(data, forKey: cacheKey)
         UserDefaults.standard.set(lastUpdated, forKey: refreshDateKey)
+        if let statusData = try? JSONEncoder().encode(providerStatus) {
+            UserDefaults.standard.set(statusData, forKey: providerStatusKey)
+        }
     }
 
     static let fallbackProviders: [AIProviderDefinition] = [
