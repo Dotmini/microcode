@@ -104,16 +104,41 @@ memory, binary, background services · เทียบกับ Zed (stable 1.30
 8. ✅ ลบ `PDFGenerator` และ `WebEngine.warmUp()` (ไม่มีผู้เรียก)
 
 ### Phase 2 — Lazy ทุกอย่างที่ผู้ใช้ยังไม่ได้ใช้
-- External MCP: ไม่ probe ตอนเปิดแอป → probe ตอนเปิดแผง MCP หรือ agent turn แรก (ขนานกับ model call); fail cache ลงดิสก์; process group + `kill(-pgid)`
-- ไม่ warm `mcp-server.py` ใน `setWorkspace` (มี warm ตอนรันอยู่แล้ว)
-- macLLM: start เมื่อเลือก local provider/เปิดการ์ด; benchmark ตอน request แรก; saved flag สำหรับผู้ใช้ภายนอก
-- Phone Companion: เปิด listener/Bonjour เมื่อมีอุปกรณ์ที่จับคู่แล้วหรือเปิดหน้า Mobile Connect; timer 2 s → event-driven
-- Terminal PTY: mount เมื่อเลือกแท็บ Terminal ครั้งแรก แล้วค้างไว้
-- Rust backend: start เมื่อเรียกครั้งแรก; PID file แทน `sh/lsof/ps`; watchdog ใช้ kqueue แทน loop 2 s
-- Catalog refresh รวมเป็น 1 in-flight + TTL ข้ามการเปิดแอป; runtime detection cache ลงดิสก์ (mtime)
-- LLM gateway เปิดเมื่อใช้
-- Launch I/O ออกจาก main (Keychain, `loadChats`, ACP stat)
-- Framework แยกเป็น bundle โหลดเมื่อใช้: CreateML/Charts (AI Trainer), SceneKit (Science), Speech (Voice), AVKit, ScreenCaptureKit, WebKit users
+
+ทำแล้ว (รอบที่ 1):
+- ✅ **rpath ของเครื่อง build**: binary มี `LC_RPATH` ชี้ Xcode toolchain บนดิสก์ USB ก่อน `Contents/Frameworks` → dyld ไปค้นบนดิสก์นั้น
+  ทุกครั้งที่เปิด (ดิสก์หลับ = รอปลุก, เครื่องผู้ใช้ไม่มี path นี้). `build_dev.sh` ลบ rpath ที่ไม่ใช่ `/usr/lib/swift`/`@loader_path`/`@executable_path` ออก
+- ✅ **macLLM**: port ยังเปิดเหมือนเดิม (ฟีเจอร์ที่ค้นหา macLLM ผ่าน port ยังเจอ) แต่ Metal device + shader compile + GPU benchmark
+  ไม่ทำตอนเปิดแอปอีกต่อไป → ทำเมื่อ inference/benchmark ครั้งแรก หรือเปิดการ์ด macLLM (รัน background); KV buffer 16 MB จองเมื่อมี sequence แรก;
+  stats อ่านชื่อชิปจาก `sysctl` โดยไม่แตะ Metal. วัด: โหลด kernel แล้ว IOAccelerator +33 MB, footprint 60 → 93 MB = ต้นทุนที่ทุกคนเคยจ่ายตอนเปิดแอป
+- ✅ **Phone Companion**: เปิดค่าเริ่มต้น แต่ listener + Bonjour เริ่มตอนเปิดแอปเฉพาะเมื่อผู้ใช้เคยใช้ (เคยเปลี่ยนค่าใดๆ ของฟีเจอร์,
+  อนุมัติเครื่อง หรือเคยมีอุปกรณ์ต่อ); คนที่ยังไม่เคยใช้ เปิดหน้า Mobile Connect = เริ่มทันที
+- ✅ **External MCP**: probe ที่ล้มเหลวถูกจำข้ามการเปิดแอป 24 ชม. (key = hash ของ config) — แก้ config = ลองใหม่ทันที; restart/connect ลองใหม่ได้เสมอ
+
+ตัดสินใจไม่ทำ (ฟีเจอร์จะแย่ลง):
+- `mcp-server.py` warm ใน `setWorkspace` (15 MB, CPU 0%): turn แรกไม่รอ Python boot → ถ้าเลิก warm, turn แรกจะไม่มี MCP tools
+- 9router gateway (127.0.0.1:20128): provider ในแอปและเครื่องมือภายนอกเรียก port ตรง ไม่มีจุดให้รอ start → ความเสี่ยงสูง ได้แค่ 1 listener
+- MCP bridge 18888: เป็นจุดเชื่อมของ client ภายนอก ต้องเปิดตลอด
+- Terminal PTY / Rust backend: วัดแล้วไม่ได้เริ่มตอนเปิดแอปใน build นี้
+
+เหลือ (รอบที่ 2):
+- Catalog refresh รวมเป็น 1 in-flight + TTL; runtime detection cache ลงดิสก์ (mtime)
+- Launch I/O ออกจาก main (Keychain, `loadChats`, ACP stat) — ต้อง profile launch ก่อน
+- Framework แยกเป็น bundle โหลดเมื่อใช้: SceneKit (→ เอา OpenGL ออก), CreateML/Charts, Speech, AVKit, ScreenCaptureKit, WebKit users
+
+ผล A/B (สคริปต์เดียวกัน, รันต่อกัน, ไม่ได้ใช้งาน, วัดทุกช่วงถึง 5 นาที):
+
+| | Phase 1 | Phase 2 รอบ 1 |
+|---|---|---|
+| Footprint 30 s → 300 s | 89 → 86 MB (peak 118) | 60 → 59 MB (peak 90) |
+| Malloc Small (dirty) | 48 MB | 42 MB |
+| IOAccelerator | 1.4 MB | 80 KB |
+| Idle CPU | 0.0–1.1% | 0.1–0.6% (ครั้งเดียว 2.2% ที่ ~165 s) |
+| เปิดแอป → หน้าต่างแรก (ครั้งแรกหลังติดตั้ง) | 4.9–5.2 s | 2.6 s |
+| เปิดแอป → หน้าต่างแรก (warm) | 1.1 s, 0.58 s | 0.63 s, 0.52 s |
+
+หมายเหตุ: footprint ขึ้นกับสถานะ workspace/หน้าต่าง — มีครั้งหนึ่งที่ Phase 2 ขึ้นไป 123 MB หลังนาทีที่ 3 แต่ A/B ภายใต้เงื่อนไขเดียวกันไม่เกิดซ้ำ;
+Phase 0 harness ต้องคุมสถานะนี้ให้เหมือนกันทุกรอบ
 
 ### Phase 3 — UI invalidation
 - `NativeSidebarSplitContainer.updateNSView` set `rootView` เฉพาะเมื่อ input เปลี่ยน

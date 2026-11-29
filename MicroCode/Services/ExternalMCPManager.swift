@@ -8,6 +8,7 @@
 //
 
 import Foundation
+import CryptoKit
 
 // MARK: - External MCP Server Connection
 
@@ -813,8 +814,74 @@ class ExternalMCPManager: ObservableObject {
     @Published var explicitlyMountedTools: Set<String> = []
     private var failedProbeServers: Set<String> = []
     private var activeProbeTask: Task<Void, Never>?
-    
+
+    // A server whose probe failed used to be spawned again on every launch (node/python for up to 6.5 s each).
+    // Failures are now remembered across launches for a day, keyed by a hash of the server's launch config, so a
+    // fixed or edited config is retried immediately; restart/connect still retries at any time.
+    private struct ProbeFailure: Codable {
+        let fingerprint: String
+        let failedAt: Date
+    }
+    private static let probeFailureTTL: TimeInterval = 24 * 60 * 60
+    private static let probeFailureDefaultsKey = "externalMCP.probeFailures.v1"
+    private lazy var persistedProbeFailures: [String: ProbeFailure] = {
+        guard let data = UserDefaults.standard.data(forKey: Self.probeFailureDefaultsKey),
+              let decoded = try? JSONDecoder().decode([String: ProbeFailure].self, from: data) else { return [:] }
+        return decoded.filter { Date().timeIntervalSince($0.value.failedAt) < Self.probeFailureTTL }
+    }()
+
     private init() {}
+
+    /// Hash of everything that decides how the server is launched (values hashed, never stored).
+    private static func launchFingerprint(command: String, args: [String], env: [String: String], url: String?, headers: [String: String]) -> String {
+        var parts = [command, url ?? ""] + args
+        parts += env.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+        parts += headers.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }
+        let digest = SHA256.hash(data: Data(parts.joined(separator: "\u{1}").utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func launchFingerprint(of server: DiscoveredMCPServer) -> String {
+        launchFingerprint(command: server.command, args: server.args, env: server.env, url: server.url, headers: server.headers)
+    }
+
+    private static func launchFingerprint(of conn: ExternalMCPConnection) -> String {
+        launchFingerprint(command: conn.command, args: conn.args, env: conn.env, url: conn.remoteURL, headers: conn.customHeaders)
+    }
+
+    private func recordProbeFailure(_ name: String) {
+        failedProbeServers.insert(name)
+        guard let conn = connections[name] else { return }
+        persistedProbeFailures[name] = ProbeFailure(fingerprint: Self.launchFingerprint(of: conn), failedAt: Date())
+        savePersistedProbeFailures()
+    }
+
+    private func clearProbeFailure(_ name: String) {
+        failedProbeServers.remove(name)
+        if persistedProbeFailures.removeValue(forKey: name) != nil {
+            savePersistedProbeFailures()
+        }
+    }
+
+    private func savePersistedProbeFailures() {
+        if let data = try? JSONEncoder().encode(persistedProbeFailures) {
+            UserDefaults.standard.set(data, forKey: Self.probeFailureDefaultsKey)
+        }
+    }
+
+    /// True when this exact config failed its probe within the TTL (loads the failure into the in-memory set).
+    private func hasRecentProbeFailure(_ server: DiscoveredMCPServer) -> Bool {
+        if failedProbeServers.contains(server.name) { return true }
+        guard let failure = persistedProbeFailures[server.name] else { return false }
+        if failure.fingerprint == Self.launchFingerprint(of: server),
+           Date().timeIntervalSince(failure.failedAt) < Self.probeFailureTTL {
+            failedProbeServers.insert(server.name)
+            return true
+        }
+        persistedProbeFailures.removeValue(forKey: server.name)
+        savePersistedProbeFailures()
+        return false
+    }
     
     /// Discover MCP servers from workspace & IDE config files.
     /// Cached manifests are mounted instantaneously at 0 MB RAM cost; newly discovered servers
@@ -846,7 +913,7 @@ class ExternalMCPManager: ObservableObject {
                 }
             } else if autoStart {
                 conn.start()
-            } else if !failedProbeServers.contains(server.name) {
+            } else if !hasRecentProbeFailure(server) {
                 uncachedServerNames.append(server.name)
             }
         }
@@ -911,7 +978,7 @@ class ExternalMCPManager: ObservableObject {
             )
             refreshToolCountNow()
         } else {
-            failedProbeServers.insert(name)
+            recordProbeFailure(name)
             if hibernateAfterProbe && conn.remoteURL == nil && conn.callCount == 0 {
                 conn.stop()
             }
@@ -1199,7 +1266,7 @@ class ExternalMCPManager: ObservableObject {
             return "MCP server '\(cleanName)' was not found in local configs (`~/.gemini/config/plugins`, `~/.microcode/mcp.json`, `~/.cursor/mcp.json`). Pass `url` (for remote HTTP MCP) or `command` + `args` (for local stdio MCP) to register it."
         }
 
-        failedProbeServers.remove(cleanName)
+        clearProbeFailure(cleanName)
         conn.stop()
         conn.start()
         let deadline = Date().addingTimeInterval(5.0)
@@ -1315,7 +1382,7 @@ class ExternalMCPManager: ObservableObject {
     }
 
     func restartServer(_ name: String) {
-        failedProbeServers.remove(name)
+        clearProbeFailure(name)
         if let conn = connections[name] {
             conn.stop()
             conn.autoRestartCount = 0

@@ -182,6 +182,16 @@ install_name_tool -change /Volumes/MAC/CodeTunerBuild/cargo-target/debug/deps/li
 install_name_tool -change /Users/dotmini/Documents/SX/codetunner-native/microcode_core/target/release/deps/libmicrocode_core.dylib @rpath/libmicrocode_core.dylib "$DEST_BIN" 2>/dev/null || true
 install_name_tool -change /Volumes/MAC/CodeTunerBuild/cargo-target/debug/deps/libmicrocode_embedded.dylib @rpath/libmicrocode_embedded.dylib "$DEST_BIN" 2>/dev/null || true
 install_name_tool -add_rpath @executable_path/../Frameworks "$DEST_BIN" 2>/dev/null || true
+# Drop build-machine rpaths (e.g. the Xcode toolchain's swift-X.Y/macosx dir, wherever Xcode is installed).
+# dyld walks LC_RPATH in order for every @rpath dylib at launch, so an rpath on an external or sleeping disk
+# stalls launch (and points at a path that does not exist on users' Macs). The OS Swift runtime lives in
+# /usr/lib/swift and bundled dylibs in Contents/Frameworks; nothing else is needed.
+otool -l "$DEST_BIN" | awk '$1 == "cmd" && $2 == "LC_RPATH" { getline; getline; print $2 }' | while read -r BUILD_RPATH; do
+    case "$BUILD_RPATH" in
+        /usr/lib/swift|@executable_path/*|@loader_path|@loader_path/*) ;;
+        *) install_name_tool -delete_rpath "$BUILD_RPATH" "$DEST_BIN" 2>/dev/null && echo "   Removed build-machine rpath: $BUILD_RPATH" ;;
+    esac
+done
 
 # 4. Create Info.plist
 cat > "$BUNDLE_NAME/Contents/Info.plist" <<EOF

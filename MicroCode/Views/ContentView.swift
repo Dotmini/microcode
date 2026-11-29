@@ -842,7 +842,7 @@ struct AgenticEditorWorkspace: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak appState] in
                 guard let appState else { return }
                 PhoneCompanionService.shared.appState = appState
-                if PhoneCompanionService.shared.isEnabled {
+                if PhoneCompanionService.shared.shouldStartAtLaunch {
                     PhoneCompanionService.shared.startServerIfNeeded()
                 }
                 if LocalLLMGatewayService.shared.isEnabled {

@@ -246,6 +246,27 @@ final class PhoneCompanionService: ObservableObject {
         self.sixDigitPairingPIN = Self.generateRandomSixDigitPIN()
     }
 
+    nonisolated private static let hasConnectedDeviceDefaultsKey = "microcode.phoneCompanion.hasConnectedDevice"
+
+    /// Whether to open the listeners and Bonjour when the app launches.
+    ///
+    /// Mobile Connect is on by default, but until the user has actually used it there is nothing to connect: pairing
+    /// needs the QR / PIN from the Mobile Connect page, and opening that page starts the server. So launch only brings
+    /// it up for people who engaged with it: changed any of its settings, approved a device, or had a device connect.
+    var shouldStartAtLaunch: Bool {
+        guard isEnabled else { return false }
+        let defaults = UserDefaults.standard
+        let engagementKeys = [
+            "microcode.phoneCompanion.enabled",
+            "microcode.phoneCompanion.mode",
+            "microcode.phoneCompanion.preventSleep",
+            Self.requireApprovalDefaultsKey,
+            Self.approvedDevicesDefaultsKey,
+            Self.hasConnectedDeviceDefaultsKey
+        ]
+        return engagementKeys.contains { defaults.object(forKey: $0) != nil }
+    }
+
     func regenerateSixDigitPIN() {
         sixDigitPairingPIN = Self.generateRandomSixDigitPIN()
     }
@@ -1954,6 +1975,9 @@ final class PhoneCompanionService: ObservableObject {
                 approvalState: initialApproval
             )
             connectedDevices.insert(created, at: 0)
+            if !UserDefaults.standard.bool(forKey: Self.hasConnectedDeviceDefaultsKey) {
+                UserDefaults.standard.set(true, forKey: Self.hasConnectedDeviceDefaultsKey)
+            }
             return created
         }
     }

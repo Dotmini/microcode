@@ -214,7 +214,44 @@ struct MacLLMMetalBenchmarkResult: Codable, Sendable {
 }
 
 final class MacLLMPagedAttentionKernel: @unchecked Sendable {
-    static let shared = MacLLMPagedAttentionKernel()
+    /// Created on first real use (inference, benchmark, or the macLLM card). Creating it opens the Metal device and
+    /// compiles the shaders from source, so it must not happen at app launch just because the server port is up.
+    static var shared: MacLLMPagedAttentionKernel {
+        instanceLock.lock()
+        defer { instanceLock.unlock() }
+        if let existing = instance { return existing }
+        let created = MacLLMPagedAttentionKernel()
+        instance = created
+        return created
+    }
+
+    /// The kernel if something already needed it, without creating it.
+    static var loaded: MacLLMPagedAttentionKernel? {
+        instanceLock.lock()
+        defer { instanceLock.unlock() }
+        return instance
+    }
+
+    private static let instanceLock = NSLock()
+    private static var instance: MacLLMPagedAttentionKernel?
+
+    /// The chip name ("Apple M3 Pro"), which is also the GPU name on Apple Silicon, read without touching Metal.
+    static let hostChipName: String = {
+        var size = 0
+        guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 1 else {
+            return "Apple Silicon Metal GPU"
+        }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("machdep.cpu.brand_string", &buffer, &size, nil, 0) == 0 else {
+            return "Apple Silicon Metal GPU"
+        }
+        let name = String(cString: buffer).trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? "Apple Silicon Metal GPU" : name
+    }()
+
+    static var hostUnifiedMemoryGB: Int {
+        Int(round(Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)))
+    }
 
     let device: MTLDevice?
     let commandQueue: MTLCommandQueue?
@@ -240,7 +277,7 @@ final class MacLLMPagedAttentionKernel: @unchecked Sendable {
     }
 
     var unifiedMemoryGB: Int {
-        Int(round(Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)))
+        Self.hostUnifiedMemoryGB
     }
 
     func compileKernelsIfNeeded() {
@@ -518,8 +555,9 @@ final class MacLLMKVBlockAllocator: @unchecked Sendable {
     private(set) var peakUsedBlocks: Int = 0
     private(set) var copyOnWriteForks: Int = 0
 
-    // Backed by a real zero-copy Metal Shared Buffer on Apple Silicon Unified Memory
-    private let metalKVPoolBuffer: MTLBuffer?
+    // Backed by a real zero-copy Metal Shared Buffer on Apple Silicon Unified Memory, allocated with the first
+    // sequence so an idle server holds no GPU memory and never initialises Metal.
+    private var metalKVPoolBuffer: MTLBuffer?
 
     init(blockSize: Int = 16, totalBlocks: Int = 2048) {
         self.blockSize = blockSize
@@ -539,9 +577,14 @@ final class MacLLMKVBlockAllocator: @unchecked Sendable {
             self.freeBlockIds.append(totalBlocks - 1 - id)
         }
 
-        // Allocate a real 16 MB Unified Memory KV slab on the Metal GPU for active PagedAttention pages
+    }
+
+    /// Call with `lock` held.
+    private func ensureMetalKVPoolLocked() {
+        guard metalKVPoolBuffer == nil else { return }
+        // A real 16 MB Unified Memory KV slab on the Metal GPU for active PagedAttention pages
         let poolBytes = min(totalBlocks * blockSize * 128 * MemoryLayout<Float>.stride, 16 * 1024 * 1024)
-        self.metalKVPoolBuffer = MacLLMPagedAttentionKernel.shared.device?.makeBuffer(
+        metalKVPoolBuffer = MacLLMPagedAttentionKernel.shared.device?.makeBuffer(
             length: poolBytes,
             options: .storageModeShared
         )
@@ -583,6 +626,7 @@ final class MacLLMKVBlockAllocator: @unchecked Sendable {
         let tokens = Self.tokenizeApprox(promptText)
         lock.lock()
         defer { lock.unlock() }
+        ensureMetalKVPoolLocked()
 
         let numBlocksNeeded = max(1, (tokens.count + blockSize - 1) / blockSize)
         var table: [Int] = []
@@ -929,7 +973,8 @@ final class MacLLMServer: ObservableObject {
     @Published var statusBanner: String = "macLLM PagedAttention Kernel Ready"
     @Published var isBenchmarkingKernel: Bool = false
 
-    nonisolated let kernel = MacLLMPagedAttentionKernel.shared
+    /// Created on first use; see `MacLLMPagedAttentionKernel.shared`.
+    nonisolated var kernel: MacLLMPagedAttentionKernel { MacLLMPagedAttentionKernel.shared }
     nonisolated let blockAllocator = MacLLMKVBlockAllocator(blockSize: 16, totalBlocks: 2048)
     nonisolated let scheduler = MacLLMScheduler(maxNumSeqs: 32, maxBatchedTokens: 8192)
 
@@ -950,18 +995,19 @@ final class MacLLMServer: ObservableObject {
     }()
 
     private init() {
-        let initialBench = MacLLMPagedAttentionKernel.shared.runHardwareVerificationAndBenchmark()
+        // No GPU work at launch: the benchmark numbers fill in when the kernel is first used (`warmKernelIfNeeded`).
+        let initialBench = MacLLMPagedAttentionKernel.loaded?.lastBenchmark
         self.stats = MacLLMEngineStats(
             engine: "macLLM (vLLM for macOS · Metal PagedAttention)",
             version: "1.0.0",
             isRunning: false,
             listeningPort: 11436,
             endpoint: "http://127.0.0.1:11436/v1",
-            gpuName: initialBench.gpuName,
-            unifiedMemoryGB: initialBench.unifiedMemoryGB,
-            pagedAttentionCompiled: MacLLMPagedAttentionKernel.shared.isCompiled,
-            pagedAttentionLatencyUs: initialBench.pagedAttentionLatencyUs,
-            effectiveBandwidthGBps: initialBench.effectiveBandwidthGBps,
+            gpuName: initialBench?.gpuName ?? MacLLMPagedAttentionKernel.hostChipName,
+            unifiedMemoryGB: MacLLMPagedAttentionKernel.hostUnifiedMemoryGB,
+            pagedAttentionCompiled: MacLLMPagedAttentionKernel.loaded?.isCompiled ?? false,
+            pagedAttentionLatencyUs: initialBench?.pagedAttentionLatencyUs ?? 0,
+            effectiveBandwidthGBps: initialBench?.effectiveBandwidthGBps ?? 0,
             blockSizeTokens: 16,
             totalKVBlocks: 2048,
             usedKVBlocks: 0,
@@ -1044,6 +1090,24 @@ final class MacLLMServer: ObservableObject {
         telemetryViewerCount += 1
         refreshTelemetry()
         updateTelemetryTimer()
+        warmKernelIfNeeded()
+    }
+
+    private var isWarmingKernel = false
+
+    /// Loads the Metal kernel and runs the verification benchmark off the main thread the first time someone looks
+    /// at macLLM, so the card shows real GPU numbers without launch paying for Metal.
+    func warmKernelIfNeeded() {
+        guard !isWarmingKernel, MacLLMPagedAttentionKernel.loaded?.lastBenchmark == nil else { return }
+        isWarmingKernel = true
+        Task { @MainActor [weak self] in
+            _ = await Task.detached(priority: .utility) {
+                MacLLMPagedAttentionKernel.shared.runHardwareVerificationAndBenchmark()
+            }.value
+            guard let self else { return }
+            self.isWarmingKernel = false
+            self.refreshTelemetry()
+        }
     }
 
     func telemetryViewDidDisappear() {
@@ -1123,16 +1187,18 @@ final class MacLLMServer: ObservableObject {
     nonisolated func buildStatsSnapshot(port: Int, running: Bool) -> MacLLMEngineStats {
         let kv = blockAllocator.snapshotStats()
         let sched = scheduler.snapshotQueueStats()
-        let bench = kernel.lastBenchmark
+        // Read the kernel only if it is already loaded: building a stats snapshot must not start Metal.
+        let loadedKernel = MacLLMPagedAttentionKernel.loaded
+        let bench = loadedKernel?.lastBenchmark
         return MacLLMEngineStats(
             engine: "macLLM (vLLM for macOS · Metal PagedAttention)",
             version: "1.0.0",
             isRunning: running,
             listeningPort: port,
             endpoint: "http://127.0.0.1:\(port)/v1",
-            gpuName: kernel.gpuDeviceName,
-            unifiedMemoryGB: kernel.unifiedMemoryGB,
-            pagedAttentionCompiled: kernel.isCompiled,
+            gpuName: loadedKernel?.gpuDeviceName ?? MacLLMPagedAttentionKernel.hostChipName,
+            unifiedMemoryGB: MacLLMPagedAttentionKernel.hostUnifiedMemoryGB,
+            pagedAttentionCompiled: loadedKernel?.isCompiled ?? false,
             pagedAttentionLatencyUs: bench?.pagedAttentionLatencyUs ?? 0,
             effectiveBandwidthGBps: bench?.effectiveBandwidthGBps ?? 0,
             blockSizeTokens: blockAllocator.blockSize,
