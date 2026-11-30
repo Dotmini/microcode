@@ -849,6 +849,22 @@ namespace MicroCode.Views
             new Regex(@"<\|python_tag\|>\s*\{[\s\S]*?\}")
         };
 
+        /// <summary>The balanced JSON object / array starting at <paramref name="start"/> (strings and escapes respected), or null.</summary>
+        public static string Balanced(string text, int start)
+        {
+            if (start >= text.Length || (text[start] != '{' && text[start] != '[')) return null;
+            int depth = 0; bool inString = false, escaped = false;
+            for (int i = start; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (inString) { if (escaped) escaped = false; else if (c == '\\') escaped = true; else if (c == '"') inString = false; continue; }
+                if (c == '"') inString = true;
+                else if (c == '{' || c == '[') depth++;
+                else if ((c == '}' || c == ']') && --depth == 0) return text.Substring(start, i - start + 1);
+            }
+            return null;
+        }
+
         static Dictionary<string, object> Obj(JavaScriptSerializer js, string json)
         {
             try { return js.DeserializeObject(json) as Dictionary<string, object>; }
@@ -939,10 +955,11 @@ namespace MicroCode.Views
             }
             if (text.Contains("[TOOL_CALLS]"))
             {
-                foreach (Match m in Regex.Matches(text, @"\[TOOL_CALLS\]\s*(\[[\s\S]*?\])"))
+                foreach (Match m in Regex.Matches(text, @"\[TOOL_CALLS\]\s*(?=\[)"))
                 {
                     object arr = null;
-                    try { arr = js.DeserializeObject(m.Groups[1].Value); } catch (ArgumentException) { } catch (InvalidOperationException) { }
+                    string body = Balanced(text, m.Index + m.Length);
+                    try { if (body != null) arr = js.DeserializeObject(body); } catch (ArgumentException) { } catch (InvalidOperationException) { }
                     var items = arr as object[];
                     if (items == null) continue;
                     foreach (var it in items)
@@ -959,9 +976,10 @@ namespace MicroCode.Views
             }
             if (text.Contains("<|python_tag|>"))
             {
-                foreach (Match m in Regex.Matches(text, @"<\|python_tag\|>\s*(\{[\s\S]*?\})"))
+                foreach (Match m in Regex.Matches(text, @"<\|python_tag\|>\s*(?=\{)"))
                 {
-                    var c = FromJson(js, Obj(js, m.Groups[1].Value), known);
+                    string body = Balanced(text, m.Index + m.Length);
+                    var c = body == null ? null : FromJson(js, Obj(js, body), known);
                     if (c != null) calls.Add(c);
                 }
                 if (calls.Count > 0) return calls;

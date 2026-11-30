@@ -131,7 +131,7 @@ static class AgentLoopTests
         var d5 = TextBridge.ParseDialects("<|python_tag|>{\"name\": \"file_read\", \"parameters\": {\"path\": \"d.txt\"}}", known);
         var d6 = TextBridge.ParseDialects("<tool_call>{\"name\": \"rm_everything\", \"arguments\": {}}</tool_call>", known);
         Check(d1.Count == 1 && d1[0].Arguments.Contains("a.txt") && d2.Count == 1 && d2[0].Name == "shell" && d3.Count == 1 && d3[0].Arguments.Contains("b.txt") && d4.Count == 1 && d5.Count == 1 && d5[0].Arguments.Contains("d.txt") && d6.Count == 0,
-            "Text bridge: GLM two-line, Mistral [TOOL_CALLS], DSML invoke, Qwen ✿FUNCTION✿ and Llama python_tag dialects parse; unknown tools are ignored");
+            "Text bridge: GLM two-line, Mistral [TOOL_CALLS], DSML invoke, Qwen ✿FUNCTION✿ and Llama python_tag dialects parse; unknown tools are ignored (" + d1.Count + d2.Count + d3.Count + d4.Count + d5.Count + d6.Count + ")");
         Check(ToolArgumentDiagnosis.TopLevelObjectCount("{\"a\":\"}\"}{\"b\":1}") == 2 && ToolArgumentDiagnosis.InvalidArgumentsMessage("x", "{\"a\":1}{\"b\":2}").Contains("several JSON objects")
             && ToolArgumentDiagnosis.InvalidArgumentsMessage("x", "{\"a\":").Contains("not valid JSON"), "Argument diagnosis: merged objects vs truncated JSON get different advice");
     }
