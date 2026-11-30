@@ -232,7 +232,17 @@ namespace MicroCode.Views
             if (ws != null)
             {
                 string rules = System.IO.Path.Combine(ws, ".microcode", "rules.md");
-                try { if (File.Exists(rules)) sb.Append("\n\nProject rules (.microcode/rules.md):\n").Append(File.ReadAllText(rules)); } catch { }
+                try
+                {
+                    if (File.Exists(rules))
+                    {
+                        string body = File.ReadAllText(rules);
+                        if (body.Length > RulesEngine.MaxRuleFileChars) body = body.Substring(0, RulesEngine.MaxRuleFileChars) + "\n…[truncated]";
+                        sb.Append("\n\nProject rules (.microcode/rules.md):\n").Append(body);
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
                 sb.Append(RulesEngine.PromptSection(ws, 800));
             }
             if (SkillStore.Skills.Count == 0) SkillStore.Rescan();

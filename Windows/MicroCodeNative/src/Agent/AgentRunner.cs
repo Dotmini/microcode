@@ -34,6 +34,8 @@ namespace MicroCode.Views
         public DateTime Time = DateTime.Now;
         /// <summary>How the call was allowed: auto (mode / always-allow), approved, rejected, timeout, blocked.</summary>
         public string Approval = "auto";
+        /// <summary>Approval identity (per action for multi-action tools: "skill_engine.run_script"); Always Allow is keyed by it.</summary>
+        [ScriptIgnore] public string ApprovalKey;
         /// <summary>Extra per-file rows of a multi-file tool (apply_patch): each keeps its own checkpoint so Revert covers every file.</summary>
         [ScriptIgnore] public List<ToolStep> Children;
     }
@@ -63,7 +65,7 @@ namespace MicroCode.Views
         public bool Estimated;
     }
 
-    public static class AgentRunner
+    public static partial class AgentRunner
     {
         static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromMinutes(15) };
         static JavaScriptSerializer Js { get { return DJ.S; } }
@@ -137,11 +139,17 @@ namespace MicroCode.Views
                     new Dictionary<string, object> { { "symbol", P("string", "Symbol name to find (function, class, struct name).") }, { "directory", P("string", "Directory to search in (optional, defaults to the workspace).") }, { "type", P("string", "Symbol type: function, class, struct, enum, or all (default: all).") } }, "symbol"),
                 Tool("git_status", "Get git status of the current repository.",
                     new Dictionary<string, object> { { "path", P("string", "Repository path (default: the workspace root).") } }),
+                Tool("git_diff", "Show the git diff of the working tree (or of staged changes) for the repository or one path.",
+                    new Dictionary<string, object> { { "path", P("string", "Optional file or folder to limit the diff to.") }, { "staged", P("boolean", "Diff the staged changes instead of the working tree.") } }),
+                Tool("git_log", "Show recent commits (one line each) for the repository or one path.",
+                    new Dictionary<string, object> { { "path", P("string", "Optional file or folder to limit the history to.") }, { "max_count", P("integer", "How many commits (default 20, max 200).") } }),
+                Tool("get_diagnostics", "Get current compiler / linter diagnostics (errors, warnings) for a file from its Language Server.",
+                    new Dictionary<string, object> { { "path", P("string", "File path relative to the workspace root.") } }, "path"),
                 Tool("web_fetch", "Fetch content from a URL.",
                     new Dictionary<string, object> { { "url", P("string", "URL to fetch (http or https).") } }, "url"),
                 Tool("repo_map", "Build a compact structural map of files and symbols across the workspace.",
                     new Dictionary<string, object> { { "max_chars", P("integer", "Maximum output length (default 6000).") } }),
-                Tool("codebase_search", "Search workspace files and symbols ranked by relevance to a query.",
+                Tool("codebase_search", "Search workspace files and symbols ranked by relevance to a concept, symbol or keyword query (use grep_search for an exact regex).",
                     new Dictionary<string, object> { { "query", P("string", "Concept, symbol, or keyword query.") }, { "limit", P("integer", "Max results (default 15).") } }, "query"),
                 Tool("skill_engine", "Match skills, read instructions, run bundled scripts/ or crystallize a new skill.",
                     new Dictionary<string, object> { { "action", P("string", "match|read|run_script|crystallize") }, { "skill_name", P("string", "Skill name") }, { "query_or_script", P("string", "Query, script relative path, or description") }, { "instructions", P("string", "Body markdown for crystallize") } }, "action"),
@@ -174,6 +182,10 @@ namespace MicroCode.Views
                 Tool("database_studio", "Run a read/write SQL query against SQLite or configured database.",
                     new Dictionary<string, object> { { "connection", P("string", "Path to .sqlite/.db or connection string") }, { "sql", P("string", "SQL query") } }, "connection", "sql")
             };
+            list.Add(Tool("shell", readOnly
+                    ? "Run a READ-ONLY command in the workspace on Windows (cmd.exe /c): dir, type, findstr, where, tree, git status / diff / log / show. Commands that change files or state are refused until the plan is approved."
+                    : "Run a command in the workspace on Windows (cmd.exe /c). Returns the exit code and output. Use it for builds, tests, git and package managers; never for interactive programs.",
+                new Dictionary<string, object> { { "command", P("string", "Command line to execute.") }, { "timeout_seconds", P("integer", "Kill the command after this many seconds (default 120, max 600).") } }, "command"));
             if (!readOnly)
             {
                 list.Add(Tool("file_write", "Create a new file or overwrite an existing one with the complete new content.",
@@ -190,8 +202,6 @@ namespace MicroCode.Views
                     new Dictionary<string, object> { { "path", P("string", "Directory path relative to the workspace root.") } }, "path"));
                 list.Add(Tool("rename_file", "Rename or move a file from one path to another.",
                     new Dictionary<string, object> { { "old_path", P("string", "Current file path.") }, { "new_path", P("string", "New file path.") } }, "old_path", "new_path"));
-                list.Add(Tool("shell", "Run a command in the workspace on Windows (cmd.exe /c). Returns the exit code and output. Use it for builds, tests, git and package managers; never for interactive programs.",
-                    new Dictionary<string, object> { { "command", P("string", "Command line to execute.") }, { "timeout_seconds", P("integer", "Kill the command after this many seconds (default 120, max 600).") } }, "command"));
                 list.Add(Tool("computer_use", "Capture desktop screenshot or automate mouse/keyboard input on Windows.",
                     new Dictionary<string, object> { { "action", P("string", "screenshot|click|double_click|type|key") }, { "x", P("integer", "Screen X coordinate") }, { "y", P("integer", "Screen Y coordinate") }, { "text", P("string", "Text or key combination") } }, "action"));
             }
@@ -207,9 +217,10 @@ namespace MicroCode.Views
                 case "read_file": case "view_file": case "read": case "cat": case "open_file_content": case "get_file_contents": return "file_read";
                 case "write_file": case "write_to_file": case "create_file": case "write": case "save_file": case "overwrite_file": return "file_write";
                 case "edit_file": case "str_replace": case "str_replace_editor": case "str_replace_based_edit_tool": case "edit": case "replace": case "modify_file": return "replace_in_file";
-                case "bash": case "run_terminal_cmd": case "execute_command": case "run_command": case "terminal": case "exec": case "cmd": case "sh": case "run_shell": case "shell_command": case "powershell": return "shell";
+                case "bash": case "run_terminal_cmd": case "execute_command": case "run_command": case "terminal": case "exec": case "cmd": case "sh": case "zsh": case "run_shell": case "shell_command": case "powershell": return "shell";
                 case "list_dir": case "list_directory": case "ls": case "list_files": case "dir": case "tree": return "list_directory_tree";
-                case "grep": case "ripgrep": case "rg": case "search_files": case "search_in_files": case "code_search": case "grep_files": case "search_text": case "codebase_search": return "grep_search";
+                case "grep": case "ripgrep": case "rg": case "search_files": case "search_in_files": case "code_search": case "grep_files": case "search_text": return "grep_search";
+                case "codebase_search": case "semantic_search": case "search_codebase": case "codebase_retrieval": case "workspace_search": return "codebase_search";
                 case "glob": case "find_by_name": case "find_files": case "search_by_name": case "glob_search": return "file_search";
                 case "read_many_files": case "read_files": case "read_multiple_files": return "multi_file_read";
                 case "multiedit": case "multi_edit": case "multi_replace_file_content": return "multi_replace_in_file";
@@ -218,6 +229,12 @@ namespace MicroCode.Views
                 case "move_file": case "mv": case "rename": return "rename_file";
                 case "webfetch": case "fetch_url": case "fetch": case "read_url_content": return "web_fetch";
                 case "find_definition": case "goto_definition": case "search_symbol": return "find_symbol";
+                case "list_cells": case "notebook_list_cells": case "cells_list": return "cell_list";
+                case "read_cell": case "notebook_read_cell": case "get_cell": return "cell_read";
+                case "create_cell": case "add_cell": case "insert_cell": case "notebook_create_cell": return "cell_create";
+                case "update_cell": case "edit_cell": case "modify_cell": case "notebook_update_cell": return "cell_update";
+                case "delete_cell": case "remove_cell": case "notebook_delete_cell": return "cell_delete";
+                case "run_cell": case "execute_cell": case "notebook_run_cell": return "cell_run";
                 default: return (raw ?? "").Trim();
             }
         }
@@ -230,7 +247,7 @@ namespace MicroCode.Views
 
         // ── run ────────────────────────────────────────────────────────────────
         class Call { public string Id, Name; public Dictionary<string, object> Args; }
-        class Turn { public string Text = "", Thinking = ""; public List<Call> Calls = new List<Call>(); public object Assistant; public bool Xml; public int InTok = -1, OutTok = -1; }
+        class Turn { public string Text = "", Thinking = ""; public List<Call> Calls = new List<Call>(); public object Assistant; public bool Xml; public int InTok = -1, OutTok = -1; public AgentStopReason Stop; }
 
         // ── workspace-agent activity (AgentService.isLoading + AgentToolBox pre/post tool hooks) ──
         // Raised for the main workspace agent only, never for sandboxed Consensus / PNS runs. Team Collaboration uses them to
@@ -266,6 +283,67 @@ namespace MicroCode.Views
             finally { if (Interlocked.Decrement(ref _activeRuns) == 0) RaiseRun(false); }
         }
 
+        static string ApprovalMode() { return Defaults.Bool("agentAutoApproveTools", false) ? "yolo" : Defaults.Str("toolApprovalMode", "smart"); }
+
+        /// <summary>Iteration cap: the user's setting (min 24), unlimited in Full Auto (stall breakers still apply), else 128.</summary>
+        public static int IterationCap(int configured, bool fullAuto)
+        {
+            if (configured > 0) return Math.Max(24, configured);
+            return fullAuto ? int.MaxValue : 128;
+        }
+
+        /// <summary>Tools a read-only run (plan mode, Explorer / Reviewer) may see: PlanModePolicy read tools, multi-action tools
+        /// (their write actions are refused at call time), shell (read-only commands only) and read-style MCP tools.</summary>
+        public static bool VisibleWhileLocked(string name)
+        {
+            return PlanModePolicy.ReadOnlyTools.Contains(name) || PlanModePolicy.ReadOnlyActions.ContainsKey(name) || name == "shell"
+                || (name.StartsWith("mcp__") && PlanModePolicy.IsReadStyleMcpToolName(PlanModePolicy.McpLeaf(name)));
+        }
+
+        static string SafeResolve(string p) { try { return Resolve(p); } catch (Exception) { return null; } }
+
+        /// <summary>resolveFailoverCandidate (BYOK part): the next configured provider not tried in this turn. The history is in
+        /// the provider's own wire format, so only a provider with the same format can take over mid-run.</summary>
+        static AIEndpoint FailoverCandidate(AIEndpoint cur, HashSet<string> tried)
+        {
+            if (!Defaults.Bool("autoFailoverEnabled", true)) return null;
+            foreach (var id in new[] { "gemini", "anthropic", "openai", "glm", "deepseek" })
+            {
+                string key = AIConfig.KeyFor(id);
+                if (string.IsNullOrEmpty(key)) continue;
+                string format = id == "anthropic" ? "anthropic" : "openai";
+                if (format != cur.Format) continue;
+                string model = AIConfig.ModelFor(id);
+                if (string.IsNullOrEmpty(model) || tried.Contains(id + "/" + model) || (id == cur.Provider && model == cur.Model)) continue;
+                string baseUrl = AIConfig.BaseUrlFor(id).TrimEnd('/');
+                if (id == "gemini" && baseUrl.EndsWith("generativelanguage.googleapis.com/v1beta", StringComparison.OrdinalIgnoreCase)) baseUrl += "/openai";
+                return new AIEndpoint { Provider = id, Format = format, BaseUrl = baseUrl, Model = model, Key = key };
+            }
+            return null;
+        }
+
+        static readonly Regex VerifyCommand = new Regex(@"\b(build|test|tests|pytest|jest|vitest|mocha|tsc|lint|eslint|ruff|mypy|make|msbuild|csc|gradle|gradlew|mvn|check|vet|clippy)\b", RegexOptions.IgnoreCase);
+
+        /// <summary>AgentExecutionEvidence.shellMutates (Windows subset): file / git state changes and output redirection.</summary>
+        public static bool IsShellMutation(string cmd)
+        {
+            string c = Regex.Replace(cmd ?? "", @"\d?>\s*&\d|\d?>\s*nul\b", "", RegexOptions.IgnoreCase);
+            return Regex.IsMatch(c, @"(^|[\s&|;(])(del|erase|rd|rmdir|move|ren|rename|copy|xcopy|robocopy|mkdir|md|rm|mv|cp|touch|git\s+(commit|push|checkout|reset|stash|apply|merge|rebase))\b|>", RegexOptions.IgnoreCase);
+        }
+
+        /// <summary>AgentExecutionEvidence.verifies (Windows subset): a build / test / lint command or a diagnostics read.</summary>
+        static bool Verifies(string name, Dictionary<string, object> args)
+        {
+            if (name == "shell") { string c = Arg(args, "command"); return VerifyCommand.IsMatch(c) && !IsShellMutation(c); }
+            return name == "get_diagnostics" || name == "lsp_diagnostics" || name == "cell_run" || name == "playground_run";
+        }
+
+        static bool Mutates(string name, Dictionary<string, object> args)
+        {
+            if (name == "shell") return IsShellMutation(Arg(args, "command"));
+            return IsEdit(name) || name == "cell_create" || name == "cell_update" || name == "cell_delete";
+        }
+
         static async Task<AgentResult> RunCore(List<ChatMessage> history, string system, bool tools, bool readOnly, string sessionId, AgentCallbacks cb, CancellationToken ct)
         {
             // external MCP servers (main agent only: sandboxed Consensus / PNS runs keep to workspace tools)
@@ -275,9 +353,19 @@ namespace MicroCode.Views
             var res = new AgentResult { Model = ep.Model };
             bool anthropic = ep.Format == "anthropic";
             bool xml = XmlBridge.Contains(ep.BaseUrl + "::" + ep.Model);
-            var msgs = BuildMessages(history, anthropic, ep);
+            // FollowUpIntent: a short nudge ("run", "ไหน", "ต่อ") acts on the earlier request
+            var lastUser = history.LastOrDefault(m => m.Role == "user");
+            string content = lastUser != null ? (lastUser.Content ?? "") : "";
+            var followUp = FollowUpIntent.KindOf(content);
+            string earlier = null;
+            if (followUp != FollowUpKind.NewRequest)
+            {
+                var prev = history.LastOrDefault(m => m.Role == "user" && m != lastUser && !FollowUpIntent.IsContinuationRequest(m.Content));
+                earlier = prev != null ? prev.Content : null;
+            }
+            string objective = FollowUpIntent.Objective(followUp, content, earlier);
+            var msgs = BuildMessages(history, anthropic, ep, FollowUpIntent.TurnNote(followUp, earlier));
             var ext = Extension.Value;
-            string objective = history.LastOrDefault(m => m.Role == "user") != null ? history.Last(m => m.Role == "user").Content : "";
             int mcpVersion = -1;
             Func<List<Dictionary<string, object>>> buildSchemas = () =>
             {
@@ -288,23 +376,35 @@ namespace MicroCode.Views
                     // the tools array stays stable between iterations and is rebuilt only when MCP manifests or mounts change
                     mcpVersion = McpManager.Version;
                     list.Add(McpManager.OrchestratorSchema());
-                    var mcpTools = McpManager.SchemasFor(McpManager.EagerToolNames(objective, 12));
-                    list.AddRange(readOnly ? mcpTools.Where(s => McpManager.LooksReadOnlyTool((string)s["name"])) : mcpTools);
+                    list.AddRange(McpManager.SchemasFor(McpManager.EagerToolNames(objective, 12)));
                 }
-                return list;
+                // read-only runs only see what PlanModePolicy lets through (every call is gated again before it runs)
+                return readOnly ? list.Where(s => VisibleWhileLocked((string)s["name"])).ToList() : list;
             };
             var schemas = tools ? buildSchemas() : null;
-            int maxIter = (int)Defaults.Num("agentMaxIterations", 0); if (maxIter <= 0) maxIter = 500;
-            bool refreshed = false, preFinishChecked = false, claimChecked = false;
+            int maxIter = IterationCap((int)Defaults.Num("agentMaxIterations", 0), ApprovalMode() == "yolo");
+            bool refreshed = false, preFinishChecked = false, claimChecked = false, continuing = false;
+            int recoveries = 0, overflowRecoveries = 0, continuations = 0;
+            var tried = new HashSet<string> { ep.Provider + "/" + ep.Model };
+            var stall = new AgentStallGuard();
             for (int iter = 0; iter < maxIter; iter++)
             {
                 ct.ThrowIfCancellationRequested();
                 if (mcp && schemas != null && McpManager.Version != mcpVersion) schemas = buildSchemas();
+                // proactive compaction against the model-aware budget, before sending (tool-call / result pairs stay intact)
+                if (iter > 0)
+                {
+                    int budget = ContextBudget.HistoryBudget(ep.Provider, ep.Model, ContextBudget.EstimateTokens(system), schemas == null ? 0 : ContextBudget.EstimateTokens(Js.Serialize(schemas)));
+                    msgs = HistoryCompactor.Compact(msgs, budget, objective);
+                }
                 Say(cb.OnActivity, iter == 0 ? "Thinking…" : "Working…");
                 Turn turn = null;
                 AIException fail = null;
-                try { turn = await StreamTurn(ep, system, msgs, schemas, xml, cb, ct); }
+                try { turn = await StreamTurn(ep, system, msgs, schemas, xml, sessionId, cb, ct); }
                 catch (AIException ex) { fail = ex; }
+                catch (HttpRequestException ex) { ct.ThrowIfCancellationRequested(); fail = new AIException(0, "Network connection error while contacting the AI provider (" + (ex.InnerException ?? ex).Message + ").", "ai"); }
+                catch (IOException ex) { ct.ThrowIfCancellationRequested(); fail = new AIException(0, "Network connection lost while streaming (" + ex.Message + ").", "ai"); }
+                catch (OperationCanceledException) { ct.ThrowIfCancellationRequested(); fail = new AIException(0, "The request timed out.", "ai"); }
                 if (fail != null)
                 {
                     // expired Dotmini session: refresh the token once and retry the same step
@@ -315,7 +415,57 @@ namespace MicroCode.Views
                         (fail.Status == 400 && Regex.IsMatch(fail.Detail ?? fail.Message, "tool|function", RegexOptions.IgnoreCase)) ||
                         (isLocal && (fail.Status == 400 || fail.Status == 422 || fail.Status == 500) && Regex.IsMatch(fail.Detail ?? fail.Message, "tool|function|template|jinja|grammar|unsupported|schema", RegexOptions.IgnoreCase)));
                     if (toolsRejected) { xml = true; XmlBridge.Add(ep.BaseUrl + "::" + ep.Model); iter--; continue; }
-                    throw fail;
+                    string why = fail.Message + " " + (fail.Detail ?? "");
+                    int st = fail.Status;
+                    if (ProviderErrors.IsContextLimit(why))
+                    {
+                        // recover by compacting the in-flight history (what is actually sent)
+                        if (overflowRecoveries < 2)
+                        {
+                            overflowRecoveries++;
+                            int before = HistoryCompactor.EstimateTokens(msgs);
+                            msgs = HistoryCompactor.Compact(msgs, overflowRecoveries == 1 ? 24000 : 12000, objective);
+                            Say(cb.OnActivity, "Context compacted (~" + Math.Max(0, before - HistoryCompactor.EstimateTokens(msgs)) + " tokens freed) — resuming…");
+                            continue;
+                        }
+                        if (res.Steps.Count == 0 && res.Text.Trim().Length == 0) throw fail;
+                        res.Text += (res.Text.Length > 0 ? "\n\n" : "") + "⚠️ **Conversation Context Limit Reached**\nThe current session has reached the model's maximum context capacity (" + (iter + 1) + " turns executed). Start a new conversation or use /compact to continue.";
+                        return res;
+                    }
+                    bool rate = ProviderErrors.IsRateLimit(st, why), quota = ProviderErrors.IsQuotaOrOverload(st, why), transient = ProviderErrors.IsTransient(st, why);
+                    // zero-drop auto-failover: a provider switch does not count as an iteration
+                    if (rate || quota || (transient && recoveries >= 1))
+                    {
+                        var backup = FailoverCandidate(ep, tried);
+                        if (backup != null)
+                        {
+                            Say(cb.OnActivity, "Auto-Failover: " + ep.ProviderLabel + " (" + ep.Model + ") → " + backup.ProviderLabel + " (" + backup.Model + ")…");
+                            tried.Add(backup.Provider + "/" + backup.Model);
+                            ep = backup; res.Model = ep.Model;
+                            xml = XmlBridge.Contains(ep.BaseUrl + "::" + ep.Model);
+                            if (rate) msgs = HistoryCompactor.Compact(msgs, 36000, objective);
+                            iter--;
+                            await Task.Delay(350, ct);
+                            continue;
+                        }
+                    }
+                    // retry with backoff (Retry-After when the provider sent one); a malformed request is never retried
+                    bool genericRetry = !ProviderErrors.IsPermanentRequest(st, why) && recoveries < 2;
+                    if ((transient || rate || genericRetry) && recoveries < ProviderErrors.MaxRetries(rate))
+                    {
+                        recoveries++;
+                        object ra = fail.Data["RetryAfterMs"];
+                        int delayMs = ra is int ? (int)ra : ProviderErrors.BackoffSeconds(rate, recoveries) * 1000;
+                        Say(cb.OnActivity, rate ? "Rate limit reached. Backing off… resuming in " + (delayMs / 1000) + "s (attempt " + recoveries + "/" + ProviderErrors.MaxRetries(rate) + ")"
+                                                : "Connection interrupted. Retrying in " + (delayMs / 1000) + "s (attempt " + recoveries + "/" + ProviderErrors.MaxRetries(rate) + ")…");
+                        await Task.Delay(delayMs, ct);
+                        if (rate) msgs = HistoryCompactor.Compact(msgs, 32000, objective);
+                        continue;
+                    }
+                    // nothing done yet: the caller shows the error with its Settings fix; otherwise keep the work and say why it stopped
+                    if (res.Steps.Count == 0 && res.Text.Trim().Length == 0) throw fail;
+                    res.Text += (res.Text.Length > 0 ? "\n\n" : "") + "⚠️ Execution error: " + fail.Message;
+                    return res;
                 }
                 // usage: what the API reported, or a chars/4 estimate when it reported nothing
                 res.Requests++;
@@ -323,17 +473,29 @@ namespace MicroCode.Views
                 else
                 {
                     res.Estimated = true;
-                    try { res.InputTokens += (system.Length + Js.Serialize(msgs).Length) / 4; } catch { }
+                    try { res.InputTokens += (system.Length + Js.Serialize(msgs).Length) / 4; } catch (InvalidOperationException) { } catch (ArgumentException) { }
                     res.OutputTokens += (turn.Text.Length + turn.Thinking.Length + turn.Calls.Sum(c => Js.Serialize(c.Args).Length)) / 4;
                 }
                 if (turn.Thinking.Length > 0) res.Thinking += (res.Thinking.Length > 0 ? "\n\n" : "") + turn.Thinking;
-                if (turn.Text.Trim().Length > 0)
+                string visibleTurn = turn.Xml ? TextBridge.StripCalls(turn.Text) : turn.Text;
+                if (visibleTurn.Trim().Length > 0)
                 {
-                    if (res.Text.Length > 0) { res.Text += "\n\n"; Say(cb.OnText, "\n\n"); }
-                    res.Text += turn.Xml ? XmlStrip(turn.Text) : turn.Text;
+                    if (res.Text.Length > 0 && !continuing) { res.Text += "\n\n"; Say(cb.OnText, "\n\n"); }
+                    res.Text += visibleTurn;
                 }
+                continuing = false;
                 if (turn.Calls.Count == 0 || schemas == null)
                 {
+                    // cut off by the output token limit (not a decision to stop): continue the same answer, at most twice
+                    if (turn.Calls.Count == 0 && turn.Stop == AgentStopReason.MaxTokens && continuations < 2 && visibleTurn.Trim().Length > 0)
+                    {
+                        continuations++;
+                        continuing = true;
+                        Say(cb.OnActivity, "Response truncated by token limit — continuing…");
+                        msgs.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", visibleTurn } });
+                        msgs.Add(new Dictionary<string, object> { { "role", "user" }, { "content", ContinuationPrompt } });
+                        continue;
+                    }
                     // pre_finish hooks (Claude Code "Stop"): once per turn after files changed; a blocking failure sends the agent back to fix it
                     var lastEdit = res.Steps.LastOrDefault(s => s.Ok && IsEdit(s.Name) && !string.IsNullOrEmpty(s.Path));
                     if (schemas != null && !readOnly && !preFinishChecked && lastEdit != null)
@@ -350,7 +512,7 @@ namespace MicroCode.Views
                         }
                     }
                     // P1: the model decided to stop. Check once that the answer does not report results this turn has no evidence for.
-                    if (schemas != null && !readOnly && !claimChecked)
+                    if (schemas != null && !readOnly && !claimChecked && turn.Stop != AgentStopReason.Refusal)
                     {
                         string visible = ClaimCheck.Visible(turn.Text);
                         string checkPrompt = null;
@@ -359,8 +521,8 @@ namespace MicroCode.Views
                         {
                             var evidence = res.Steps.Select(st => new ClaimEvidence
                             {
-                                Executed = st.Name == "shell" || st.Name == "playground_run" || st.Name == "device_runtime",
-                                Mutated = IsEdit(st.Name),
+                                Executed = st.Name == "shell" || st.Name == "playground_run" || st.Name == "device_runtime" || st.Name == "cell_run",
+                                Mutated = IsEdit(st.Name) || st.Name == "cell_create" || st.Name == "cell_update" || st.Name == "cell_delete",
                                 ExportedPdf = st.Name == "export_pdf",
                                 Ok = st.Ok
                             }).ToList();
@@ -380,69 +542,152 @@ namespace MicroCode.Views
                     return res;
                 }
 
-                if (turn.Xml)
+                msgs.Add(turn.Xml ? new Dictionary<string, object> { { "role", "assistant" }, { "content", turn.Text } } : turn.Assistant);
+                var outcomes = await RunToolBatch(turn.Calls, readOnly, ext, sessionId, res, cb, ct);
+                if (outcomes.Any(o => o.Ok)) recoveries = 0; // a real checkpoint: a later failure is a fresh attempt
+
+                var verdict = stall.Record(outcomes);
+                var directive = new List<string>();
+                if (verdict.Warning != null) directive.Add(verdict.Warning);
+                if (verdict.Stop != null)
                 {
-                    msgs.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", turn.Text } });
+                    res.Text += (res.Text.Length > 0 ? "\n\n" : "") + "⚠️ " + verdict.Stop;
+                    return res;
                 }
-                else msgs.Add(turn.Assistant);
-                var anthropicResults = new List<object>();
-                var xmlResults = new StringBuilder();
-                foreach (var call in turn.Calls)
+                // P1: only facts about this run (stall, budget) — no per-batch steering
+                if (maxIter != int.MaxValue && iter + 1 >= Math.Max(24, maxIter - 3)) directive.Add("Note: " + (iter + 1) + " of the " + maxIter + "-step budget used; wrap up soon.");
+                msgs.AddRange(ToolResultMessages(turn, outcomes, string.Join("\n", directive), anthropic));
+            }
+            res.Text += (res.Text.Length > 0 ? "\n\n" : "") + "Reached the maximum tool iteration safety limit (" + maxIter + " steps). Ask me to continue to keep going.";
+            return res;
+        }
+
+        public const string ContinuationPrompt = "Your previous reply was cut off by the output token limit. Continue exactly where it stopped, without repeating anything already written. If you were about to call a tool, call it now with complete arguments (split large file content across several calls).";
+
+        static string ForModel(string result) { return result.Length > 60000 ? result.Substring(0, 60000) + "\n[truncated]" : result; }
+
+        /// <summary>Tool results in the provider's dialect; a harness note (stall warning, budget) rides on the same turn.</summary>
+        static List<object> ToolResultMessages(Turn turn, List<ToolOutcome> outcomes, string note, bool anthropic)
+        {
+            var list = new List<object>();
+            if (turn.Xml) { list.Add(new Dictionary<string, object> { { "role", "user" }, { "content", TextBridge.ToolResults(outcomes, note, 24000) } }); return list; }
+            if (anthropic)
+            {
+                var blocks = new List<object>();
+                for (int i = 0; i < outcomes.Count; i++)
+                    blocks.Add(new Dictionary<string, object> { { "type", "tool_result" }, { "tool_use_id", turn.Calls[i].Id }, { "content", ForModel(outcomes[i].Output) }, { "is_error", !outcomes[i].Ok } });
+                if (note.Length > 0) blocks.Add(new Dictionary<string, object> { { "type", "text" }, { "text", note } });
+                list.Add(new Dictionary<string, object> { { "role", "user" }, { "content", blocks } });
+                return list;
+            }
+            for (int i = 0; i < outcomes.Count; i++)
+                list.Add(new Dictionary<string, object> { { "role", "tool" }, { "tool_call_id", turn.Calls[i].Id }, { "content", ForModel(outcomes[i].Output) + (i == outcomes.Count - 1 && note.Length > 0 ? "\n\n" + note : "") } });
+            return list;
+        }
+
+        /// <summary>One batch of tool calls (AgentToolBox pipeline): plan-mode gate → invalid-JSON check → destructive-command
+        /// guard → approval (asked one at a time, in call order, so Always Allow covers the rest of the batch) → hooks + run.
+        /// Non-conflicting calls run concurrently (ToolCallConcurrency waves, at most 6 at a time); results keep call order.</summary>
+        static async Task<List<ToolOutcome>> RunToolBatch(List<Call> calls, bool readOnly, ToolExtension ext, string sessionId, AgentResult res, AgentCallbacks cb, CancellationToken ct)
+        {
+            int n = calls.Count;
+            var steps = new ToolStep[n];
+            var results = new string[n];
+            var names = new string[n];
+            var args = new Dictionary<string, object>[n];
+            var accesses = new List<ToolAccess>();
+            for (int i = 0; i < n; i++)
+            {
+                names[i] = Normalize(calls[i].Name);
+                bool invalid = calls[i].Args.Count == 1 && calls[i].Args.ContainsKey("_raw");
+                args[i] = invalid ? calls[i].Args : ToolParams.Normalize(calls[i].Args);
+                accesses.Add(invalid ? new ToolAccess { Paths = new List<string>() } : ToolConcurrency.AccessFor(names[i], args[i], SafeResolve));
+            }
+            foreach (var wave in ToolConcurrency.Waves(accesses))
+            {
+                ct.ThrowIfCancellationRequested();
+                var runnable = new List<int>();
+                foreach (int i in wave)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    string name = Normalize(call.Name);
-                    string extTarget = ext != null && ext.Target != null ? ext.Target(name, call.Args) : null;
-                    var step = new ToolStep { Name = name, Target = extTarget ?? Target(name, call.Args), Path = Arg(call.Args, "path"), At = res.Text.Length };
-                    string result;
-                    bool mutatesOutside = (name.StartsWith("mcp__") && !McpManager.LooksReadOnlyTool(name)) || (name == "mcp_orchestrator" && Regex.IsMatch(Arg(call.Args, "action"), "^(connect|configure|restart|synthesize|create)$", RegexOptions.IgnoreCase));
-                    if (readOnly && (IsEdit(name) || name == "shell" || mutatesOutside)) { result = "Error: Plan mode is read-only. Describe this change in the plan instead of making it."; step.Ok = false; step.Approval = "blocked"; }
-                    else if (!await Approve(step, call.Args, cb, ct)) { result = "User denied this tool call."; step.Ok = false; }
+                    string name = names[i];
+                    var a = args[i];
+                    string extTarget = ext != null && ext.Target != null ? ext.Target(name, a) : null;
+                    var step = new ToolStep { Name = name, Target = extTarget ?? Target(name, a), Path = Arg(a, "path"), At = res.Text.Length };
+                    steps[i] = step;
+                    string destructive = name == "shell" ? ShellPolicy.DestructiveReason(Arg(a, "command")) : null;
+                    if (a.Count == 1 && a.ContainsKey("_raw")) { results[i] = "Error: " + ToolArgumentDiagnosis.InvalidArgumentsMessage(name, Arg(a, "_raw")); step.Ok = false; step.Approval = "blocked"; }
+                    else if (readOnly && !PlanModePolicy.IsAllowedWhileLocked(name, a)) { results[i] = "Error: " + PlanModePolicy.LockedMessage(name); step.Ok = false; step.Approval = "blocked"; }
+                    else if (destructive != null) { results[i] = "Error: " + destructive; step.Ok = false; step.Approval = "blocked"; }
+                    else if (!await Approve(step, a, cb, ct)) { results[i] = "User denied this tool call."; step.Ok = false; }
                     else
                     {
-                        Say(cb.OnActivity, Headline(step) + "…");
+                        runnable.Add(i);
                         if (cb.OnStepStart != null) cb.OnStepStart(step);
-                        Raise(ToolStarting, step, call.Args);
-                        var args = call.Args;
-                        bool blocked = false;
-                        try
-                        {
-                            result = await Task.Run(() =>
-                            {
-                                // pre_tool hooks (PreToolUse) may veto the call; post_tool hooks (PostToolUse: formatter, typecheck) report back
-                                string hookFile = HookFile(name, args);
-                                var pre = RunHooks(AgentHook.PreTool, name, hookFile);
-                                if (!pre.Allowed) { blocked = true; return pre.Feedback; }
-                                string own = ext != null && ext.Execute != null ? ext.Execute(name, args, step, ct) : null;
-                                string output = own ?? Execute(name, args, step, sessionId, ct);
-                                if (!output.StartsWith("Error:"))
-                                {
-                                    var post = RunHooks(AgentHook.PostTool, name, hookFile ?? step.Path);
-                                    if (post.Feedback.Length > 0) output += "\n\n" + post.Feedback;
-                                }
-                                return output;
-                            }, ct);
-                        }
-                        catch (OperationCanceledException) { throw; }
-                        catch (Exception ex) { result = "Error: " + ex.Message; }
-                        if (blocked) { step.Ok = false; step.Approval = "blocked"; }
-                        else if (result.StartsWith("Error:")) step.Ok = false;
+                        Raise(ToolStarting, step, a);
                     }
+                }
+                if (runnable.Count > 0) Say(cb.OnActivity, runnable.Count == 1 ? Headline(steps[runnable[0]]) + "…" : "Running " + runnable.Count + " tools in parallel…");
+                for (int start = 0; start < runnable.Count; start += 6)
+                {
+                    var slice = runnable.Skip(start).Take(6).ToList();
+                    var tasks = slice.Select(i => RunOne(names[i], args[i], steps[i], ext, sessionId, ct)).ToList();
+                    try { await Task.WhenAll(tasks); }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) { Debug.WriteLine("agent tool wave: " + ex.Message); /* each task reports its own error below */ }
+                    ct.ThrowIfCancellationRequested();
+                    for (int k = 0; k < slice.Count; k++)
+                    {
+                        var t = tasks[k];
+                        results[slice[k]] = t.Status == TaskStatus.RanToCompletion ? t.Result : "Error: " + (t.Exception != null ? t.Exception.GetBaseException().Message : "the tool was cancelled");
+                    }
+                }
+                foreach (int i in wave)
+                {
+                    var step = steps[i];
+                    string result = results[i] ?? "";
+                    if (result.StartsWith("Error:")) step.Ok = false;
                     step.Result = result.Length > 6000 ? result.Substring(0, 6000) + "\n…" : result;
                     res.Steps.Add(step);
-                    Raise(ToolFinished, step, call.Args);
+                    Raise(ToolFinished, step, args[i]);
                     if (cb.OnStep != null) cb.OnStep(step);
                     if (step.Children != null)
                         foreach (var child in step.Children) { child.At = step.At; res.Steps.Add(child); if (cb.OnStep != null) cb.OnStep(child); }
-                    string forModel = result.Length > 60000 ? result.Substring(0, 60000) + "\n[truncated]" : result;
-                    if (turn.Xml) xmlResults.Append("<tool_response name=\"" + name + "\">\n" + forModel + "\n</tool_response>\n\n");
-                    else if (anthropic) anthropicResults.Add(new Dictionary<string, object> { { "type", "tool_result" }, { "tool_use_id", call.Id }, { "content", forModel }, { "is_error", !step.Ok } });
-                    else msgs.Add(new Dictionary<string, object> { { "role", "tool" }, { "tool_call_id", call.Id }, { "content", forModel } });
                 }
-                if (turn.Xml) msgs.Add(new Dictionary<string, object> { { "role", "user" }, { "content", xmlResults.ToString().Trim() + "\n\nContinue the task." } });
-                else if (anthropic) msgs.Add(new Dictionary<string, object> { { "role", "user" }, { "content", anthropicResults } });
             }
-            res.Text += (res.Text.Length > 0 ? "\n\n" : "") + "Reached the maximum tool iteration safety limit (" + maxIter + "). Ask me to continue to keep going.";
-            return res;
+            var outcomes = new List<ToolOutcome>();
+            for (int i = 0; i < n; i++)
+                outcomes.Add(new ToolOutcome
+                {
+                    Name = names[i], Output = results[i] ?? "", Ok = steps[i].Ok,
+                    Signature = AgentStallGuard.Signature(names[i], args[i]),
+                    Mutates = Mutates(names[i], args[i]), Verifies = Verifies(names[i], args[i]),
+                    ReadOnly = !accesses[i].Exclusive && !accesses[i].Write
+                });
+            return outcomes;
+        }
+
+        /// <summary>pre_tool hooks (PreToolUse) may veto the call; post_tool hooks (PostToolUse: formatter, typecheck) report back.</summary>
+        static Task<string> RunOne(string name, Dictionary<string, object> args, ToolStep step, ToolExtension ext, string sessionId, CancellationToken ct)
+        {
+            return Task.Run(() =>
+            {
+                try
+                {
+                    string hookFile = HookFile(name, args);
+                    var pre = RunHooks(AgentHook.PreTool, name, hookFile);
+                    if (!pre.Allowed) { step.Ok = false; step.Approval = "blocked"; return pre.Feedback; }
+                    string own = ext != null && ext.Execute != null ? ext.Execute(name, args, step, ct) : null;
+                    string output = own ?? Execute(name, args, step, sessionId, ct);
+                    if (!output.StartsWith("Error:"))
+                    {
+                        var post = RunHooks(AgentHook.PostTool, name, hookFile ?? step.Path);
+                        if (post.Feedback.Length > 0) output += "\n\n" + post.Feedback;
+                    }
+                    return output;
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex) { return "Error: " + ex.Message; }
+            }, ct);
         }
 
         static void Say(Action<string> a, string s) { if (a != null) a(s); }
@@ -469,36 +714,43 @@ namespace MicroCode.Views
         }
 
         // ── approval (ToolApprovalManager) ─────────────────────────────────────
-        static readonly HashSet<string> AlwaysAllowed = new HashSet<string> { "file_read", "list_directory_tree" };
-        public static void AlwaysAllow(string tool) { lock (AlwaysAllowed) AlwaysAllowed.Add(tool); }
+        static readonly HashSet<string> AlwaysAllowed = new HashSet<string> { "file_read", "list_directory_tree", "get_diagnostics" };
+        public static void AlwaysAllow(string identity) { lock (AlwaysAllowed) AlwaysAllowed.Add(identity); }
+        /// <summary>Always Allow from the approval card: per tool identity, so `skill_engine` read stays separate from run_script.</summary>
+        public static void AlwaysAllow(ToolStep step) { AlwaysAllow(string.IsNullOrEmpty(step.ApprovalKey) ? step.Name : step.ApprovalKey); }
+        public static bool IsAlwaysAllowed(string identity) { lock (AlwaysAllowed) return AlwaysAllowed.Contains(identity); }
 
+        /// <summary>ToolApprovalManager.classifyRisk: critical (destructive shell), dangerous, moderate, safe.</summary>
         public static string Risk(ToolStep s)
         {
+            switch (s.ApprovalKey ?? s.Name)
+            {
+                case "skill_engine.run_script": case "skill_engine.crystallize":
+                case "mcp_orchestrator.connect": case "mcp_orchestrator.configure": case "mcp_orchestrator.synthesize": case "mcp_orchestrator.create":
+                case "computer_use": case "execute_code": case "agent_desktop":
+                    return "dangerous";
+            }
             switch (s.Name)
             {
-                case "shell":
-                    string c = (s.Target ?? "").ToLowerInvariant();
-                    if (Regex.IsMatch(c, @"rm\s+-rf|rmdir\s+/s|rd\s+/s|del\s+/s|del\s+/q|format\s+[a-z]:|drop\s+(table|database)|git\s+push\s+.*--force|reg\s+delete|shutdown")) return "critical";
-                    return "dangerous";
+                case "shell": return ShellPolicy.IsCritical(s.Target) ? "critical" : "dangerous";
                 case "file_write": case "replace_in_file": case "multi_replace_in_file": case "patch_file": case "apply_patch":
-                case "rename_file": case "create_directory": case "web_fetch": case "invoke_subagent": case "api_studio": case "database_studio": return "moderate";
-                case "computer_use": return (s.Target ?? "").StartsWith("screenshot", StringComparison.OrdinalIgnoreCase) ? "safe" : "dangerous";
-                case "skill_engine": return (s.Target ?? "").StartsWith("run_script", StringComparison.OrdinalIgnoreCase) ? "moderate" : "safe";
-                case "mcp_orchestrator": return Regex.IsMatch(s.Target ?? "", "^(connect|configure|restart|authenticate|synthesize)", RegexOptions.IgnoreCase) ? "dangerous" : "safe";
+                case "rename_file": case "create_directory": case "web_fetch": case "invoke_subagent": case "define_subagent": case "api_studio": case "database_studio": case "editor_control": return "moderate";
+                case "mcp_orchestrator": return Regex.IsMatch(s.Target ?? "", "^(authenticate|restart)", RegexOptions.IgnoreCase) ? "dangerous" : "safe";
                 default:
-                    // external MCP tools: read-looking names (get_ / list_ / read_ / search_ …) run in Smart mode, anything else asks
-                    if ((s.Name ?? "").StartsWith("mcp__")) return McpManager.LooksReadOnlyTool(s.Name) ? "safe" : "moderate";
+                    // external MCP tools: read-style names (PlanModePolicy) run in Smart mode, anything else asks
+                    if ((s.Name ?? "").StartsWith("mcp__")) return PlanModePolicy.IsReadStyleMcpToolName(PlanModePolicy.McpLeaf(s.Name)) ? "safe" : "moderate";
+                    if ((s.Name ?? "").StartsWith("cell_")) return s.Name == "cell_list" || s.Name == "cell_read" ? "safe" : "moderate";
                     return "safe";
             }
         }
 
         static async Task<bool> Approve(ToolStep step, Dictionary<string, object> args, AgentCallbacks cb, CancellationToken ct)
         {
-            string mode = Defaults.Bool("agentAutoApproveTools", false) ? "yolo" : Defaults.Str("toolApprovalMode", "smart");
+            string mode = ApprovalMode();
+            step.ApprovalKey = ApprovalIdentity.For(step.Name, args);
             if (mode == "yolo") { step.Approval = "auto"; return true; }
             string risk = Risk(step);
-            bool allowed; lock (AlwaysAllowed) allowed = AlwaysAllowed.Contains(step.Name);
-            if (mode != "safe" && (allowed || (mode == "smart" && risk == "safe"))) { step.Approval = "auto"; return true; }
+            if (mode != "safe" && (IsAlwaysAllowed(step.ApprovalKey) || (mode == "smart" && risk == "safe"))) { step.Approval = "auto"; return true; }
             if (cb.Approve == null) { step.Approval = "rejected"; return false; }
             var decision = cb.Approve(step, args);
             var timeout = Task.Delay(TimeSpan.FromSeconds(60), ct);
@@ -518,11 +770,15 @@ namespace MicroCode.Views
             switch (System.IO.Path.GetExtension(path).ToLowerInvariant()) { case ".jpg": case ".jpeg": return "image/jpeg"; case ".gif": return "image/gif"; case ".webp": return "image/webp"; case ".bmp": return "image/bmp"; default: return "image/png"; }
         }
 
-        /// <summary>User text plus attached files: text files are inlined (bounded), images become vision parts.</summary>
-        static List<object> BuildMessages(List<ChatMessage> history, bool anthropic, AIEndpoint ep)
+        /// <summary>User text plus attached files: text files are inlined (bounded), images become vision parts. The latest user
+        /// turn carries the FollowUpIntent note; the last three assistant turns that ran commands keep a digest of the real output.</summary>
+        static List<object> BuildMessages(List<ChatMessage> history, bool anthropic, AIEndpoint ep, string followUpNote)
         {
             var msgs = new List<object>();
             int lastUser = history.FindLastIndex(m => m.Role == "user");
+            var withEvidence = new HashSet<int>();
+            for (int i = history.Count - 1; i >= 0 && withEvidence.Count < 3; i--)
+                if (history[i].Role == "assistant" && history[i].Steps != null && history[i].Steps.Any(st => st.Name == "shell" && !IsShellMutation(st.Target))) withEvidence.Add(i);
             for (int i = 0; i < history.Count; i++)
             {
                 var m = history[i];
@@ -531,10 +787,17 @@ namespace MicroCode.Views
                 {
                     string text = AgentBlocks.StripThoughts(m.Content ?? "").Trim();
                     if (text.Length == 0) text = m.Steps.Count > 0 ? "(used tools: " + string.Join(", ", m.Steps.Select(s => Headline(s))) + ")" : "(no reply)";
+                    if (withEvidence.Contains(i))
+                    {
+                        var runs = m.Steps.Where(st => st.Name == "shell" && !IsShellMutation(st.Target)).Select(st => new ToolOutcome { Name = st.Name, Ok = st.Ok, Output = st.Result ?? "" }).ToList();
+                        string digest = FollowUpIntent.EvidenceDigest(runs, 3, 600);
+                        if (digest != null) text += "\n\n" + digest;
+                    }
                     msgs.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", text } });
                     continue;
                 }
                 var sb = new StringBuilder(m.Content ?? "");
+                if (i == lastUser && !string.IsNullOrEmpty(followUpNote)) sb.Append("\n\n").Append(followUpNote);
                 var images = new List<string>();
                 if (m.Attachments != null)
                     foreach (var f in m.Attachments)
@@ -570,38 +833,170 @@ namespace MicroCode.Views
             return e == "py" ? "python" : e == "js" ? "javascript" : e == "ts" ? "typescript" : e == "cs" ? "csharp" : e == "md" ? "markdown" : e;
         }
 
+        /// <summary>Stream watchdog limits (AgentService): 180 s to the first data line, 90 s of silence mid-stream.</summary>
+        public static int PreFirstTokenSeconds = 180, MidStreamIdleSeconds = 90;
+
+        class StreamActivity
+        {
+            long _last = DateTime.UtcNow.Ticks;
+            int _started;
+            public void Touch(bool data) { Interlocked.Exchange(ref _last, DateTime.UtcNow.Ticks); if (data) Interlocked.Exchange(ref _started, 1); }
+            public double IdleSeconds { get { return (DateTime.UtcNow.Ticks - Interlocked.Read(ref _last)) / (double)TimeSpan.TicksPerSecond; } }
+            public bool Started { get { return Thread.VolatileRead(ref _started) == 1; } }
+        }
+
+        /// <summary>The request copy of the history: the per-turn context (after PromptLayout.DynamicBoundary) moves onto the latest
+        /// plain user message as a &lt;turn_context&gt; block, so tools + system + earlier messages stay a byte-identical cacheable prefix.
+        /// Returns the system text to send (the stable prefix when the context moved, the whole prompt otherwise).</summary>
+        public static string ApplyPromptLayout(string system, List<object> msgs, bool anthropic, out List<object> sendMsgs)
+        {
+            sendMsgs = new List<object>(msgs);
+            string stable, dynamic;
+            PromptLayout.Split(system, out stable, out dynamic);
+            if (dynamic.Length == 0) return system;
+            int idx = -1;
+            for (int i = sendMsgs.Count - 1; i >= 0; i--)
+            {
+                var d = sendMsgs[i] as Dictionary<string, object>;
+                if (d != null && (d["role"] as string) == "user" && !HistoryCompactor.IsToolResult(d)) { idx = i; break; }
+            }
+            if (idx < 0 || stable.Trim().Length == 0) return system;
+            var m = new Dictionary<string, object>((Dictionary<string, object>)sendMsgs[idx]);
+            string block = PromptLayout.TurnContextBlock(dynamic);
+            object c; m.TryGetValue("content", out c);
+            if (c is string) m["content"] = block + "\n\n" + (string)c;
+            else
+            {
+                var parts = new List<object> { new Dictionary<string, object> { { "type", "text" }, { "text", block } } };
+                var e = c as System.Collections.IEnumerable;
+                if (e != null) foreach (var p in e) parts.Add(p);
+                m["content"] = parts;
+            }
+            sendMsgs[idx] = m;
+            return stable;
+        }
+
+        /// <summary>Anthropic prompt caching (4 breakpoints): tools (last definition), the stable system block, the last two user turns.</summary>
+        public static void MarkAnthropicCache(List<object> sendMsgs)
+        {
+            var eph = new Dictionary<string, object> { { "type", "ephemeral" } };
+            var users = new List<int>();
+            for (int i = 0; i < sendMsgs.Count; i++) { var d = sendMsgs[i] as Dictionary<string, object>; if (d != null && (d["role"] as string) == "user") users.Add(i); }
+            foreach (int i in users.Skip(Math.Max(0, users.Count - 2)))
+            {
+                var m = new Dictionary<string, object>((Dictionary<string, object>)sendMsgs[i]);
+                object c; m.TryGetValue("content", out c);
+                var blocks = new List<object>();
+                if (c is string) blocks.Add(new Dictionary<string, object> { { "type", "text" }, { "text", (string)c } });
+                else if (c is System.Collections.IEnumerable) foreach (var b in (System.Collections.IEnumerable)c) blocks.Add(b);
+                if (blocks.Count == 0) continue;
+                var last = blocks[blocks.Count - 1] as Dictionary<string, object>;
+                if (last == null) continue;
+                last = new Dictionary<string, object>(last);
+                last["cache_control"] = eph;
+                blocks[blocks.Count - 1] = last;
+                m["content"] = blocks;
+                sendMsgs[i] = m;
+            }
+        }
+
         // ── streaming one model turn ───────────────────────────────────────────
-        static async Task<Turn> StreamTurn(AIEndpoint ep, string system, List<object> msgs, List<Dictionary<string, object>> schemas, bool xml, AgentCallbacks cb, CancellationToken ct)
+        static async Task<Turn> StreamTurn(AIEndpoint ep, string system, List<object> msgs, List<Dictionary<string, object>> schemas, bool xml, string sessionId, AgentCallbacks cb, CancellationToken ct)
         {
             bool anthropic = ep.Format == "anthropic";
-            string sys = xml && schemas != null ? system + "\n\n" + XmlInstructions(schemas) : system;
+            List<object> sendMsgs;
+            string sysText = ApplyPromptLayout(system, msgs, anthropic, out sendMsgs);
+            string sys = xml && schemas != null ? sysText + "\n\n" + XmlInstructions(schemas) : sysText;
             HttpRequestMessage req;
             if (anthropic)
             {
-                var body = new Dictionary<string, object> { { "model", ep.Model }, { "max_tokens", MaxTokens(ep.Model) }, { "system", sys }, { "messages", msgs }, { "stream", true } };
-                if (schemas != null && !xml) body["tools"] = schemas.Select(s => new Dictionary<string, object> { { "name", s["name"] }, { "description", s["description"] }, { "input_schema", s["parameters"] } }).ToList();
+                MarkAnthropicCache(sendMsgs);
+                var body = new Dictionary<string, object> { { "model", ep.Model }, { "max_tokens", MaxTokens(ep.Model) }, { "system", PromptLayout.AnthropicSystemBlocks(sys) }, { "messages", sendMsgs }, { "stream", true } };
+                if (schemas != null && !xml)
+                {
+                    var toolDefs = schemas.Select(s => new Dictionary<string, object> { { "name", s["name"] }, { "description", s["description"] }, { "input_schema", s["parameters"] } }).ToList();
+                    if (toolDefs.Count > 0) toolDefs[toolDefs.Count - 1]["cache_control"] = new Dictionary<string, object> { { "type", "ephemeral" } };
+                    body["tools"] = toolDefs;
+                }
                 req = new HttpRequestMessage(HttpMethod.Post, ep.BaseUrl + "/messages") { Content = DJ.Body(body) };
             }
             else
             {
                 var all = new List<object> { new Dictionary<string, object> { { "role", "system" }, { "content", sys } } };
-                all.AddRange(msgs);
+                all.AddRange(sendMsgs);
                 var body = new Dictionary<string, object> { { "model", ep.Model }, { "messages", all }, { "stream", true } };
                 if (schemas != null && !xml) body["tools"] = schemas.Select(s => new Dictionary<string, object> { { "type", "function" }, { "function", s } }).ToList();
+                // OpenAI prompt caching: a stable per-conversation routing key (only api.openai.com accepts the field)
+                if (!ep.IsCloud && (ep.BaseUrl ?? "").Contains("api.openai.com"))
+                {
+                    string ws = AppState.Shared != null ? AppState.Shared.WorkspaceFolder : null;
+                    body["prompt_cache_key"] = PromptLayout.PromptCacheKey(sessionId ?? ws ?? (sysText.Length > 2000 ? sysText.Substring(0, 2000) : sysText));
+                }
                 req = new HttpRequestMessage(HttpMethod.Post, ep.BaseUrl + "/chat/completions") { Content = DJ.Body(body) };
             }
             ep.Authorize(req, "Agent");
-            using (var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct))
+            var activity = new StreamActivity();
+            bool timedOut = false;
+            int idleSeconds = 0;
+            using (var watch = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                if (!resp.IsSuccessStatusCode) throw AIException.FromHttp((int)resp.StatusCode, await resp.Content.ReadAsStringAsync(), ep);
-                var mediaType = resp.Content.Headers.ContentType != null ? resp.Content.Headers.ContentType.MediaType : "";
-                if (mediaType == "application/json") return FromJson(await resp.Content.ReadAsStringAsync(), anthropic, xml, schemas, cb, ep);
-                using (var s = await resp.Content.ReadAsStreamAsync())
-                using (var r = new StreamReader(s, Encoding.UTF8))
+                // per-chunk idle watchdog: unlimited total duration while data flows, but a half-open stalled socket is cut
+                var wt = watch.Token;
+                var dog = Task.Run(async () =>
                 {
-                    var turn = anthropic ? await ReadAnthropic(r, cb, ct, ep) : await ReadOpenAI(r, cb, ct, ep);
-                    if (schemas != null && turn.Calls.Count == 0 && turn.Text.Contains("<tool_call>")) { turn.Calls = XmlCalls(turn.Text); turn.Xml = turn.Calls.Count > 0; }
-                    return turn;
+                    while (!wt.IsCancellationRequested)
+                    {
+                        try { await Task.Delay(1000, wt); } catch (OperationCanceledException) { return; }
+                        double idle = activity.IdleSeconds;
+                        if (idle > (activity.Started ? MidStreamIdleSeconds : PreFirstTokenSeconds)) { idleSeconds = (int)idle; timedOut = true; try { watch.Cancel(); } catch (ObjectDisposedException) { } return; }
+                    }
+                });
+                HttpResponseMessage resp = null;
+                try
+                {
+                    resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, wt);
+                    activity.Touch(false);
+                    // .NET Framework stream reads ignore the token: disposing the response unblocks a stalled ReadLineAsync
+                    var r0 = resp;
+                    using (wt.Register(() => { try { r0.Dispose(); } catch (Exception) { } }))
+                    {
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            var ex = AIException.FromHttp((int)resp.StatusCode, await resp.Content.ReadAsStringAsync(), ep);
+                            IEnumerable<string> ra;
+                            if (resp.Headers.TryGetValues("Retry-After", out ra))
+                            {
+                                var wait = ProviderErrors.ParseRetryAfter(ra.FirstOrDefault(), DateTime.UtcNow);
+                                if (wait.HasValue) ex.Data["RetryAfterMs"] = (int)wait.Value.TotalMilliseconds;
+                            }
+                            throw ex;
+                        }
+                        var mediaType = resp.Content.Headers.ContentType != null ? resp.Content.Headers.ContentType.MediaType : "";
+                        if (mediaType == "application/json") return FromJson(await resp.Content.ReadAsStringAsync(), anthropic, xml, schemas, cb, ep);
+                        using (var s = await resp.Content.ReadAsStreamAsync())
+                        using (var r = new StreamReader(s, Encoding.UTF8))
+                        {
+                            Action<bool> touch = activity.Touch;
+                            var turn = anthropic ? await ReadAnthropic(r, cb, wt, ep, touch) : await ReadOpenAI(r, cb, wt, ep, touch);
+                            // text tool protocol only for backends without native tools (XML bridge, local LLMs): a native-tool
+                            // model writing <tool_call> in prose is not executed
+                            bool textProtocol = xml || string.Equals(ep.Provider, "local", StringComparison.OrdinalIgnoreCase);
+                            if (schemas != null && turn.Calls.Count == 0 && textProtocol) { turn.Calls = XmlCalls(turn.Text); turn.Xml = turn.Calls.Count > 0; }
+                            return turn;
+                        }
+                    }
+                }
+                catch (AIException) { throw; }
+                catch (Exception)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (timedOut) throw new AIException(0, "Stream connection timed out (no data received for " + idleSeconds + "s).", "ai");
+                    throw;
+                }
+                finally
+                {
+                    try { watch.Cancel(); } catch (ObjectDisposedException) { }
+                    if (resp != null) resp.Dispose();
                 }
             }
         }
@@ -614,15 +1009,16 @@ namespace MicroCode.Views
 
         class Acc { public string Id = "", Name = "", Type = ""; public StringBuilder Args = new StringBuilder(), Text = new StringBuilder(); }
 
-        static async Task<Turn> ReadOpenAI(StreamReader r, AgentCallbacks cb, CancellationToken ct, AIEndpoint ep)
+        static async Task<Turn> ReadOpenAI(StreamReader r, AgentCallbacks cb, CancellationToken ct, AIEndpoint ep, Action<bool> touch)
         {
             var turn = new Turn();
             var text = new StringBuilder(); var think = new StringBuilder();
-            var calls = new SortedDictionary<int, Acc>();
+            var calls = new ToolCallAccumulator();
             string line;
             while ((line = await r.ReadLineAsync()) != null)
             {
                 ct.ThrowIfCancellationRequested();
+                touch(line.StartsWith("data:"));
                 if (!line.StartsWith("data:")) continue;
                 string data = line.Substring(5).Trim();
                 if (data == "[DONE]") break;
@@ -640,6 +1036,8 @@ namespace MicroCode.Views
                 var choices = DJ.Arr(o, "choices");
                 if (choices == null || choices.Count == 0) continue;
                 var ch = choices[0] as Dictionary<string, object>;
+                string finish = DJ.Str(ch, "finish_reason");
+                if (!string.IsNullOrEmpty(finish)) turn.Stop = StopReasons.Normalize(finish);
                 var delta = DJ.Child(ch, "delta") ?? DJ.Child(ch, "message");
                 if (delta == null) continue;
                 string c = DJ.Str(delta, "content");
@@ -648,27 +1046,13 @@ namespace MicroCode.Views
                 if (!string.IsNullOrEmpty(rc)) { think.Append(rc); Say(cb.OnThinking, rc); }
                 var tcs = DJ.Arr(delta, "tool_calls");
                 if (tcs == null) continue;
-                foreach (var item in tcs)
-                {
-                    var tc = item as Dictionary<string, object>;
-                    if (tc == null) continue;
-                    int idx = (int)(DJ.Num(tc, "index") ?? calls.Count);
-                    Acc acc;
-                    if (!calls.TryGetValue(idx, out acc)) calls[idx] = acc = new Acc();
-                    string id = DJ.Str(tc, "id"); if (!string.IsNullOrEmpty(id)) acc.Id = id;
-                    var fn = DJ.Child(tc, "function");
-                    string nm = DJ.Str(fn, "name"); if (!string.IsNullOrEmpty(nm) && acc.Name.Length == 0) acc.Name = nm;
-                    object av; if (fn != null && fn.TryGetValue("arguments", out av) && av != null) acc.Args.Append(av is string ? (string)av : Js.Serialize(av));
-                }
+                foreach (var item in tcs) { var tc = item as Dictionary<string, object>; if (tc != null) calls.Add(tc); }
             }
             turn.Text = text.ToString(); turn.Thinking = think.ToString();
             var toolCalls = new List<object>();
-            foreach (var kv in calls)
+            foreach (var a in calls.Drain())
             {
-                var a = kv.Value;
-                if (a.Name.Length == 0) continue;
-                if (a.Id.Length == 0) a.Id = "call_" + Guid.NewGuid().ToString("N").Substring(0, 12);
-                string argText = a.Args.Length == 0 ? "{}" : a.Args.ToString();
+                string argText = a.Arguments.Trim().Length == 0 ? "{}" : a.Arguments;
                 turn.Calls.Add(new Call { Id = a.Id, Name = a.Name, Args = ParseArgs(argText) });
                 toolCalls.Add(new Dictionary<string, object> { { "id", a.Id }, { "type", "function" }, { "function", new Dictionary<string, object> { { "name", a.Name }, { "arguments", argText } } } });
             }
@@ -679,7 +1063,7 @@ namespace MicroCode.Views
             return turn;
         }
 
-        static async Task<Turn> ReadAnthropic(StreamReader r, AgentCallbacks cb, CancellationToken ct, AIEndpoint ep)
+        static async Task<Turn> ReadAnthropic(StreamReader r, AgentCallbacks cb, CancellationToken ct, AIEndpoint ep, Action<bool> touch)
         {
             var turn = new Turn();
             var blocks = new SortedDictionary<int, Acc>();
@@ -688,6 +1072,7 @@ namespace MicroCode.Views
             while ((line = await r.ReadLineAsync()) != null)
             {
                 ct.ThrowIfCancellationRequested();
+                touch(line.StartsWith("data:") && !line.Contains("\"ping\""));
                 if (!line.StartsWith("data:")) continue;
                 var o = DJ.Obj(line.Substring(5).Trim());
                 if (o == null) continue;
@@ -702,6 +1087,8 @@ namespace MicroCode.Views
                 {
                     var u = DJ.Child(o, "usage");
                     if (u != null && DJ.Num(u, "output_tokens").HasValue) turn.OutTok = (int)DJ.Num(u, "output_tokens").Value;
+                    string sr = DJ.Str(DJ.Child(o, "delta"), "stop_reason");
+                    if (!string.IsNullOrEmpty(sr)) turn.Stop = StopReasons.Normalize(sr);
                 }
                 if (type == "content_block_start")
                 {
@@ -736,7 +1123,7 @@ namespace MicroCode.Views
                 {
                     var args = ParseArgs(a.Args.Length == 0 ? "{}" : a.Args.ToString());
                     turn.Calls.Add(new Call { Id = a.Id, Name = a.Name, Args = args });
-                    content.Add(new Dictionary<string, object> { { "type", "tool_use" }, { "id", a.Id }, { "name", a.Name }, { "input", args } });
+                    content.Add(new Dictionary<string, object> { { "type", "tool_use" }, { "id", a.Id }, { "name", a.Name }, { "input", args.Count == 1 && args.ContainsKey("_raw") ? new Dictionary<string, object>() : args } });
                 }
                 else if (a.Type == "text" && a.Text.Length > 0)
                 {
@@ -765,6 +1152,7 @@ namespace MicroCode.Views
             }
             if (anthropic)
             {
+                turn.Stop = StopReasons.Normalize(DJ.Str(o, "stop_reason"));
                 var content = DJ.Arr(o, "content") ?? new System.Collections.ArrayList();
                 foreach (var item in content)
                 {
@@ -778,8 +1166,10 @@ namespace MicroCode.Views
             else
             {
                 var choices = DJ.Arr(o, "choices");
-                var msg = choices != null && choices.Count > 0 ? DJ.Child(choices[0] as Dictionary<string, object>, "message") : null;
+                var choice = choices != null && choices.Count > 0 ? choices[0] as Dictionary<string, object> : null;
+                var msg = choice != null ? DJ.Child(choice, "message") : null;
                 if (msg == null) throw new AIException(0, "The AI service returned an unexpected response: " + DJ.ErrorText(raw), "ai");
+                turn.Stop = StopReasons.Normalize(DJ.Str(choice, "finish_reason"));
                 turn.Text = DJ.Str(msg, "content") ?? "";
                 turn.Thinking = DJ.Str(msg, "reasoning_content") ?? "";
                 var tcs = DJ.Arr(msg, "tool_calls");
@@ -795,41 +1185,32 @@ namespace MicroCode.Views
             }
             if (turn.Thinking.Length > 0) Say(cb.OnThinking, turn.Thinking);
             if (turn.Text.Length > 0) Say(cb.OnText, turn.Text);
-            if (schemas != null && turn.Calls.Count == 0 && turn.Text.Contains("<tool_call>")) { turn.Calls = XmlCalls(turn.Text); turn.Xml = turn.Calls.Count > 0; }
+            bool textProtocol = xml || string.Equals(ep.Provider, "local", StringComparison.OrdinalIgnoreCase);
+            if (schemas != null && turn.Calls.Count == 0 && textProtocol) { turn.Calls = XmlCalls(turn.Text); turn.Xml = turn.Calls.Count > 0; }
             return turn;
         }
 
         static Dictionary<string, object> ParseArgs(string s)
         {
             try { return Js.Deserialize<Dictionary<string, object>>(string.IsNullOrWhiteSpace(s) ? "{}" : s) ?? new Dictionary<string, object>(); }
-            catch { return new Dictionary<string, object> { { "_raw", s } }; }
+            catch (ArgumentException) { return new Dictionary<string, object> { { "_raw", s } }; }
+            catch (InvalidOperationException) { return new Dictionary<string, object> { { "_raw", s } }; }
         }
 
-        // ── XML tool bridge (models without native function calling) ───────────
+        // ── text tool bridge (models without native function calling) ─────────
         static readonly HashSet<string> XmlBridge = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         static string XmlInstructions(List<Dictionary<string, object>> schemas)
         {
-            var sb = new StringBuilder("## Tools\nYou can call tools. To call one, write exactly one line per call in plain text (no code fences) and then STOP and wait for the result:\n<tool_call>{\"name\": \"tool_name\", \"arguments\": {...}}</tool_call>\nResults come back as <tool_response name=\"...\">…</tool_response>.\nAvailable tools:\n");
+            var sb = new StringBuilder("## Tools\nYou can call tools. To call one, write exactly one line per call in plain text (no code fences) and then STOP and wait for the result:\n<tool_call>{\"name\": \"tool_name\", \"arguments\": {...}}</tool_call>\nResults come back as <tool_response name=\"...\" status=\"ok|error\">…</tool_response>.\nAvailable tools:\n");
             foreach (var s in schemas) sb.Append("- " + s["name"] + ": " + s["description"] + " Parameters: " + Js.Serialize(((Dictionary<string, object>)s["parameters"])["properties"]) + "\n");
             return sb.ToString();
         }
 
         static List<Call> XmlCalls(string text)
         {
-            var list = new List<Call>();
-            foreach (Match m in Regex.Matches(text, @"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>"))
-            {
-                var o = DJ.Obj(m.Groups[1].Value);
-                if (o == null) continue;
-                object args; o.TryGetValue("arguments", out args);
-                var ad = args as Dictionary<string, object> ?? (args is string ? ParseArgs((string)args) : new Dictionary<string, object>());
-                list.Add(new Call { Id = "xml_" + list.Count, Name = DJ.Str(o, "name") ?? "", Args = ad });
-            }
-            return list;
+            return TextBridge.ParseCalls(text).Select(c => new Call { Id = c.Id, Name = c.Name, Args = ParseArgs(c.Arguments) }).ToList();
         }
-
-        static string XmlStrip(string text) { return Regex.Replace(text, @"<tool_call>[\s\S]*?</tool_call>", "").Trim(); }
 
         // ── labels (ToolResultRow.summaryHeadline / rowStyle) ──────────────────
         public static string Arg(Dictionary<string, object> a, string k)
@@ -849,6 +1230,7 @@ namespace MicroCode.Views
                 case "read_skill": return Arg(a, "name");
                 case "multi_file_read": return Arg(a, "paths");
                 case "find_symbol": return Arg(a, "symbol");
+                case "codebase_search": return Arg(a, "query");
                 case "web_fetch": return Arg(a, "url");
                 case "rename_file": return Arg(a, "old_path") + " → " + Arg(a, "new_path");
                 case "apply_patch": { var files = PatchTargets(Arg(a, "patch")); return files.Count == 0 ? "patch" : string.Join(", ", files); }
@@ -878,6 +1260,10 @@ namespace MicroCode.Views
                 case "multi_file_read": { int n = (s.Target ?? "").Split(',').Count(x => x.Trim().Length > 0); return "Analyzed " + n + " file" + (n == 1 ? "" : "s"); }
                 case "find_symbol": return "Searched symbol " + (s.Target ?? "");
                 case "git_status": return "Checked git status";
+                case "git_diff": return "Checked git diff";
+                case "git_log": return "Read git history";
+                case "get_diagnostics": return "Checked diagnostics in " + FileName(s);
+                case "codebase_search": { string q = s.Target ?? ""; return "Searched codebase " + (q.Length > 44 ? q.Substring(0, 44) : q); }
                 case "web_fetch": { Uri u; return "Fetched " + (Uri.TryCreate(s.Target ?? "", UriKind.Absolute, out u) ? u.Host : (s.Target ?? "")); }
                 case "create_directory": return "Created folder " + FileName(s);
                 case "rename_file": return "Renamed " + (s.Target ?? "");
@@ -1022,12 +1408,14 @@ namespace MicroCode.Views
                     }
                     step.Lines = Math.Max(0, to - from + 1);
                     step.Target = Arg(a, "path") + (from > 1 || to < lines.Length ? "#L" + from + "-" + to : "");
+                    FileFreshness.NoteObserved(f);
                     return sb.Length == 0 ? "(empty file)" : sb.ToString();
                 }
                 case "file_write":
                 {
                     string f = Resolve(Arg(a, "path"));
                     Guard(f);
+                    Fresh(f);
                     string content = Arg(a, "content");
                     string before = File.Exists(f) ? File.ReadAllText(f) : null;
                     Checkpoint(step, sessionId, f, before);
@@ -1035,6 +1423,7 @@ namespace MicroCode.Views
                     bool crlf = before != null && before.Contains("\r\n");
                     string toWrite = crlf ? content.Replace("\r\n", "\n").Replace("\n", "\r\n") : content;
                     File.WriteAllText(f, toWrite, new UTF8Encoding(false));
+                    FileFreshness.NoteObserved(f);
                     SaveAfter(step, sessionId, toWrite);
                     Diff(before ?? "", content, step);
                     Reload(f, content);
@@ -1045,6 +1434,7 @@ namespace MicroCode.Views
                     string f = Resolve(Arg(a, "path"));
                     Guard(f);
                     if (!File.Exists(f)) return "Error: file not found: " + Arg(a, "path") + ". Use file_write to create it.";
+                    Fresh(f);
                     string before = File.ReadAllText(f);
                     bool crlf = before.Contains("\r\n");
                     string text = before.Replace("\r\n", "\n");
@@ -1057,6 +1447,7 @@ namespace MicroCode.Views
                     string after = all ? text.Replace(oldS, newS) : ReplaceFirst(text, oldS, newS);
                     Checkpoint(step, sessionId, f, before);
                     File.WriteAllText(f, crlf ? after.Replace("\n", "\r\n") : after, new UTF8Encoding(false));
+                    FileFreshness.NoteObserved(f);
                     SaveAfter(step, sessionId, crlf ? after.Replace("\n", "\r\n") : after);
                     Diff(oldS, newS, step);
                     Reload(f, after);
@@ -1132,7 +1523,9 @@ namespace MicroCode.Views
                         string head = "\n═══ " + System.IO.Path.GetFileName(p.TrimEnd('/', '\\')) + " ═══\n";
                         try
                         {
-                            var lines = File.ReadAllText(Resolve(p)).Replace("\r\n", "\n").Split('\n');
+                            string full = Resolve(p);
+                            var lines = File.ReadAllText(full).Replace("\r\n", "\n").Split('\n');
+                            FileFreshness.NoteObserved(full);
                             string body = string.Join("\n", lines.Take(maxLines));
                             sb.Append(head).Append(body);
                             if (lines.Length > maxLines) sb.Append("\n... (" + (lines.Length - maxLines) + " more lines)");
@@ -1148,6 +1541,7 @@ namespace MicroCode.Views
                     string f = Resolve(Arg(a, "path"));
                     Guard(f);
                     if (!File.Exists(f)) return "Error: file not found: " + Arg(a, "path");
+                    Fresh(f);
                     var chunks = ParseEdits(a.ContainsKey("edits") ? a["edits"] : a.ContainsKey("replacement_chunks") ? a["replacement_chunks"] : null);
                     if (chunks == null) return "Error: edits must be a valid JSON array of " + (name == "patch_file" ? "{\"old\": ..., \"new\": ...}" : "chunk") + " objects";
                     if (chunks.Count == 0) return "Error: edits array cannot be empty";
@@ -1221,6 +1615,27 @@ namespace MicroCode.Views
                     return output.Trim().Length == 0 ? "Working tree clean (no changes)." : output;
                 }
                 case "web_fetch": return WebFetch(Arg(a, "url"), ct);
+                case "git_diff": case "git_log":
+                {
+                    string root = Resolve(".");
+                    string p = Arg(a, "path");
+                    string scope = p.Length > 0 ? " -- \"" + Resolve(p).Replace("\"", "") + "\"" : "";
+                    string gitArgs;
+                    if (name == "git_diff") gitArgs = "-c core.quotepath=off diff --no-color" + (Arg(a, "staged").ToLowerInvariant() == "true" ? " --cached" : "") + scope;
+                    else { int max = 20; int.TryParse(Arg(a, "max_count"), out max); max = Math.Max(1, Math.Min(200, max == 0 ? 20 : max)); gitArgs = "log --no-color --oneline --decorate -n " + max + scope; }
+                    int code; string output = RunGit(root, gitArgs, out code);
+                    if (code != 0) return "Error: " + (output.Length > 0 ? output : "git " + name.Substring(4) + " failed (exit " + code + ")");
+                    if (output.Trim().Length == 0) return name == "git_diff" ? "No changes." : "No commits.";
+                    return output.Length > 60000 ? output.Substring(0, 60000) + "\n… (truncated)" : output;
+                }
+                case "get_diagnostics":
+                {
+                    string f = Resolve(Arg(a, "path"));
+                    if (!File.Exists(f)) return "Error: file not found: " + Arg(a, "path");
+                    var diags = LspManager.Shared.GetDiagnostics(f);
+                    if (diags.Count == 0) return "No diagnostics reported for " + Arg(a, "path") + (LspManager.Shared.StatusSummary().Contains("Active LSP servers: 0") ? " (no Language Server is running for this file type)." : ".");
+                    return string.Join("\n", diags.Take(200).Select(d => Arg(a, "path") + ":" + (d.StartLine + 1) + ":" + (d.StartColumn + 1) + ": " + d.Severity + ": " + d.Message));
+                }
                 case "find_symbol":
                 {
                     string sym = Arg(a, "symbol"); if (sym.Length == 0) sym = Arg(a, "query"); if (sym.Length == 0) sym = Arg(a, "pattern");
@@ -1462,6 +1877,7 @@ namespace MicroCode.Views
             Checkpoint(step, sessionId, f, before);
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(f));
             File.WriteAllText(f, w, new UTF8Encoding(false));
+            FileFreshness.NoteObserved(f);
             SaveAfter(step, sessionId, w);
             Diff(before ?? "", afterLf, step);
             Reload(f, afterLf);
@@ -1568,7 +1984,7 @@ namespace MicroCode.Views
         /// <summary>Writes resolved patch plans (rel, full, before or null for a new file, after or null for a delete), one row per file.</summary>
         static void CommitPlans(List<Tuple<string, string, string, string>> plans, ToolStep step, string sessionId, List<string> updated, List<string> added, List<string> deleted)
         {
-            foreach (var p in plans) Guard(p.Item2);
+            foreach (var p in plans) { Guard(p.Item2); if (p.Item3 != null) Fresh(p.Item2); }
             for (int i = 0; i < plans.Count; i++)
             {
                 var p = plans[i];
@@ -1652,7 +2068,7 @@ namespace MicroCode.Views
         {
             string root = Resolve(".");
             var targets = PatchTargets(diff).Select(rel => Tuple.Create(rel, Resolve(rel))).ToList();
-            foreach (var t in targets) Guard(t.Item2);
+            foreach (var t in targets) { Guard(t.Item2); Fresh(t.Item2); }
             var before = targets.ToDictionary(t => t.Item2, t => File.Exists(t.Item2) ? File.ReadAllText(t.Item2) : null, StringComparer.OrdinalIgnoreCase);
             string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "microcode_patch_" + Guid.NewGuid().ToString("N") + ".diff");
             try
@@ -1793,6 +2209,13 @@ namespace MicroCode.Views
         }
 
         static string ReplaceFirst(string text, string oldS, string newS) { int i = text.IndexOf(oldS, StringComparison.Ordinal); return text.Substring(0, i) + newS + text.Substring(i + oldS.Length); }
+
+        /// <summary>File freshness guard: refuse an edit computed from a copy that changed on disk after the agent read it.</summary>
+        static void Fresh(string full)
+        {
+            string stale = FileFreshness.StaleReason(full);
+            if (stale != null) throw new Exception(stale);
+        }
 
         /// <summary>Scope Lock & Protected Files Guard.</summary>
         static void Guard(string full)

@@ -42,6 +42,8 @@ namespace MicroCode.Views
 
     public static class RulesEngine
     {
+        public const int MaxRuleFileChars = 8000;
+
         static readonly HashSet<string> NestedSkip = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".git", "node_modules", ".build", "target", "dist", "build", ".codetuner-build", "Pods", ".next", "venv", ".venv" };
 
         static string ReadText(string path)
@@ -136,6 +138,8 @@ namespace MicroCode.Views
                 Tuple.Create(Path.Combine(state, "agent.md"), "agent.md", "~/.microcode/workspaces/" + Path.GetFileName(state) + "/agent.md", "MicroCode Workspace Agent Instructions (~/.microcode)"),
                 Tuple.Create(Path.Combine(root, ".microcode", "rules.md"), ".microcode/rules.md", ".microcode/rules.md", "Repository MicroCode Rules"),
                 Tuple.Create(Path.Combine(root, ".microcode", "agent.md"), ".microcode/agent.md", ".microcode/agent.md", "Repository MicroCode Agent Instructions"),
+                Tuple.Create(Path.Combine(root, ".microcode", "project.md"), ".microcode/project.md", ".microcode/project.md", "Repository MicroCode Project Memory"),
+                Tuple.Create(Path.Combine(root, "MICROCODE.md"), "MICROCODE.md", "MICROCODE.md", "Workspace Root MICROCODE.md Instructions"),
                 Tuple.Create(Path.Combine(home, "rules.md"), "~/.microcode/rules.md", "~/.microcode/rules.md", "Global MicroCode User Rules")
             };
             foreach (var d in direct)
@@ -149,6 +153,9 @@ namespace MicroCode.Views
             }
             foreach (var dir in new[] { Tuple.Create(Path.Combine(state, "rules"), state), Tuple.Create(Path.Combine(root, ".microcode", "rules"), root), Tuple.Create(Path.Combine(home, "rules"), home) })
                 AddMdcDir(rules, dir.Item1, dir.Item2, "MICROCODE", seen);
+            // project instructions are read once and capped at 8,000 characters per file (ProjectMemoryService)
+            foreach (var r in rules)
+                if (r.Content != null && r.Content.Length > MaxRuleFileChars) r.Content = r.Content.Substring(0, MaxRuleFileChars) + "\n…[truncated at " + MaxRuleFileChars + " characters]";
             return rules;
         }
 
@@ -260,7 +267,8 @@ namespace MicroCode.Views
         public static string PromptSection(string ws, int maxTokens)
         {
             if (string.IsNullOrEmpty(ws)) return "";
-            var rules = ScanRules(ws).Where(r => r.RelativePath != ".microcode/rules.md").ToList();
+            // the agent prompt carries .microcode/rules.md and agent.md in sections of their own: never inject them twice
+            var rules = ScanRules(ws).Where(r => r.RelativePath != ".microcode/rules.md" && r.FileName != "agent.md" && r.FileName != ".microcode/agent.md").ToList();
             var active = new List<string>();
             var cf = AppState.Shared != null ? AppState.Shared.CurrentFile : null;
             if (cf != null && cf.Path != null)
