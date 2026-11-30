@@ -783,7 +783,8 @@ namespace MicroCode.Views
 
         public static Dictionary<string, object> DecodeLine(string line)
         {
-            string trimmed = (line ?? "").Trim();
+            // a peer whose stdin writer was created with a UTF-8 console encoding sends a BOM first: never let it hide a frame
+            string trimmed = (line ?? "").Trim().TrimStart('﻿').Trim();
             if (trimmed.Length == 0) return null;
             if (trimmed[0] == '{')
             {
