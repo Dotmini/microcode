@@ -63,6 +63,31 @@ namespace MicroCode.Views
             });
         }
 
+        public void ApplyRemoteOp(string fullPath, CollabTextOperation op, string previous, string resulting, Action<string> applied)
+        {
+            Ui(() =>
+            {
+                string after = null;
+                try
+                {
+                    var f = AppState.Shared.OpenFiles.FirstOrDefault(x => string.Equals(x.Path, fullPath, StringComparison.OrdinalIgnoreCase));
+                    if (f == null || f.ReadOnly) return;
+                    string current = (f.Content ?? "").Replace("\r\n", "\n");
+                    // keystrokes typed after the op was committed are transformed over it (client op first)
+                    var patch = CollabEditorPatch.Rebase(previous, current, op);
+                    after = patch.Apply(current);
+                    var area = EditorArea.Current;
+                    var ed = area != null ? area.EditorFor(f) : null;
+                    if (ed != null && !ed.ApplyOperation(patch)) ed.ReplaceText(after);
+                    f.Content = after; // the service wrote the same text to disk, so the dirty flag stays as it was
+                    CaptureContent(fullPath, after);
+                    AppState.Shared.Notify("content");
+                }
+                catch (CollabOTException) { after = resulting; ApplyRemoteContent(fullPath, resulting); }
+                finally { applied(after); }
+            });
+        }
+
         public void MountWorkspace(string root, string activeFileFullPath)
         {
             Ui(() =>

@@ -26,6 +26,34 @@ class TestIde : ICollabIde
     public string CurrentFilePath { get { lock (_l) return Current; } }
     public List<CollabOpenFile> OpenFiles() { lock (_l) return Open.Select(kv => new CollabOpenFile { FullPath = kv.Key, Name = Path.GetFileName(kv.Key), Language = Path.GetExtension(kv.Key).TrimStart('.'), Content = kv.Value }).ToList(); }
     public void ApplyRemoteContent(string full, string content) { lock (_l) { Applied.Add(full); if (Open.ContainsKey(full)) Open[full] = content; } }
+    // the editor half of an ot1 commit: patched at once (like the UI thread would, keystrokes typed meanwhile rebased), the
+    // completion reported asynchronously as the dispatcher does; HoldOps queues whole patches to simulate a busy UI thread
+    public bool HoldOps;
+    readonly List<Action> _held = new List<Action>();
+    public void ApplyRemoteOp(string full, CollabTextOperation op, string previous, string resulting, Action<string> applied)
+    {
+        Action run = () =>
+        {
+            string after = null;
+            lock (_l)
+            {
+                string cur;
+                if (Open.TryGetValue(full, out cur))
+                {
+                    cur = cur.Replace("\r\n", "\n");
+                    try { after = CollabEditorPatch.Rebase(previous, cur, op).Apply(cur); }
+                    catch (CollabOTException) { after = resulting; }
+                    Open[full] = after; Applied.Add(full);
+                }
+            }
+            string a = after;
+            System.Threading.Tasks.Task.Run(() => applied(a));
+        };
+        lock (_l) { if (HoldOps) { _held.Add(run); return; } }
+        run();
+    }
+    public int HeldOps { get { lock (_l) return _held.Count; } }
+    public void ReleaseOps() { List<Action> h; lock (_l) { h = _held.ToList(); _held.Clear(); HoldOps = false; } foreach (var a in h) a(); }
     public void MountWorkspace(string root, string active) { lock (_l) { MountedRoot = root; MountedActive = active; Workspace = root; } }
     public void OpenFile(string full, int line) { lock (_l) OpenedPath = full + ":" + line; }
     public void RefreshTree() { Interlocked.Increment(ref TreeRefreshes); }
@@ -69,14 +97,20 @@ static class CollabTests
     static bool Until(Func<bool> cond, int ms = 6000) { var end = DateTime.UtcNow.AddMilliseconds(ms); while (DateTime.UtcNow < end) { try { if (cond()) return true; } catch (IOException) { } Thread.Sleep(50); } return cond(); }
     static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     static readonly HttpClient Http = new HttpClient();
+    // no cookie jar: the shared client keeps the portal's mc_collab_code cookie, which is a valid credential by itself
+    static readonly HttpClient NoCookies = new HttpClient(new HttpClientHandler { UseCookies = false });
     static bool PortOpen(int port) { try { using (var c = new TcpClient()) { c.Connect("127.0.0.1", port); return true; } } catch (SocketException) { return false; } }
     static string Esc(string t) { return t == null ? "null" : t.Replace("\n", "\\n"); }
     static string ReadText(string p) { try { return File.ReadAllText(p).Replace("\r\n", "\n"); } catch (IOException) { return null; } }
+
+    /// <summary>The room credential the test's own HTTP calls present (as the web portal and peers do).</summary>
+    static string _roomCode;
 
     static Tuple<int, string, string> Get(string url, string cookie = null)
     {
         var req = new HttpRequestMessage(HttpMethod.Get, url);
         if (cookie != null) req.Headers.TryAddWithoutValidation("Cookie", cookie);
+        if (_roomCode != null && cookie == null) req.Headers.TryAddWithoutValidation("X-Collab-Code", _roomCode);
         var r = Http.SendAsync(req).Result;
         IEnumerable<string> sc; string setCookie = r.Headers.TryGetValues("Set-Cookie", out sc) ? string.Join(";", sc) : "";
         return Tuple.Create((int)r.StatusCode, r.Content.ReadAsStringAsync().Result, setCookie);
@@ -84,8 +118,19 @@ static class CollabTests
 
     static Tuple<int, Dictionary<string, object>> Post(string url, object body)
     {
-        var r = Http.PostAsync(url, new StringContent(Js.Serialize(body), Encoding.UTF8, "application/json")).Result;
+        var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(Js.Serialize(body), Encoding.UTF8, "application/json") };
+        if (_roomCode != null) req.Headers.TryAddWithoutValidation("X-Collab-Code", _roomCode);
+        var r = Http.SendAsync(req).Result;
         return Tuple.Create((int)r.StatusCode, Js.DeserializeObject(r.Content.ReadAsStringAsync().Result) as Dictionary<string, object>);
+    }
+
+    /// <summary>A raw request with exactly the given headers (no room code unless passed): status code only.</summary>
+    static int Status(HttpMethod m, string url, string body, params string[] headers)
+    {
+        var req = new HttpRequestMessage(m, url);
+        if (body != null) req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+        for (int i = 0; i + 1 < headers.Length; i += 2) req.Headers.TryAddWithoutValidation(headers[i], headers[i + 1]);
+        using (var r = NoCookies.SendAsync(req).Result) return (int)r.StatusCode;
     }
 
     static string RawUpgrade(int port, string code)
@@ -173,6 +218,20 @@ static class CollabTests
             }
             Check(rounds == 25 && attempts > 0, "server: ending a room while 10 peers connect, 25 times over, never crashes (" + attempts + " connections)");
 
+            // an online-only room listens on loopback (the relay forwards to 127.0.0.1); switching to LAN rebinds the same port
+            var lo = new CollabServer { OnRequest = r => CollabResponse.Json("{}"), OnUpgrade = r => null };
+            if (lo.Start(8700, 8760, IPAddress.Loopback))
+            {
+                string lan = null;
+                try { lan = Dns.GetHostAddresses(Dns.GetHostName()).Where(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a)).Select(a => a.ToString()).FirstOrDefault(); } catch (SocketException) { }
+                Func<string, bool> reach = ip => { try { using (var c = new TcpClient()) { var t = c.ConnectAsync(ip, lo.Port); return t.Wait(1500) && c.Connected; } } catch (AggregateException) { return false; } catch (SocketException) { return false; } };
+                Check(lo.BindAddress.Equals(IPAddress.Loopback) && reach("127.0.0.1") && (lan == null || !reach(lan)), "bind: an online-only room is reachable on loopback only" + (lan == null ? " (no LAN address on this runner)" : " (not on " + lan + ")"));
+                bool moved = lo.Rebind(IPAddress.Any);
+                Check(moved && lo.BindAddress.Equals(IPAddress.Any) && reach("127.0.0.1") && (lan == null || reach(lan)), "bind: switching the room to LAN rebinds the same port on all interfaces");
+                lo.Stop();
+            }
+            else Check(false, "bind: could not start a loopback test server");
+
             // ── host workspace ──
             string ws = Path.Combine(root, "TeamApp");
             W(Path.Combine(ws, "a.txt"), "line1\nline2\nline3\nline4\nline5\n");
@@ -192,6 +251,7 @@ static class CollabTests
             Check(session != null && host.Server.IsRunning && host.Server.Port >= 8490 && host.Server.Port <= 8515, "host: session starts on a port in 8490-8515 (" + (host.Server.IsRunning ? host.Server.Port.ToString() : "none") + ")");
             if (session == null) return Finish(root);
             string code = session.ShareCode;
+            _roomCode = code;
             Check(code.Length == 6 && code.All(ch => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".IndexOf(ch) >= 0), "host: 6-character room code from the unambiguous alphabet (" + code + ")");
             var rels = host.SharedFiles.Select(f => f.RelativePath).ToList();
             Check(rels.Contains("a.txt") && rels.Contains("src/main.py") && rels.Contains("notes.md"), "host: workspace files are indexed with / paths");
@@ -215,7 +275,28 @@ static class CollabTests
             Check((int)nf.StatusCode == 404, "http: unknown path is 404");
             var opt = Http.SendAsync(new HttpRequestMessage(HttpMethod.Options, baseUrl + "/api/collab/sync")).Result;
             IEnumerable<string> acao;
-            Check((int)opt.StatusCode == 204 && opt.Headers.TryGetValues("Access-Control-Allow-Origin", out acao), "http: CORS preflight answers 204 with Allow-Origin");
+            Check((int)opt.StatusCode == 204 && !opt.Headers.TryGetValues("Access-Control-Allow-Origin", out acao), "http: preflight answers 204 without any Access-Control-Allow-Origin (no wildcard CORS)");
+            var plain = Http.SendAsync(new HttpRequestMessage(HttpMethod.Get, baseUrl + "/")).Result;
+            Check(!plain.Headers.Contains("Access-Control-Allow-Origin"), "http: responses carry no Access-Control-Allow-Origin");
+
+            // ── room credential on every route (a Mac host requires the same) ──
+            Check(Status(HttpMethod.Get, baseUrl + "/api/collab/workspace-bundle", null) == 403, "credential: workspace-bundle without the room code is 403");
+            Check(Status(HttpMethod.Get, baseUrl + "/api/collab/file?path=notes.md", null, "X-Collab-Code", "WRONG1") == 403, "credential: a wrong X-Collab-Code is 403");
+            Check(Status(HttpMethod.Get, baseUrl + "/api/collab/file?path=notes.md", null, "X-Collab-Code", code.ToLowerInvariant()) == 200, "credential: X-Collab-Code (any case) is accepted");
+            Check(Status(HttpMethod.Get, baseUrl + "/api/collab/file?path=notes.md&code=" + code, null) == 200, "credential: ?code= is accepted");
+            Check(Status(HttpMethod.Get, baseUrl + "/api/collab/sync", null, "Cookie", "mc_collab_code=" + code) == 200, "credential: the portal's mc_collab_code cookie is accepted");
+            Check(Status(HttpMethod.Post, baseUrl + "/api/collab/edit", "{\"path\":\"notes.md\",\"content\":\"pwned\"}") == 403 && ReadText(Path.Combine(ws, "notes.md")) == "# notes\n", "credential: an edit without the code is refused and the file is untouched");
+            Check(Status(HttpMethod.Post, baseUrl + "/api/collab/fs-event", "{\"op\":\"delete\",\"path\":\"notes.md\"}") == 403 && File.Exists(Path.Combine(ws, "notes.md")), "credential: an fs-event without the code is refused");
+            Check(Status(HttpMethod.Post, baseUrl + "/api/collab/join", "{\"userId\":\"nocode\"}") == 403 && !host.Participants.Any(p => p.UserId == "nocode"), "credential: join with an empty code is refused (it used to be let in)");
+            Check(Status(HttpMethod.Get, baseUrl + "/api/collab/ops?path=notes.md&since=0", null) == 403 && Status(HttpMethod.Post, baseUrl + "/api/collab/op", "{}") == 403 && Status(HttpMethod.Post, baseUrl + "/api/collab/chat", "{\"message\":\"x\"}") == 403, "credential: op / ops / chat without the code are 403");
+            Check(RawUpgrade(port, "").Contains("403"), "websocket: an upgrade without any code is refused with 403");
+            // cross-site pages may not drive the room even with a stolen-by-guess code; same-origin and loopback pages may
+            Check(Status(HttpMethod.Get, baseUrl + "/api/collab/sync", null, "X-Collab-Code", code, "Origin", "https://evil.example") == 403, "origin: a cross-site Origin is refused");
+            Check(Status(HttpMethod.Get, baseUrl + "/api/collab/sync", null, "X-Collab-Code", code, "Origin", baseUrl) == 200, "origin: the portal's own Origin is accepted");
+            Check(host.Server.BindAddress != null && host.Server.BindAddress.Equals(IPAddress.Any), "bind: a LAN room listens on all interfaces");
+            var roomReq = CollabService.RoomRequest(HttpMethod.Get, baseUrl + "/api/collab/sync", " abc234 ", null);
+            IEnumerable<string> hv;
+            Check(roomReq.Headers.TryGetValues("X-Collab-Code", out hv) && hv.First() == "ABC234", "peer: RoomRequest sends X-Collab-Code (trimmed, upper-cased)");
 
             var bad = Post(baseUrl + "/api/collab/join", new Dictionary<string, object> { { "code", "AAAAAA" }, { "userId", "x" } });
             Check(bad.Item1 == 403 && (string)bad.Item2["error"] == "Invalid room code", "join: a wrong room code is refused with 403");
@@ -404,7 +485,7 @@ static class CollabTests
             var cookies = rr != null && rr.ContainsKey("set_cookies") ? ((object[])rr["set_cookies"]).Cast<string>().ToList() : new List<string>();
             Check(rr != null && (string)rr["type"] == "http_response" && (string)rr["id"] == "r1" && Convert.ToInt32(rr["status"]) == 200 && cookies.Any(c => c.StartsWith("mc_collab_code=" + code)), "relay: a relayed GET is answered with status, Set-Cookie list and body");
             Check(rr != null && Encoding.UTF8.GetString(Convert.FromBase64String((string)rr["body_b64"])).Contains("MicroCode Collaboration"), "relay: the body is the portal, base64");
-            var post = new Dictionary<string, object> { { "id", "r2" }, { "method", "POST" }, { "target", "/api/collab/chat" }, { "headers", new Dictionary<string, object> { { "Content-Type", "application/json" } } }, { "body_b64", Convert.ToBase64String(Encoding.UTF8.GetBytes(Js.Serialize(new Dictionary<string, object> { { "userId", "web-111" }, { "displayName", "Browser Bo" }, { "message", "via relay" } }))) } };
+            var post = new Dictionary<string, object> { { "id", "r2" }, { "method", "POST" }, { "target", "/api/collab/chat" }, { "headers", new Dictionary<string, object> { { "Content-Type", "application/json" }, { "X-Collab-Code", code } } }, { "body_b64", Convert.ToBase64String(Encoding.UTF8.GetBytes(Js.Serialize(new Dictionary<string, object> { { "userId", "web-111" }, { "displayName", "Browser Bo" }, { "message", "via relay" } }))) } };
             var rp = Js.DeserializeObject(host.RelayResponseFor(post, port).Result) as Dictionary<string, object>;
             Check(Convert.ToInt32(rp["status"]) == 200 && Until(() => host.Chat.Any(c => c.Message == "via relay")), "relay: a relayed POST with a body reaches the host");
             var l = new TcpListener(IPAddress.Loopback, 0); l.Start(); int dead = ((IPEndPoint)l.LocalEndpoint).Port; l.Stop();
@@ -498,7 +579,9 @@ static class CollabTests
         Post(baseUrl + "/api/collab/task", new Dictionary<string, object> { { "action", "claim" }, { "taskId", web.Id }, { "author", "Browser Bo" } });
         var claimed = host.Tasks.Tasks.First(t => t.Id == web.Id);
         Check(claimed.Owner == "Browser Bo" && claimed.Status == TeamTaskStatus.Active && claimed.Decisions.Any(d => d.Text == "Handed off to Browser Bo." && d.Author == "Hana (host)"), "task route claim: hands off to the author and sets In progress (Mac semantics)");
-        var bad = Http.PostAsync(baseUrl + "/api/collab/task", new StringContent("{not json", Encoding.UTF8, "application/json")).Result;
+        var badReq = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/api/collab/task") { Content = new StringContent("{not json", Encoding.UTF8, "application/json") };
+        badReq.Headers.TryAddWithoutValidation("X-Collab-Code", _roomCode);
+        var bad = Http.SendAsync(badReq).Result;
         Check((int)bad.StatusCode == 200 && bad.Content.ReadAsStringAsync().Result.Contains("teamTasksJSON"), "task route: bad JSON still answers 200 with the room state");
         Check(Until(() => peer.Tasks.Tasks.Any(t => t.Id == web.Id && t.Owner == "Browser Bo"), Live), "task route: the result reaches the peer");
 

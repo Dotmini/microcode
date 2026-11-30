@@ -1,6 +1,8 @@
 // The collaboration host's embedded HTTP/1.1 + RFC 6455 WebSocket server (the Mac uses NWListener): plain TcpListener on
 // the dedicated port range 8490-8515, one thread per connection, Connection: close for HTTP and a long-lived thread per
 // WebSocket. No http.sys URL reservation is needed, so a normal user account can host LAN sessions.
+// Security: no CORS headers (the portal is same-origin), cross-site Origins are refused (OriginAllowed), and the service
+// requires the room credential on every room route. A LAN room listens on all interfaces; an online-only room on loopback.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -89,21 +91,67 @@ namespace MicroCode.Views
 
         public List<CollabWsClient> Clients { get { lock (_clients) return _clients.Where(c => !c.Closed).ToList(); } }
 
-        /// <summary>Binds the first free port in 8490-8515 (exclusively, on all interfaces so LAN teammates reach it).</summary>
-        public bool Start(int firstPort = FirstPort, int lastPort = LastPort)
+        /// <summary>Extra Origin a browser may legitimately send (the public tunnel's host); loopback and same-host origins are
+        /// always allowed.</summary>
+        public Func<string> PublicHost;
+
+        /// <summary>Where the listener is bound: IPAddress.Any for a LAN room, IPAddress.Loopback for an online-only room.</summary>
+        public IPAddress BindAddress { get; private set; }
+
+        /// <summary>Binds the first free port in 8490-8515 exclusively — on all interfaces so LAN teammates reach it, or on loopback
+        /// only when the room is shared through the online relay alone.</summary>
+        public bool Start(int firstPort = FirstPort, int lastPort = LastPort, IPAddress bind = null)
         {
             Stop();
+            bind = bind ?? IPAddress.Any;
             for (int port = firstPort; port <= lastPort; port++)
             {
-                var l = new TcpListener(IPAddress.Any, port) { ExclusiveAddressUse = true };
+                var l = new TcpListener(bind, port) { ExclusiveAddressUse = true };
                 try { l.Start(); }
                 catch (SocketException) { continue; }
-                _listener = l; Port = port; _running = true;
+                _listener = l; Port = port; _running = true; BindAddress = bind;
                 var t = new Thread(AcceptLoop) { IsBackground = true, Name = "collab-accept" };
                 t.Start();
                 return true;
             }
             return false;
+        }
+
+        /// <summary>Moves the listener to another interface on the same port (LAN ⇄ online-only) without dropping the connected
+        /// teammates. False when the port could not be bound there (the old listener is restored).</summary>
+        public bool Rebind(IPAddress bind)
+        {
+            if (!_running || bind == null || bind.Equals(BindAddress)) return _running;
+            var old = _listener;
+            try { if (old != null) old.Stop(); } catch (SocketException) { }
+            var l = new TcpListener(bind, Port) { ExclusiveAddressUse = true };
+            try { l.Start(); }
+            catch (SocketException)
+            {
+                l = new TcpListener(BindAddress, Port) { ExclusiveAddressUse = true };
+                try { l.Start(); } catch (SocketException) { _running = false; _listener = null; return false; }
+                _listener = l;
+                new Thread(AcceptLoop) { IsBackground = true, Name = "collab-accept" }.Start();
+                return false;
+            }
+            _listener = l; BindAddress = bind;
+            new Thread(AcceptLoop) { IsBackground = true, Name = "collab-accept" }.Start();
+            return true;
+        }
+
+        /// <summary>A browser's Origin must be this host (same Host header), loopback, the public tunnel, or the Dotmini relay
+        /// (for relayed requests). Requests without an Origin (MicroCode peers, curl) pass; they still need the room code.</summary>
+        public bool OriginAllowed(CollabRequest r)
+        {
+            string origin = r.Header("Origin");
+            if (string.IsNullOrEmpty(origin)) return true;
+            if (MicroCode.Core.LocalServerTrust.IsSameOrLoopbackOrigin(origin, r.Header("Host"))) return true;
+            Uri u;
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out u)) return false;
+            string host = u.Host.ToLowerInvariant();
+            if (r.Header("X-Dotmini-Relay") != null && u.Scheme == "https" && (host == "dotmini.net" || host.EndsWith(".dotmini.net"))) return true;
+            string pub = PublicHost != null ? PublicHost() : null;
+            return !string.IsNullOrEmpty(pub) && string.Equals(pub, u.Host, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>Every accepted connection, upgraded or not, of the current generation: Stop must close the ones that are
@@ -138,8 +186,9 @@ namespace MicroCode.Views
         void AcceptLoop()
         {
             var l = _listener;
+            if (l == null) return;
             int gen; lock (_clients) gen = _generation;
-            while (_running && l != null)
+            while (_running && l != null && l == _listener)
             {
                 TcpClient tcp;
                 try { tcp = l.AcceptTcpClient(); }
@@ -178,6 +227,7 @@ namespace MicroCode.Views
                 var req = ReadRequest(s);
                 if (req == null) return;
                 if (req.Method == "OPTIONS") { Write(s, new CollabResponse { Status = "204 No Content", ContentType = "text/plain" }); return; }
+                if (!OriginAllowed(req)) { Write(s, CollabResponse.Text("403 Forbidden", "application/json", "{\"error\":\"Origin not allowed\"}")); return; }
                 string upgrade = req.Header("Upgrade"), key = req.Header("Sec-WebSocket-Key");
                 if (req.Method == "GET" && upgrade != null && upgrade.IndexOf("websocket", StringComparison.OrdinalIgnoreCase) >= 0 && key != null)
                 {
@@ -221,8 +271,9 @@ namespace MicroCode.Views
                 {
                     if (pair.Length == 0) continue;
                     int e = pair.IndexOf('=');
-                    string k = Uri.UnescapeDataString((e >= 0 ? pair.Substring(0, e) : pair).Replace('+', ' '));
-                    string v = e >= 0 ? Uri.UnescapeDataString(pair.Substring(e + 1).Replace('+', ' ')) : "";
+                    // like URLComponents: percent-decoding only, '+' stays '+' (Mac peers send file names like a+b.txt unescaped)
+                    string k = Uri.UnescapeDataString(e >= 0 ? pair.Substring(0, e) : pair);
+                    string v = e >= 0 ? Uri.UnescapeDataString(pair.Substring(e + 1)) : "";
                     if (!req.Query.ContainsKey(k)) req.Query[k] = v;
                 }
             int len = 0; string cl = req.Header("Content-Length");
@@ -235,14 +286,15 @@ namespace MicroCode.Views
             return req;
         }
 
-        /// <summary>sendHTTPResponse: CORS open, no-store, Connection: close.</summary>
+        /// <summary>sendHTTPResponse: no CORS (the web portal is same-origin; a wildcard let any web page call the API), no-store,
+        /// Connection: close.</summary>
         static void Write(NetworkStream s, CollabResponse r)
         {
             var sb = new StringBuilder();
             sb.Append("HTTP/1.1 ").Append(r.Status).Append("\r\n");
             sb.Append("Content-Type: ").Append(r.ContentType).Append("\r\n");
             sb.Append("Content-Length: ").Append(r.Body.Length).Append("\r\n");
-            sb.Append("Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\n");
+            sb.Append("Cache-Control: no-store\r\n");
             foreach (var kv in r.Extra) sb.Append(kv.Key).Append(": ").Append(kv.Value).Append("\r\n");
             sb.Append("Connection: close\r\n\r\n");
             var head = Encoding.UTF8.GetBytes(sb.ToString());

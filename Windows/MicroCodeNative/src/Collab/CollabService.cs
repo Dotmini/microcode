@@ -93,6 +93,10 @@ namespace MicroCode.Views
         string CurrentFilePath { get; }
         /// <summary>A remote edit landed: refresh the open buffer of this file (if open) without marking it unsaved.</summary>
         void ApplyRemoteContent(string fullPath, string content);
+        /// <summary>collabApplyRemoteOperation: patch a committed ot1 operation (base = previous, result = resulting) into the open
+        /// editor in place, mapping the caret through it. Keystrokes typed after the commit are kept (transformed over op).
+        /// Call applied(editorTextAfter) exactly once, on any thread — null when the file is not open.</summary>
+        void ApplyRemoteOp(string fullPath, CollabTextOperation op, string previous, string resulting, Action<string> applied);
         /// <summary>Peer joined: open the mirrored workspace and the host's active file.</summary>
         void MountWorkspace(string root, string activeFileFullPath);
         void OpenFile(string fullPath, int line);
@@ -202,6 +206,23 @@ namespace MicroCode.Views
         // transport
         public readonly CollabServer Server = new CollabServer();
         static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+
+        /// <summary>The room code being joined (before Session exists), so the first requests carry the credential too.</summary>
+        string _joiningCode;
+        /// <summary>The room credential for peer → host calls: the joined room's code (or the one being joined).</summary>
+        string RoomCode { get { var s = Session; string c = s != null && !s.IsHostingLocally ? s.ShareCode : _joiningCode; return (c ?? "").Trim().ToUpperInvariant(); } }
+
+        /// <summary>A request to the room's host carrying the room credential (X-Collab-Code), which a Mac host — and this host —
+        /// require on every /api/collab/* route.</summary>
+        public static HttpRequestMessage RoomRequest(HttpMethod method, string url, string code, HttpContent content)
+        {
+            var req = new HttpRequestMessage(method, url) { Content = content };
+            string c = (code ?? "").Trim().ToUpperInvariant();
+            if (c.Length > 0) req.Headers.TryAddWithoutValidation("X-Collab-Code", c);
+            return req;
+        }
+        Task<HttpResponseMessage> RoomPost(string url, HttpContent content, CancellationToken ct) { return Http.SendAsync(RoomRequest(HttpMethod.Post, url, RoomCode, content), ct); }
+        Task<HttpResponseMessage> RoomGet(string url, CancellationToken ct) { return Http.SendAsync(RoomRequest(HttpMethod.Get, url, RoomCode, null), ct); }
         ClientWebSocket _peerWs;
         CancellationTokenSource _peerCts;
         readonly SemaphoreSlim _peerSend = new SemaphoreSlim(1, 1);
@@ -284,7 +305,7 @@ namespace MicroCode.Views
                     {
                         var body = new Dictionary<string, object> { { "userId", LocalUserId }, { "displayName", LocalDisplayName }, { "role", LocalRole }, { "color", LocalColor }, { "teamTasksJSON", nextJson } };
                         using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
-                        using (var resp = await Http.PostAsync(ep + "/api/collab/sync", new StringContent(Json(body), Encoding.UTF8, "application/json"), cts.Token))
+                        using (var resp = await RoomPost(ep + "/api/collab/sync", new StringContent(Json(body), Encoding.UTF8, "application/json"), cts.Token))
                             Trace("tasks pushed " + (int)resp.StatusCode);
                     }
                     catch (Exception ex) { if (!(ex is HttpRequestException || ex is TaskCanceledException)) throw; Trace("tasks push failed: " + ex.Message); }
@@ -504,9 +525,103 @@ namespace MicroCode.Views
             string full = FullPathOf(rel);
             if (full == null) return;
             _lastSynced[rel] = content;
+            _liveAtSync[rel] = content;
             _applyingRemote = true;
             try { _ide.ApplyRemoteContent(full, content); }
             finally { _applyingRemote = false; }
+        }
+
+        // ── editor bridge (restored from windows/native-port 03a9518) ──
+        // A remote op is patched on the UI thread after it was committed here, so keystrokes typed in between are transformed on
+        // the UI side, and local notifications are held back while a patch is pending (EditorApplied re-sends them): a debounced
+        // push computed from text that does not have the remote op yet would otherwise undo it.
+
+        readonly Dictionary<string, int> _editorPending = new Dictionary<string, int>(StringComparer.Ordinal);
+        /// <summary>The editor's text when the room last heard from it (a local notify, a remote patch, a full reload). Only text
+        /// that changed since then is "unsent keystrokes": an editor snapshot older than the last notify (the agent wrote the
+        /// file, the buffer has not caught up) must never be flushed back over newer room text.</summary>
+        readonly Dictionary<string, string> _liveAtSync = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        bool HasUnsentKeystrokes(string rel, string live)
+        {
+            string seen;
+            return live != null && !(_liveAtSync.TryGetValue(rel, out seen) && seen == live);
+        }
+
+        int EditorPending(string rel) { int n; return _editorPending.TryGetValue(rel, out n) ? n : 0; }
+
+        /// <summary>For tests: remote patches still on their way to the editor.</summary>
+        public int PendingEditorPatches(string path) { lock (_gate) return EditorPending(NormalizeRelativePath(path)); }
+
+        /// <summary>The open editor's text, unsent keystrokes included (the bridge captures every keystroke immediately).</summary>
+        string EditorLiveText(string rel)
+        {
+            string full = FullPathOf(rel);
+            if (full == null) return null;
+            var f = _ide.OpenFiles().FirstOrDefault(o => string.Equals(o.FullPath, full, StringComparison.OrdinalIgnoreCase));
+            return f != null && f.Content != null ? f.Content.Replace("\r\n", "\n") : null;
+        }
+
+        /// <summary>applyCommittedOperationToLocalEditor: patch the open editor with op (base = previous).</summary>
+        void PushOpToEditor(string rel, CollabTextOperation op, string previous, string resulting)
+        {
+            string full = FullPathOf(rel);
+            _lastSynced[rel] = resulting;
+            if (full == null || !_ide.OpenFiles().Any(o => string.Equals(o.FullPath, full, StringComparison.OrdinalIgnoreCase))) return;
+            if (EditorPending(rel) == 0)
+            {
+                // nothing typed since the last sync, yet the editor does not hold the room's previous text: it is just behind
+                // (e.g. the agent's write has not reached the buffer). Bring it to the result instead of treating the lag as
+                // local edits to keep.
+                string live = EditorLiveText(rel);
+                if (live != null && live != previous && !HasUnsentKeystrokes(rel, live)) { op = CollabTextOperation.FromDiff(live, resulting); previous = live; }
+            }
+            _editorPending[rel] = EditorPending(rel) + 1;
+            _ide.ApplyRemoteOp(full, op, previous, resulting, text => EditorApplied(rel, text));
+        }
+
+        /// <summary>The editor finished patching an op. Keystrokes typed meanwhile were transformed by the editor; once nothing is
+        /// pending they go to the room like any local edit.</summary>
+        void EditorApplied(string rel, string editorText)
+        {
+            bool resend = false;
+            lock (_gate)
+            {
+                int n = EditorPending(rel) - 1;
+                if (n <= 0) _editorPending.Remove(rel); else _editorPending[rel] = n;
+                if (editorText != null) _liveAtSync[rel] = editorText.Replace("\r\n", "\n");
+                if (n <= 0 && editorText != null && Session != null)
+                {
+                    string known;
+                    if (Session.IsHostingLocally) known = HostOTDocument(rel).Content;
+                    else { PeerOTFileState st; known = _peerOT.TryGetValue(rel, out st) ? st.Shadow : null; if (known == null) _contents.TryGetValue(rel, out known); }
+                    resend = known != null && known != editorText.Replace("\r\n", "\n");
+                }
+            }
+            string full = FullPathOf(rel);
+            if (resend && full != null) NotifyLocalFileEdited(full, editorText);
+        }
+
+        /// <summary>hostFlushLiveEditor: keystrokes the host typed but the debounced notify has not sent yet are committed first,
+        /// so a remote op is transformed over them instead of landing on (and overwriting) unsent local text.</summary>
+        void HostFlushLiveEditor(string rel)
+        {
+            if (Session == null || !Session.IsHostingLocally || EditorPending(rel) > 0) return;
+            string live = EditorLiveText(rel);
+            if (!HasUnsentKeystrokes(rel, live) || live == HostOTDocument(rel).Content) return;
+            HostCommitContent(rel, live, LocalUserId, LocalDisplayName, LocalColor, false, false, false, false);
+            _lastSynced[rel] = live; _liveAtSync[rel] = live;
+        }
+
+        /// <summary>peer side of the same: unsent keystrokes become a local op before a remote op is applied.</summary>
+        void PeerFlushLiveEditor(string rel)
+        {
+            if (EditorPending(rel) > 0) return;
+            string live = EditorLiveText(rel);
+            PeerOTFileState st;
+            string known = _peerOT.TryGetValue(rel, out st) ? st.Shadow : null;
+            if (known == null) _contents.TryGetValue(rel, out known);
+            if (HasUnsentKeystrokes(rel, live) && known != null && live != known) { _lastSynced[rel] = live; _liveAtSync[rel] = live; PeerSubmitLocalContent(rel, live); }
         }
 
         void RecordActivity(string actor, string color, string action, string target)
@@ -650,13 +765,17 @@ namespace MicroCode.Views
             {
                 SharedRoot = ws != null ? Path.GetFullPath(ws).TrimEnd(Path.DirectorySeparatorChar) : null;
                 Server.OnRequest = HandleHttp;
-                Server.OnUpgrade = r => r.Path == "/ws/collab" && Session != null && QueryCode(r).Length > 0 && QueryCode(r) != Session.ShareCode ? CollabResponse.Text("403 Forbidden", "text/plain", "Invalid code") : (r.Path == "/ws/collab" ? null : CollabResponse.Text("404 Not Found", "application/json", "{\"error\":\"Not found\"}"));
+                // the WebSocket needs the room credential too (previously an upgrade without ?code= was let in)
+                Server.OnUpgrade = r => r.Path != "/ws/collab" ? CollabResponse.Text("404 Not Found", "application/json", "{\"error\":\"Not found\"}")
+                    : !HasRoomCredential(r) ? CollabResponse.Text("403 Forbidden", "text/plain", "Invalid code") : null;
+                Server.PublicHost = () => { Uri pu; return !string.IsNullOrEmpty(PublicTunnelUrl) && Uri.TryCreate(PublicTunnelUrl, UriKind.Absolute, out pu) ? pu.Host : null; };
                 Server.OnWsOpen = c => c.SendText(Json(new Dictionary<string, object> { { "type", "welcome" }, { "shareCode", Session != null ? Session.ShareCode : "" }, { "workspaceName", Session != null ? Session.WorkspaceName : "Workspace" }, { "protocol", OTCapability }, { "caps", new[] { OTCapability } }, { "participants", WithGate(SerializeParticipants) } }));
                 Server.OnWsText = HandleHostWsText;
-                if (!Server.Start()) { Status = CollabStatus.Error; StatusError = "No free port in 8490-8515"; Fire(); return null; }
+                // a LAN room listens on every interface; a room shared only through the online relay stays on loopback
+                if (!Server.Start(CollabServer.FirstPort, CollabServer.LastPort, OnlineMode ? IPAddress.Loopback : IPAddress.Any)) { Status = CollabStatus.Error; StatusError = "No free port in 8490-8515"; Fire(); return null; }
                 Session = new CollabSession { Id = code, ShareCode = code, ProjectId = wsName, WorkspaceName = wsName, WorkspaceLang = DetectWorkspaceLang(ws), HostUserId = LocalUserId, HostDisplayName = LocalDisplayName, IsHostingLocally = true, RemoteEndpoint = "http://" + SelectedLanAddress + ":" + Server.Port };
                 _participants = new List<CollabParticipant>();
-                _otDocs.Clear(); _peerOT.Clear(); _peerResyncQueue.Clear(); _lastEditActivityAt.Clear(); _hostSupportsOT = false;
+                _otDocs.Clear(); _peerOT.Clear(); _peerResyncQueue.Clear(); _lastEditActivityAt.Clear(); _editorPending.Clear(); _liveAtSync.Clear(); _hostSupportsOT = false;
                 UpsertSelf(); EnsureAITeammate();
                 _chat.Clear(); _activity.Clear();
                 Status = CollabStatus.Connected; StatusError = null; IsWebSocketRealtimeActive = true;
@@ -672,6 +791,25 @@ namespace MicroCode.Views
         T WithGate<T>(Func<T> f) { lock (_gate) return f(); }
 
         static string QueryCode(CollabRequest r) { string c; return r.Query.TryGetValue("code", out c) ? (c ?? "").Trim().ToUpperInvariant() : ""; }
+
+        static string CookieCode(CollabRequest r)
+        {
+            string raw = r.Header("Cookie");
+            if (raw != null) foreach (var pair in raw.Split(';')) { var kv = pair.Trim().Split('='); if (kv.Length >= 2 && kv[0] == "mc_collab_code") return kv[1].Trim().ToUpperInvariant(); }
+            return "";
+        }
+
+        /// <summary>The room credential: query code, X-Collab-Code header, or the portal's mc_collab_code cookie (constant-time).
+        /// Same sources as the Mac host.</summary>
+        bool HasRoomCredential(CollabRequest r)
+        {
+            var s = Session;
+            if (s == null || string.IsNullOrEmpty(s.ShareCode)) return false;
+            string expected = s.ShareCode.Trim().ToUpperInvariant();
+            foreach (var given in new[] { QueryCode(r), (r.Header("X-Collab-Code") ?? "").Trim().ToUpperInvariant(), CookieCode(r) })
+                if (LocalServerTrust.ConstantTimeEquals(given, expected)) return true;
+            return false;
+        }
 
         static string DetectWorkspaceLang(string ws)
         {
@@ -888,18 +1026,23 @@ namespace MicroCode.Views
 
         internal CollabOTServerDocument.Commit HostCommitContent(string rel, string content, string authorId, string authorName, string authorColor, bool writeToDisk, bool updateEditor, bool legacyEchoToAuthor, bool recordEditActivity)
         {
+            // someone else's full text (legacy client, AI teammate, a peer's save): the host's unsent keystrokes go in first
+            if (authorId != LocalUserId) HostFlushLiveEditor(rel);
             var doc = HostOTDocument(rel);
+            string previous = doc.Content;
             var commit = doc.ReplaceContent(content, authorId);
             if (commit == null) return null;
-            HostPublishCommit(rel, commit, authorName, authorColor, writeToDisk, updateEditor, legacyEchoToAuthor, recordEditActivity);
+            HostPublishCommit(rel, commit, previous, authorName, authorColor, writeToDisk, updateEditor, legacyEchoToAuthor, recordEditActivity);
             return commit;
         }
 
         HostOpOutcome HostReceiveOperation(string rel, CollabTextOperation op, int baseRevision, string authorId, string authorName, string authorColor, string opId)
         {
             if (op.TargetLength > 8000000) return new HostOpOutcome { Status = HostOpStatus.Rejected, Reason = "too_large" };
+            HostFlushLiveEditor(rel);
             var doc = HostOTDocument(rel);
             int prevRev = doc.Revision;
+            string previous = doc.Content;
             CollabOTServerDocument.Commit commit;
             try
             {
@@ -913,11 +1056,11 @@ namespace MicroCode.Views
             {
                 return new HostOpOutcome { Status = HostOpStatus.Duplicate, Commit = commit };
             }
-            HostPublishCommit(rel, commit, authorName, authorColor, true, true, false, true);
+            HostPublishCommit(rel, commit, previous, authorName, authorColor, true, true, false, true);
             return new HostOpOutcome { Status = HostOpStatus.Committed, Commit = commit };
         }
 
-        void HostPublishCommit(string rel, CollabOTServerDocument.Commit commit, string authorName, string authorColor, bool writeToDisk, bool updateEditor, bool legacyEchoToAuthor, bool recordEditActivity)
+        void HostPublishCommit(string rel, CollabOTServerDocument.Commit commit, string previous, string authorName, string authorColor, bool writeToDisk, bool updateEditor, bool legacyEchoToAuthor, bool recordEditActivity)
         {
             CollabOTServerDocument doc;
             if (!_otDocs.TryGetValue(rel, out doc)) return;
@@ -926,7 +1069,8 @@ namespace MicroCode.Views
             _revisions[rel] = commit.Revision;
             RecordSnapshot(rel, commit.Revision, content);
             if (writeToDisk) WriteRelative(rel, content);
-            if (updateEditor) PushToEditor(rel, content);
+            // patched in place (caret mapped, unsent keystrokes kept) instead of replacing the whole buffer
+            if (updateEditor) PushOpToEditor(rel, commit.Operation, previous, content);
             else _lastSynced[rel] = content;
 
             string opJson = Json(HostOTCommitPayload(rel, commit, authorName, authorColor));
@@ -1144,7 +1288,8 @@ namespace MicroCode.Views
                         if (s.IsHostingLocally)
                         {
                             bool known = _otDocs.ContainsKey(rel) || _contents.ContainsKey(rel);
-                            var commit = HostCommitContent(rel, content, LocalUserId, LocalDisplayName, LocalColor, false, false, false, false);
+                            // a remote op is still being patched into this editor: the saved text predates it (EditorApplied re-sends)
+                            var commit = EditorPending(rel) > 0 ? null : HostCommitContent(rel, content, LocalUserId, LocalDisplayName, LocalColor, false, false, false, false);
                             try { _diskMod[rel] = File.GetLastWriteTimeUtc(Path.GetFullPath(path)); } catch (IOException) { } catch (UnauthorizedAccessException) { }
                             _lastSynced[rel] = content;
                             if (known || commit != null)
@@ -1158,8 +1303,9 @@ namespace MicroCode.Views
                         }
                         else if (PeerUsesOT && (_peerOT.ContainsKey(rel) || _contents.ContainsKey(rel)))
                         {
-                            _lastSynced[rel] = content;
                             RecordActivity(LocalDisplayName, LocalColor, FsActionLabel(op), rel);
+                            if (EditorPending(rel) > 0) { Fire(); return; } // EditorApplied re-sends the editor text afterwards
+                            _lastSynced[rel] = content;
                             sendPeerOTWrite = true;
                         }
                         else
@@ -1198,7 +1344,7 @@ namespace MicroCode.Views
                 {
                     var _ = Task.Run(async () =>
                     {
-                        try { using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8))) (await Http.PostAsync(s.RemoteEndpoint + "/api/collab/fs-event", new StringContent(Json(payload), Encoding.UTF8, "application/json"), cts.Token)).Dispose(); }
+                        try { using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8))) (await RoomPost(s.RemoteEndpoint + "/api/collab/fs-event", new StringContent(Json(payload), Encoding.UTF8, "application/json"), cts.Token)).Dispose(); }
                         catch (Exception ex) { if (!(ex is HttpRequestException || ex is TaskCanceledException)) throw; Debug.WriteLine("collab fs-event: " + ex.Message); }
                     });
                 }
@@ -1303,12 +1449,21 @@ namespace MicroCode.Views
             lock (_gate)
             {
                 if (Session == null) return CollabResponse.Text("404 Not Found", "application/json", "{\"error\":\"No active session\"}");
+                // every room route needs the room credential (query code, X-Collab-Code header or the portal cookie); join may
+                // carry it in its JSON body instead. Previously only join checked it — and accepted an empty code — so anyone
+                // on the network could download the workspace bundle, read files or write edits.
+                if (r.Path.StartsWith("/api/collab/", StringComparison.Ordinal))
+                {
+                    bool joinWithCode = r.Method + " " + r.Path == "POST /api/collab/join" && LocalServerTrust.ConstantTimeEquals((S(body, "code") ?? "").Trim().ToUpperInvariant(), Session.ShareCode.ToUpperInvariant());
+                    if (!joinWithCode && !HasRoomCredential(r))
+                        return new CollabResponse { Status = "403 Forbidden", ContentType = "application/json", Body = Encoding.UTF8.GetBytes("{\"error\":\"Invalid or missing room code\"}") };
+                }
                 switch (r.Method + " " + r.Path)
                 {
                     case "POST /api/collab/join":
                     {
                         body = body ?? new Dictionary<string, object>();
-                        string reqCode = (S(body, "code") ?? "").ToUpperInvariant();
+                        string reqCode = (S(body, "code") ?? "").Trim().ToUpperInvariant();
                         if (reqCode.Length > 0 && reqCode != Session.ShareCode) return new CollabResponse { Status = "403 Forbidden", ContentType = "application/json", Body = Encoding.UTF8.GetBytes("{\"error\":\"Invalid room code\"}") };
                         string uid = S(body, "userId") ?? ("web-" + Guid.NewGuid().ToString("N").Substring(0, 6)), name = S(body, "displayName") ?? "Collaborator", role = S(body, "role") ?? "Editor";
                         string color = AssignDistinctColor(S(body, "color"), uid);
@@ -1862,13 +2017,14 @@ namespace MicroCode.Views
             string baseEndpoint = parsed.Item1, code = parsed.Item2;
             if (baseEndpoint.Length == 0) { Status = CollabStatus.Error; StatusError = "Invalid address"; Fire(); return null; }
             lock (_gate) { _hostSupportsOT = false; _peerOT.Clear(); _peerResyncQueue.Clear(); }
+            _joiningCode = code;
             Status = CollabStatus.Connecting; StatusError = null; Fire();
             Dictionary<string, object> json;
             try
             {
                 var body = Json(new Dictionary<string, object> { { "code", code }, { "userId", LocalUserId }, { "displayName", LocalDisplayName }, { "role", LocalRole }, { "color", LocalColor } });
                 using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
-                using (var resp = await Http.PostAsync(baseEndpoint + "/api/collab/join", new StringContent(body, Encoding.UTF8, "application/json"), cts.Token))
+                using (var resp = await RoomPost(baseEndpoint + "/api/collab/join", new StringContent(body, Encoding.UTF8, "application/json"), cts.Token))
                 {
                     if (resp.StatusCode != HttpStatusCode.OK) { Status = CollabStatus.Error; StatusError = "Session not found or rejected"; Fire(); return null; }
                     json = Parse(await resp.Content.ReadAsStringAsync());
@@ -1906,7 +2062,7 @@ namespace MicroCode.Views
             try
             {
                 string text;
-                using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15))) text = await (await Http.GetAsync(baseEndpoint + "/api/collab/workspace-bundle", cts.Token)).Content.ReadAsStringAsync();
+                using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15))) text = await (await RoomGet(baseEndpoint + "/api/collab/workspace-bundle", cts.Token)).Content.ReadAsStringAsync();
                 var bundle = Parse(text);
                 lock (_gate)
                 {
@@ -1972,7 +2128,7 @@ namespace MicroCode.Views
 
         async Task<Dictionary<string, object>> GetJson(string url)
         {
-            try { using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10))) return Parse(await (await Http.GetAsync(url, cts.Token)).Content.ReadAsStringAsync()); }
+            try { using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10))) return Parse(await (await RoomGet(url, cts.Token)).Content.ReadAsStringAsync()); }
             catch (Exception ex) { if (!(ex is HttpRequestException || ex is TaskCanceledException)) throw; return null; }
         }
 
@@ -2084,6 +2240,7 @@ namespace MicroCode.Views
             while (!ct.IsCancellationRequested && Session != null && !Session.IsHostingLocally && Session.ShareCode == code)
             {
                 var ws = new ClientWebSocket();
+                ws.Options.SetRequestHeader("X-Collab-Code", (code ?? "").Trim().ToUpperInvariant());
                 bool connected = false;
                 try
                 {
@@ -2305,7 +2462,7 @@ namespace MicroCode.Views
                 try
                 {
                     using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
-                    using (var resp = await Http.PostAsync(s.RemoteEndpoint + "/api/collab/op", new StringContent(Json(payload), Encoding.UTF8, "application/json"), cts.Token))
+                    using (var resp = await RoomPost(s.RemoteEndpoint + "/api/collab/op", new StringContent(Json(payload), Encoding.UTF8, "application/json"), cts.Token))
                     {
                         var json = Parse(await resp.Content.ReadAsStringAsync());
                         if (json != null)
@@ -2367,6 +2524,9 @@ namespace MicroCode.Views
                 }
             }
 
+            // unsent keystrokes become a local op first, so the remote op is transformed over them
+            PeerFlushLiveEditor(rel);
+            if (_peerResyncQueue.TryGetValue(rel, out resyncList)) { resyncList.Add(msg); return; }
             var state = PeerOTState(rel);
             if (revision <= state.Client.Revision) return;
             if (revision != state.Client.Revision + 1)
@@ -2399,7 +2559,8 @@ namespace MicroCode.Views
             try
             {
                 var local = state.Client.ApplyRemote(op, revision);
-                state.Shadow = local.Apply(state.Shadow);
+                string previous = state.Shadow;
+                state.Shadow = local.Apply(previous);
                 _revisions[rel] = revision;
                 _peerBaseRevisions[rel] = revision;
                 _contents[rel] = state.Shadow;
@@ -2410,7 +2571,7 @@ namespace MicroCode.Views
                     return;
                 }
                 WriteRelative(rel, state.Shadow);
-                PushToEditor(rel, state.Shadow);
+                PushOpToEditor(rel, local, previous, state.Shadow);
             }
             catch (CollabOTException)
             {
@@ -2535,7 +2696,7 @@ namespace MicroCode.Views
                     if (cur != null) body["cursor"] = CursorDict(cur);
                     if (_localMouse != null) body["mouse"] = MouseDict(_localMouse);
                     using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4)))
-                    using (var resp = await Http.PostAsync(endpoint + "/api/collab/sync", new StringContent(Json(body), Encoding.UTF8, "application/json"), cts.Token))
+                    using (var resp = await RoomPost(endpoint + "/api/collab/sync", new StringContent(Json(body), Encoding.UTF8, "application/json"), cts.Token))
                     {
                         var json = resp.StatusCode == HttpStatusCode.OK ? Parse(await resp.Content.ReadAsStringAsync()) : null;
                         Trace("sync " + (int)resp.StatusCode + (json == null ? " (unusable)" : ""));
@@ -2604,7 +2765,7 @@ namespace MicroCode.Views
                 if (s.IsHostingLocally) { Server.Stop(); StopOnlineTunnel(); }
                 else if (s.RemoteEndpoint.Length > 0)
                 {
-                    try { using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4))) (await Http.PostAsync(s.RemoteEndpoint + "/api/collab/leave", new StringContent(Json(new Dictionary<string, object> { { "userId", LocalUserId } }), Encoding.UTF8, "application/json"), cts.Token)).Dispose(); }
+                    try { using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4))) (await RoomPost(s.RemoteEndpoint + "/api/collab/leave", new StringContent(Json(new Dictionary<string, object> { { "userId", LocalUserId } }), Encoding.UTF8, "application/json"), cts.Token)).Dispose(); }
                     catch (Exception ex) { if (!(ex is HttpRequestException || ex is TaskCanceledException)) throw; Debug.WriteLine("collab leave: " + ex.Message); }
                 }
             }
@@ -2612,7 +2773,7 @@ namespace MicroCode.Views
             {
                 Session = null; _participants = new List<CollabParticipant>(); _sharedFiles = new List<CollabSharedFile>(); _sharedDirs = new List<string>();
                 _contents.Clear(); _revisions.Clear(); _snapshots.Clear(); _peerBaseRevisions.Clear(); _lastSynced.Clear(); _diskMod.Clear();
-                _otDocs.Clear(); _peerOT.Clear(); _peerResyncQueue.Clear(); _lastEditActivityAt.Clear(); _hostSupportsOT = false;
+                _otDocs.Clear(); _peerOT.Clear(); _peerResyncQueue.Clear(); _lastEditActivityAt.Clear(); _editorPending.Clear(); _liveAtSync.Clear(); _hostSupportsOT = false; _joiningCode = null;
                 FollowingUserId = null; _localCursor = null; _localMouse = null; SharedRoot = null; _syncFailures = 0; _pendingDisk.Clear(); ResetAITeammate();
                 Status = CollabStatus.Disconnected; IsWebSocketRealtimeActive = false;
             }
@@ -2633,6 +2794,10 @@ namespace MicroCode.Views
             bool submitPeerOT = false;
             lock (_gate)
             {
+                // a remote op is still being patched into this editor: this text predates it and would undo it. The patch's
+                // callback (EditorApplied) re-sends the editor text afterwards.
+                if (EditorPending(rel) > 0) return;
+                _liveAtSync[rel] = EditorLiveText(rel);
                 string last;
                 if (_lastSynced.TryGetValue(rel, out last) && last == content) return;
                 _lastSynced[rel] = content;
@@ -2662,7 +2827,7 @@ namespace MicroCode.Views
                 {
                     peerMsg.Remove("type");
                     using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
-                    using (var resp = await Http.PostAsync(s.RemoteEndpoint + "/api/collab/edit", new StringContent(Json(peerMsg), Encoding.UTF8, "application/json"), cts.Token))
+                    using (var resp = await RoomPost(s.RemoteEndpoint + "/api/collab/edit", new StringContent(Json(peerMsg), Encoding.UTF8, "application/json"), cts.Token))
                     {
                         var j = Parse(await resp.Content.ReadAsStringAsync());
                         lock (_gate)
@@ -2716,7 +2881,7 @@ namespace MicroCode.Views
             if (clean.Length == 0 || s == null) return;
             if (s.IsHostingLocally) { lock (_gate) { AddChat(LocalUserId, LocalDisplayName, LocalColor, clean, null); HandleChatAIMention(LocalUserId, LocalDisplayName, clean); } Fire(); return; }
             if (IsWebSocketRealtimeActive) { await SendPeer(new Dictionary<string, object> { { "type", "chat" }, { "userId", LocalUserId }, { "displayName", LocalDisplayName }, { "color", LocalColor }, { "message", clean } }); return; }
-            try { using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8))) (await Http.PostAsync(s.RemoteEndpoint + "/api/collab/chat", new StringContent(Json(new Dictionary<string, object> { { "userId", LocalUserId }, { "displayName", LocalDisplayName }, { "color", LocalColor }, { "message", clean } }), Encoding.UTF8, "application/json"), cts.Token)).Dispose(); }
+            try { using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8))) (await RoomPost(s.RemoteEndpoint + "/api/collab/chat", new StringContent(Json(new Dictionary<string, object> { { "userId", LocalUserId }, { "displayName", LocalDisplayName }, { "color", LocalColor }, { "message", clean } }), Encoding.UTF8, "application/json"), cts.Token)).Dispose(); }
             catch (Exception ex) { if (!(ex is HttpRequestException || ex is TaskCanceledException)) throw; Debug.WriteLine("collab chat: " + ex.Message); }
             PeerSyncTick();
         }
@@ -2801,6 +2966,7 @@ namespace MicroCode.Views
         public void SetOnlineMode(bool online)
         {
             OnlineMode = online;
+            if (IsHosting) Server.Rebind(online ? IPAddress.Loopback : IPAddress.Any);
             if (online) { if (IsHosting) StartOnlineTunnel(); }
             else StopOnlineTunnel();
             Fire();

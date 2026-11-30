@@ -112,6 +112,11 @@ missing. Three local servers (phone companion, MCP/auth bridge, collaboration ho
 2. Collab peer: send `X-Collab-Code` on every HTTP call (Mac-host interop).
 3. Restore `03a9518`'s editor bridge, deep-link confirm and single-instance pipe on `main`; add a Swift↔C# vector test.
 4. Auth: real PKCE + state for Google OAuth; verify MCP OAuth `state`.
+   *Status 2026-11-30 (branch `claude/windows-hardening-collab`): items 1–4 done — `LocalServerTrust`, loopback / Host /
+   Origin checks and no wildcard CORS on all three servers, per-launch bridge token for `/mcp` and `/v1/auth/deeplink`, room
+   credential on every collab route and the WebSocket, `X-Collab-Code` on every peer call, 03a9518's editor bridge, deep-link
+   prompts and single-instance pipe ported onto main, PKCE S256 + state for Google and state for MCP OAuth. Still open from
+   item 3: the Swift↔C# vector test in CI and the browser-guest opt-in / `/join` install link.*
 5. §5.1 config layer — move endpoints, ports, prices, model lists out of code.
 6. §5.2 credential store; keep secrets out of URLs, argv and crash logs.
 7. Agent loop: retry/backoff, failover, continuation, compaction, stall breakers, watchdogs, cap 128, remove nags.

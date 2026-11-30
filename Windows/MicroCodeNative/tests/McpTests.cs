@@ -84,6 +84,7 @@ for line in sys.stdin:
             if (python) { StdioTests(root); ManagerTests(root); LoopTests(root); }
             else Console.WriteLine("SKIP  python not installed: stdio server checks");
             HttpTests(root);
+            OAuthCallbackTests();
         }
         catch (Exception ex) { Check(false, "unexpected exception: " + ex); }
         finally
@@ -97,6 +98,27 @@ for line in sys.stdin:
     }
 
     static string Home(string root) { return Path.Combine(root, "home"); }
+
+    // MCP OAuth (authorize → loopback /callback): only our own state may hand over a code
+    static void OAuthCallbackTests()
+    {
+        string st = "s" + Guid.NewGuid().ToString("N");
+        var ok = McpManager.ParseOAuthCallback("GET /callback?code=abc%2F1&state=" + st + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", st);
+        Check(ok.Code == "abc/1" && ok.StateMatched && ok.Error == null, "MCP OAuth: the callback with our state yields the (decoded) code");
+        var wrong = McpManager.ParseOAuthCallback("GET /callback?code=evil&state=other HTTP/1.1\r\n\r\n", st);
+        Check(wrong.Code == null && !wrong.StateMatched, "MCP OAuth: a callback with another state is ignored (login CSRF)");
+        var missing = McpManager.ParseOAuthCallback("GET /callback?code=evil HTTP/1.1\r\n\r\n", st);
+        Check(missing.Code == null && !missing.StateMatched, "MCP OAuth: a callback without state is ignored");
+        var twice = McpManager.ParseOAuthCallback("GET /callback?code=a&state=" + st + "&state=" + st + " HTTP/1.1\r\n\r\n", st);
+        Check(twice.Code == null, "MCP OAuth: a repeated state parameter is refused");
+        var favicon = McpManager.ParseOAuthCallback("GET /favicon.ico HTTP/1.1\r\n\r\n", st);
+        var post = McpManager.ParseOAuthCallback("POST /callback?code=a&state=" + st + " HTTP/1.1\r\n\r\n", st);
+        Check(favicon.Code == null && post.Code == null, "MCP OAuth: other paths and methods never complete the flow");
+        var denied = McpManager.ParseOAuthCallback("GET /callback?error=access_denied&state=" + st + " HTTP/1.1\r\n\r\n", st);
+        Check(denied.Code == null && denied.StateMatched && denied.Error == "access_denied", "MCP OAuth: a provider error with our state ends the flow with that error");
+        var deniedForged = McpManager.ParseOAuthCallback("GET /callback?error=access_denied&state=x HTTP/1.1\r\n\r\n", st);
+        Check(deniedForged.Error == null, "MCP OAuth: a forged error cannot cancel the flow");
+    }
 
     static void DiscoveryTests(string root)
     {

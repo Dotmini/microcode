@@ -920,7 +920,8 @@ namespace MicroCode.Views
             });
             var copyBtn = SmallBtn("Copy Config", "doc.on.doc", () =>
             {
-                try { Clipboard.SetText("{\"mcpServers\":{\"microcode\":{\"url\":\"http://127.0.0.1:" + LocalBridge.Port + "/mcp\"}}}"); } catch { }
+                // the bridge token changes every launch (also in %USERPROFILE%\.microcode\run\bridge-token)
+                try { Clipboard.SetText("{\"mcpServers\":{\"microcode\":{\"url\":\"http://127.0.0.1:" + LocalBridge.Port + "/mcp\",\"headers\":{\"Authorization\":\"Bearer " + LocalBridge.BridgeToken + "\"}}}}"); } catch { }
             });
             var s = V.VLead(12,
                 V.Self(V.H(8, Sym.Icon("server.rack", 13, t.Primary), V.T("MCP Protocol Server", 13, FontWeights.SemiBold, t.Primary),

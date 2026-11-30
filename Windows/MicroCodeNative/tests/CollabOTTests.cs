@@ -25,6 +25,34 @@ class OTTestIde : ICollabIde
     public string CurrentFilePath { get { lock (_l) return Current; } }
     public List<CollabOpenFile> OpenFiles() { lock (_l) return Open.Select(kv => new CollabOpenFile { FullPath = kv.Key, Name = Path.GetFileName(kv.Key), Language = Path.GetExtension(kv.Key).TrimStart('.'), Content = kv.Value }).ToList(); }
     public void ApplyRemoteContent(string full, string content) { lock (_l) { Applied.Add(full); if (Open.ContainsKey(full)) Open[full] = content; } }
+    // the editor half of an ot1 commit (see CollabBridge.ApplyRemoteOp): patched with keystrokes typed meanwhile rebased over
+    // the op, completion reported asynchronously like the dispatcher; HoldOps queues patches to simulate a busy UI thread
+    public bool HoldOps;
+    readonly List<Action> _held = new List<Action>();
+    public void ApplyRemoteOp(string full, CollabTextOperation op, string previous, string resulting, Action<string> applied)
+    {
+        Action run = () =>
+        {
+            string after = null;
+            lock (_l)
+            {
+                string cur;
+                if (Open.TryGetValue(full, out cur))
+                {
+                    cur = cur.Replace("\r\n", "\n");
+                    try { after = CollabEditorPatch.Rebase(previous, cur, op).Apply(cur); }
+                    catch (CollabOTException) { after = resulting; }
+                    Open[full] = after; Applied.Add(full);
+                }
+            }
+            string a = after;
+            System.Threading.Tasks.Task.Run(() => applied(a));
+        };
+        lock (_l) { if (HoldOps) { _held.Add(run); return; } }
+        run();
+    }
+    public int HeldOps { get { lock (_l) return _held.Count; } }
+    public void ReleaseOps() { List<Action> h; lock (_l) { h = _held.ToList(); _held.Clear(); HoldOps = false; } foreach (var a in h) a(); }
     public void MountWorkspace(string root, string active) { lock (_l) { MountedRoot = root; MountedActive = active; Workspace = root; } }
     public void OpenFile(string full, int line) { lock (_l) OpenedPath = full + ":" + line; }
     public void RefreshTree() { Interlocked.Increment(ref TreeRefreshes); }
@@ -57,15 +85,22 @@ static class CollabOTTests
         return cond();
     }
 
+    /// <summary>The room credential the test's direct HTTP calls present (as peers and the web portal do).</summary>
+    static string _roomCode;
+
     static Tuple<int, Dictionary<string, object>> Post(string url, object body)
     {
-        var r = Http.PostAsync(url, new StringContent(Js.Serialize(body), Encoding.UTF8, "application/json")).Result;
+        var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(Js.Serialize(body), Encoding.UTF8, "application/json") };
+        if (_roomCode != null) req.Headers.TryAddWithoutValidation("X-Collab-Code", _roomCode);
+        var r = Http.SendAsync(req).Result;
         return Tuple.Create((int)r.StatusCode, Js.DeserializeObject(r.Content.ReadAsStringAsync().Result) as Dictionary<string, object>);
     }
 
     static Tuple<int, Dictionary<string, object>> GetJson(string url)
     {
-        var r = Http.GetAsync(url).Result;
+        var req = new HttpRequestMessage(HttpMethod.Get, url);
+        if (_roomCode != null) req.Headers.TryAddWithoutValidation("X-Collab-Code", _roomCode);
+        var r = Http.SendAsync(req).Result;
         return Tuple.Create((int)r.StatusCode, Js.DeserializeObject(r.Content.ReadAsStringAsync().Result) as Dictionary<string, object>);
     }
 
@@ -426,6 +461,7 @@ static class CollabOTTests
 
             int port = host.Server.Port;
             string code = session.ShareCode;
+            _roomCode = code;
             string baseUrl = "http://127.0.0.1:" + port;
             string deepLink = "microcode://collab?token=" + Uri.EscapeDataString("http://127.0.0.1:" + port + "/?code=" + code);
 
@@ -499,6 +535,37 @@ static class CollabOTTests
             });
             Check(legacyReply.Item1 == 200 && (bool)legacyReply.Item2["ok"] && Until(() => peerIde.Get(mirrorA) == beforeLegacy + "// legacy\n"), "compat: legacy /api/collab/edit commits into ot1 and reaches ot1 peer");
 
+
+            // ── editor bridge (restored from 03a9518): unsent keystrokes, in-place patches, stale debounced pushes ──
+            Check(Until(() => peerIde.Get(mirrorA) == hostIde.Get(aPath)), "bridge: peer and host start in sync");
+            string cur = hostIde.Get(aPath);
+            // (a) the host typed "H" but its 150 ms debounce has not fired yet when a peer's op arrives
+            hostIde.SetOpen(aPath, cur + "H");
+            peerIde.SetOpen(mirrorA, "P" + cur);
+            peer.NotifyLocalFileEdited(mirrorA, "P" + cur);
+            string both = "P" + cur + "H";
+            Check(Until(() => hostIde.Get(aPath) == both && peerIde.Get(mirrorA) == both), "bridge: host keystrokes not yet sent survive a remote op and reach the peer (flushHostLiveEditor)");
+
+            // (b) a remote op is still on its way to the editor when the host's debounced push fires with older text
+            hostIde.HoldOps = true;
+            peerIde.SetOpen(mirrorA, both + "[peer]\n");
+            peer.NotifyLocalFileEdited(mirrorA, both + "[peer]\n");
+            Check(Until(() => hostIde.HeldOps == 1 && host.PendingEditorPatches(aPath) == 1), "bridge: the host counts a remote patch as pending until the editor applied it");
+            hostIde.SetOpen(aPath, "K" + both);                 // a keystroke typed while the patch was queued
+            host.NotifyLocalFileEdited(aPath, "K" + both);      // the stale debounced push (has K, lacks [peer])
+            var roomNow = GetJson(baseUrl + "/api/collab/file?path=main.txt");
+            Check(roomNow.Item1 == 200 && (string)roomNow.Item2["content"] == both + "[peer]\n", "bridge: a stale debounced push is held back instead of undoing the remote op");
+            hostIde.ReleaseOps();
+            string afterK = "K" + both + "[peer]\n";
+            Check(Until(() => hostIde.Get(aPath) == afterK && peerIde.Get(mirrorA) == afterK && host.PendingEditorPatches(aPath) == 0), "bridge: once patched, the editor's keystrokes are re-sent and every side converges");
+
+            // (c) peer side: the peer typed "U" (unsent) when the host's op arrives
+            peerIde.SetOpen(mirrorA, afterK + "U");
+            hostIde.SetOpen(aPath, "Z" + afterK);
+            host.NotifyLocalFileEdited(aPath, "Z" + afterK);
+            string peerBoth = "Z" + afterK + "U";
+            Check(Until(() => peerIde.Get(mirrorA) == peerBoth && hostIde.Get(aPath) == peerBoth), "bridge: peer keystrokes not yet sent survive a remote op and reach the host (peerFlushLiveEditor)");
+
             // Concurrent 2-peer loopback WebSocket editing + opSync catch-up
             var peer2Ide = new OTTestIde();
             var peer2 = new CollabService(peer2Ide, Path.Combine(root, "peer2-data"));
@@ -559,6 +626,88 @@ static class CollabOTTests
         }
     }
 
+
+    // ── editor patch + caret mapping (pure) and the WPF editor itself ──
+    static void TestEditorPatchAndCaret()
+    {
+        var ins0 = new CollabTextOperation().Insert("ab").Retain(5);
+        Check(CollabEditorPatch.MapIndex(ins0, 3) == 5, "caret: text inserted before the caret moves it right");
+        var insAt = new CollabTextOperation().Retain(3).Insert("XY").Retain(2);
+        Check(CollabEditorPatch.MapIndex(insAt, 3) == 3 && CollabEditorPatch.MapIndex(insAt, 4) == 6, "caret: text inserted at the caret stays after it");
+        var del = new CollabTextOperation().Delete(2).Retain(3);
+        Check(CollabEditorPatch.MapIndex(del, 4) == 2 && CollabEditorPatch.MapIndex(del, 1) == 0, "caret: a deletion before / around the caret pulls it back");
+        var op = new CollabTextOperation().Insert("Q").Retain(3);              // remote: "abc" -> "Qabc"
+        var patch = CollabEditorPatch.Rebase("abc", "abXc", op);               // the editor already has a local "X"
+        Check(patch.BaseLength == 4 && patch.Apply("abXc") == "QabXc", "rebase: keystrokes typed after the commit are kept and the remote op still lands");
+        Check(CollabEditorPatch.Rebase("abc", "abc", op) == op, "rebase: nothing typed meanwhile -> the op as is");
+
+        string result = null;
+        var t = new Thread(() =>
+        {
+            try
+            {
+                var ed = new MicroCode.Editor.CodeEditorView("hello world", "plaintext", 13);
+                int edits = 0;
+                ed.TextEdited += x => edits++;
+                ed.Box.Select(6, 0);
+                bool ok1 = ed.ApplyOperation(new CollabTextOperation().Insert("X").Retain(11));
+                bool ok2 = ed.ApplyOperation(new CollabTextOperation().Retain(7).Insert("big ").Retain(5));
+                bool bad = ed.ApplyOperation(new CollabTextOperation().Retain(3));
+                result = ok1 && ok2 && !bad && ed.Box.Text == "Xhello big world" && ed.Box.SelectionStart == 7 && ed.Box.SelectionLength == 0 && edits == 0
+                    ? "ok" : "text=" + ed.Box.Text + " caret=" + ed.Box.SelectionStart + " edits=" + edits + " ok1=" + ok1 + " ok2=" + ok2 + " bad=" + bad;
+            }
+            catch (Exception ex) { result = ex.GetType().Name + ": " + ex.Message; }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start(); t.Join(20000);
+        Check(result == "ok", "editor: ApplyOperation patches in place, maps the caret, raises no TextEdited and refuses a wrong-length op (" + result + ")");
+    }
+
+    // ── microcode:// links: confirmation plan, launch-argument filter, single-instance pipe ──
+    static void TestDeepLinkConfirmAndSingleInstance()
+    {
+        Check(CollabDeepLink.IsAppUrl("microcode://collab?token=x") && CollabDeepLink.IsAppUrl("CodeTuner://collab") && !CollabDeepLink.IsAppUrl("https://evil.example") && !CollabDeepLink.IsAppUrl("--data-dir") && !CollabDeepLink.IsAppUrl("microcode:" + new string('a', 9000)), "links: only microcode: / codetuner: URLs (bounded length) are accepted");
+        var join = CollabDeepLink.PlanFor("microcode://collab?token=" + Uri.EscapeDataString("http://10.0.0.9:8491/?code=abc234"), null, "Mine");
+        Check(join.Kind == "join" && join.Title == "Join live session ABC234?" && join.Detail.StartsWith("Host: 10.0.0.9:8491") && join.Confirm == "Join Session", "links: a join link asks first, naming the host and room");
+        var nested = CollabDeepLink.PlanFor("microcode://collab?token=" + Uri.EscapeDataString("microcode://collab?token=" + Uri.EscapeDataString("http://10.0.0.7:8490/?code=QQQ222")), null, "Mine");
+        Check(nested.Kind == "join" && nested.Detail.Contains("10.0.0.7:8490") && nested.Title.Contains("QQQ222"), "links: a nested microcode:// token is unwrapped before the prompt");
+        var hostPlan = CollabDeepLink.PlanFor("microcode://collab?action=host&mode=online", null, "Secret Project");
+        Check(hostPlan.Kind == "host" && hostPlan.Online && hostPlan.Title.Contains("Secret Project") && hostPlan.Confirm == "Share Workspace" && hostPlan.Detail.Contains("internet"), "links: a share link asks before exposing the workspace");
+        Check(CollabDeepLink.PlanFor("microcode://collab?action=host", "ROOM11", "Mine", true).Kind == "show", "links: a share link while already hosting just shows the room");
+        var leaving = CollabDeepLink.PlanFor("microcode://collab?token=10.0.0.9:8491%23ZZZ999", "ROOM11", "Mine");
+        Check(leaving.Kind == "join" && leaving.Detail.Contains("leave your current session"), "links: joining from another room says it leaves the current one");
+        Check(CollabDeepLink.PlanFor("microcode://collab?token=10.0.0.9:8491%23ROOM11", "ROOM11", "Mine").Kind == "show", "links: a link to the room you are in just shows it");
+        Check(CollabDeepLink.PlanFor("microcode://auth?token=x", null, "Mine").Kind == "ignore" && CollabDeepLink.PlanFor("https://x/collab", null, "Mine").Kind == "ignore", "links: non-collab links are not collab plans");
+
+        string dir = Path.Combine(Path.GetTempPath(), "mc-instance-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        Directory.CreateDirectory(dir);
+        var got = new List<string>();
+        var first = new SingleInstance(dir);
+        try
+        {
+            Check(first.IsFirst, "instance: the first launch for a data folder owns it");
+            first.Listen(u => { lock (got) got.Add(u); });
+            Thread.Sleep(300);
+            var second = new SingleInstance(dir);
+            Check(!second.IsFirst, "instance: a second launch sees the running one");
+            bool fwd = second.Forward("microcode://collab?token=10.0.0.9%3A8491%23ABC234");
+            Check(fwd && Until(() => { lock (got) return got.Contains("microcode://collab?token=10.0.0.9%3A8491%23ABC234"); }, 5000), "instance: the second launch hands its link to the running one over the pipe");
+            var third = new SingleInstance(dir);
+            Check(third.Forward("https://evil.example/") && !Until(() => { lock (got) return got.Contains("https://evil.example/"); }, 800), "instance: the running one ignores anything that is not a MicroCode link");
+            third.Dispose();
+            second.Dispose();
+            string pipeFile = Directory.GetFiles(dir, "instance-*.pipe").FirstOrDefault();
+            Check(pipeFile != null && File.ReadAllText(pipeFile).Trim().StartsWith("MicroCode.Main.") && File.ReadAllText(pipeFile).Trim().Length > 30, "instance: the pipe name is random and kept in the user's data folder");
+            first.Dispose();
+            Check(!Directory.GetFiles(dir, "instance-*.pipe").Any(), "instance: the pipe-name file is removed when the app exits");
+            var again = new SingleInstance(dir);
+            Check(again.IsFirst, "instance: after the running one exits, the next launch owns the folder again");
+            again.Dispose();
+        }
+        finally { first.Dispose(); try { Directory.Delete(dir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        Check(UrlProtocol.CommandFor(@"C:\Apps\MicroCode.exe") == "\"C:\\Apps\\MicroCode.exe\" --open-url \"%1\"", "links: the protocol handler passes the URL behind --open-url");
+    }
+
     static int Main()
     {
         TestCanonicalBuildersAndApply();
@@ -567,6 +716,8 @@ static class CollabOTTests
         TestFuzzConvergence();
         TestClientAndServerDocumentUnits();
         TestDeepLinksAndLoopbackOT();
+        TestEditorPatchAndCaret();
+        TestDeepLinkConfirmAndSingleInstance();
 
         Console.WriteLine();
         Console.WriteLine(_pass + " passed, " + _fail + " failed");
