@@ -972,7 +972,8 @@ namespace MicroCode.Views
             string engine = _config.Kind.EngineId;
             var models = _availableModels.Select(m => m.Id).ToList();
             string cur = _currentModelId;
-            var names = _availableModels.ToDictionary(m => m.Id, m => m.Name);
+            var names = new Dictionary<string, string>();
+            foreach (var m in _availableModels) if (!names.ContainsKey(m.Id)) names[m.Id] = m.Name;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 AcpLiveModelRegistry.Set(models, engine);
@@ -1512,17 +1513,7 @@ namespace MicroCode.Views
                     var cmdArgs = AcpJson.Strs(prms, "args") ?? new List<string>();
                     string cwdParam = AcpJson.Str(prms, "cwd");
                     string cwd = cwdParam != null ? ResolveWorkspacePath(cwdParam) : WorkingDirectory;
-                    if (!IsPathInsideWorkspace(cwd)) { WriteRpc(AcpRpc.Error(reqId, -32602, "cwd outside workspace")); return; }
                     string termId = "term_" + Guid.NewGuid().ToString("N").Substring(0, 12);
-                    string exe; List<string> argv;
-                    if (Path.IsPathRooted(cmd) && File.Exists(cmd) && !AcpCommandLine.IsBatch(cmd)) { exe = cmd; argv = cmdArgs; }
-                    else
-                    {
-                        // a bare command line runs through cmd.exe /d /s /c like the macOS `zsh -lc`
-                        exe = System.Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
-                        string line = cmdArgs.Count == 0 ? cmd : AcpCommandLine.Quote(cmd) + " " + AcpCommandLine.Join(cmdArgs);
-                        argv = new List<string> { "/d", "/s", "/c", line };
-                    }
                     var env = AcpToolEnvironment.CurrentEnvironment();
                     env.Remove("MICROCODE_LOCAL_API_TOKEN");
                     foreach (var e in AcpJson.Objs(prms, "env") ?? new List<Dictionary<string, object>>())
@@ -1533,7 +1524,16 @@ namespace MicroCode.Views
                     try
                     {
                         var term = new AcpManagedTerminal(termId, AcpJson.Int(prms, "outputByteLimit"));
-                        term.Process = AcpSpawnedProcess.Spawn(exe, argv, env, cwd, false, true, false, sp => { sp.OnStdout = term.Append; });
+                        Action<AcpSpawnedProcess> wire = sp => { sp.OnStdout = term.Append; };
+                        // an executable runs with real argv; anything else (builtins, command lines) through cmd.exe /d /s /c like `zsh -lc`
+                        string exe = Path.IsPathRooted(cmd) && File.Exists(cmd) ? cmd : (cmdArgs.Count > 0 || cmd.IndexOf(' ') < 0 ? AcpHostService.ResolveExecutablePath(cmd) : null);
+                        if (exe != null && !AcpCommandLine.IsBatch(exe)) term.Process = AcpSpawnedProcess.Spawn(exe, cmdArgs, env, cwd, false, true, false, wire);
+                        else
+                        {
+                            string line = (exe != null ? "\"" + exe + "\"" : cmd) + (cmdArgs.Count > 0 ? " " + string.Join(" ", cmdArgs.Select(x => CmdQuote(x))) : "");
+                            string comspec = System.Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
+                            term.Process = AcpSpawnedProcess.SpawnCommandLine(comspec, "/d /s /c \"" + line + "\"", env, cwd, false, true, wire);
+                        }
                         _terminals[termId] = term;
                         WriteRpc(AcpRpc.Result(reqId, AcpJson.D("terminalId", termId)));
                     }
@@ -1591,6 +1591,14 @@ namespace MicroCode.Views
                     WriteRpc(AcpRpc.Error(reqId, -32601, "Method not found: " + method));
                     break;
             }
+        }
+
+        /// <summary>cmd.exe-level quoting for one argument of a terminal command line (the macOS shellQuoted equivalent).</summary>
+        static string CmdQuote(string arg)
+        {
+            if (string.IsNullOrEmpty(arg)) return "\"\"";
+            if (arg.IndexOfAny(new[] { ' ', '\t', '"', '&', '|', '<', '>', '^', '(', ')', '%', '!' }) < 0) return arg;
+            return "\"" + arg.Replace("\"", "\"\"") + "\"";
         }
 
         /// <summary>Optional 1-based `line` and `limit` per the ACP spec, clamped before any arithmetic (agent values may be huge).</summary>

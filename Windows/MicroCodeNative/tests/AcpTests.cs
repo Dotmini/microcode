@@ -400,7 +400,7 @@ static class AcpTests
         Check(updates.Any(u => AcpJson.Str(u, "sessionUpdate") == "agent_message_chunk") && updates.Any(u => AcpJson.Str(u, "sessionUpdate") == "tool_call") && updates.Any(u => AcpJson.Str(u, "sessionUpdate") == "tool_call_update")
             && updates.Any(u => AcpJson.Str(u, "sessionUpdate") == "session_info_update" && AcpJson.Str(u, "title") != null), "prompt streams message chunks, tool calls and the session title");
         string stored = File.ReadAllText(Path.Combine(root, "acp-sessions", sid + ".json"));
-        Check(!stored.Contains("sk-abcdefghijklmnopqrstuvwxyz123") && stored.Contains("REDACTED"), "stored transcripts are redacted");
+        Check(!stored.Contains("sk-abcdefghijklmnopqrstuvwxyz123") && stored.Contains("REDACTED"), "stored transcripts are redacted (" + (stored.Length > 300 ? stored.Substring(0, 300) : stored) + ")");
 
         server.Handle(J("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/list\",\"params\":{}}"));
         var list = AcpJson.Objs(AcpJson.Obj(cap.ById(4), "result"), "sessions");
@@ -465,7 +465,8 @@ static class AcpTests
             bool ok = WaitUntil(() => { lock (lines) return lines.Count >= 3; }, 30000);
             List<string> got; lock (lines) got = lines.ToList();
             bool allJson = got.All(l => { try { return new JavaScriptSerializer().DeserializeObject(l) is Dictionary<string, object>; } catch { return false; } });
-            Check(ok && allJson && got.Any(l => l.Contains("\"loadSession\":true")) && got.Any(l => l.Contains("sess_")), "MicroCode.exe --acp-server answers over stdio; stdout carries only JSON-RPC frames (" + got.Count + " lines)");
+            string dump = string.Join(" | ", got.Select(l => l.Length > 160 ? l.Substring(0, 160) : l));
+            Check(ok && allJson && got.Any(l => l.Contains("\"loadSession\":true")) && got.Any(l => l.Contains("sess_")), "MicroCode.exe --acp-server answers over stdio; stdout carries only JSON-RPC frames (" + got.Count + " lines: " + dump + ")");
             p.StandardInput.Close();
             Check(p.WaitForExit(15000), "--acp-server exits when stdin closes");
             if (!p.HasExited) { try { p.Kill(); } catch { } }

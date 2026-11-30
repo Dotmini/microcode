@@ -90,7 +90,7 @@ namespace MicroCode.Views
         {
             string f = FileFor(r.SessionId);
             if (f == null) return;
-            var d = AcpJson.D("sessionId", r.SessionId, "cwd", r.Cwd, "title", r.Title, "createdAt", Iso(r.CreatedAt), "updatedAt", Iso(r.UpdatedAt), "modeId", r.ModeId, "modelId", r.ModelId,
+            var d = AcpJson.D("sessionId", r.SessionId, "cwd", r.Cwd, "title", r.Title == null ? null : _redact(r.Title), "createdAt", Iso(r.CreatedAt), "updatedAt", Iso(r.UpdatedAt), "modeId", r.ModeId, "modelId", r.ModelId,
                 "transcript", r.Transcript.Select(e => (object)AcpJson.D("role", e.Role, "text", _redact(e.Text))).ToList());
             try
             {

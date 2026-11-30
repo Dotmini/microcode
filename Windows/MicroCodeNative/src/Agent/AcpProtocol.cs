@@ -1583,7 +1583,13 @@ namespace MicroCode.Views
                 if (shim.HasValue) { file = shim.Value.Key; argv.InsertRange(0, shim.Value.Value); }
                 else if (hasUserText) throw new InvalidOperationException("'" + Path.GetFileName(exe) + "' is a batch script; MicroCode will not pass prompt text through cmd.exe. Install the agent's ACP adapter or a native executable.");
             }
-            var psi = new ProcessStartInfo(file, AcpCommandLine.Join(argv))
+            return SpawnCommandLine(file, AcpCommandLine.Join(argv), env, cwd, pipeStdin, mergeStderr, wire);
+        }
+
+        /// <summary>Starts file with an already-built command line (used for `cmd.exe /d /s /c "…"`, whose quoting is not argv quoting).</summary>
+        public static AcpSpawnedProcess SpawnCommandLine(string file, string arguments, Dictionary<string, string> env, string cwd, bool pipeStdin, bool mergeStderr, Action<AcpSpawnedProcess> wire)
+        {
+            var psi = new ProcessStartInfo(file, arguments ?? "")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
