@@ -33,6 +33,7 @@ static class ShellTests
             TestCommitQuote();
             TestSubAgents(root);
             TestInference();
+            TestPlayground();
         }
         catch (Exception ex) { Check(false, "Unhandled exception: " + ex); }
         finally { try { Directory.Delete(root, true); } catch { } }
@@ -85,7 +86,7 @@ static class ShellTests
         string text = Keymap.FileText(defaults);
         var re = Keymap.Merge(text, errors = new List<string>());
         bool same = errors.Count == 0 && defaults.All(kv => re[kv.Key].Count == kv.Value.Count && re[kv.Key].Zip(kv.Value, (a, b) => a.SameAs(b)).All(x => x));
-        Check(same, "Keymap.FileText round-trips through Merge");
+        Check(same, "Keymap.FileText round-trips through Merge" + (errors.Count > 0 ? " (" + string.Join("; ", errors) + ")" : ""));
         string path = Keymap.EnsureFile();
         Check(File.Exists(path) && path.StartsWith(Defaults.Dir), "Keymap.EnsureFile writes keymap.json into the data folder");
         File.WriteAllText(path, "{ \"bindings\": { \"code.run\": \"Ctrl+F9\" } }");
@@ -172,5 +173,14 @@ static class ShellTests
         var models = InferenceEngineDiscovery.ParseModelList("Available models:\n- gemini-3-pro (default)\n2. claude-sonnet-4.5\n\nfoo\n");
         Check(models.SequenceEqual(new[] { "gemini-3-pro", "claude-sonnet-4.5" }), "CLI model list parsing");
         Check(AgentConnectionCatalog.All.Count == 11 && AgentConnectionCatalog.Find("claude").Title == "Claude Code", "Agent connection catalog (11 CLI agents)");
+    }
+
+    static void TestPlayground()
+    {
+        Check(PlaygroundData.VariableName("sales data-2024.csv") == "sales_data_2024_csv", "Playground data file variable name");
+        Check(PlaygroundData.PathCode("python", "a.csv", @"C:\tmp\a.csv") == "a_csv = r'C:\\tmp\\a.csv'\n", "Playground inserts a raw-string path for Python");
+        Check(PlaygroundData.PathCode("javascript", "a.json", @"C:\tmp\a.json") == "const a_json = 'C:/tmp/a.json';\n", "Playground inserts a forward-slash path for JavaScript");
+        Check(PlaygroundData.Icon("x.csv") == "tablecells" && PlaygroundData.Icon("x.bin") == "doc", "Playground data file icons");
+        Check(PlaygroundData.Previewable("html") && PlaygroundData.Previewable("markdown") && !PlaygroundData.Previewable("python"), "Playground GUI preview covers HTML and Markdown");
     }
 }

@@ -184,6 +184,7 @@ namespace MicroCode.Core
                 case Key.OemOpenBrackets: return "["; case Key.OemCloseBrackets: return "]"; case Key.OemMinus: return "-";
                 case Key.OemPlus: return "="; case Key.OemTilde: return "`"; case Key.OemSemicolon: return ";"; case Key.OemQuotes: return "'";
                 case Key.OemPipe: return "\\"; case Key.Return: return "Enter"; case Key.Escape: return "Esc"; case Key.Back: return "Backspace";
+                case Key.PageUp: return "PageUp"; case Key.PageDown: return "PageDown"; // Prior / Next share these values
                 case Key.Add: return "NumPlus"; case Key.Subtract: return "NumMinus"; case Key.Multiply: return "NumMultiply"; case Key.Divide: return "NumDivide";
                 default: return k.ToString();
             }
