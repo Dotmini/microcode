@@ -568,6 +568,14 @@ namespace MicroCode.Views
             string full = FullPathOf(rel);
             _lastSynced[rel] = resulting;
             if (full == null || !_ide.OpenFiles().Any(o => string.Equals(o.FullPath, full, StringComparison.OrdinalIgnoreCase))) return;
+            if (EditorPending(rel) == 0)
+            {
+                // nothing typed since the last sync, yet the editor does not hold the room's previous text: it is just behind
+                // (e.g. the agent's write has not reached the buffer). Bring it to the result instead of treating the lag as
+                // local edits to keep.
+                string live = EditorLiveText(rel);
+                if (live != null && live != previous && !HasUnsentKeystrokes(rel, live)) { op = CollabTextOperation.FromDiff(live, resulting); previous = live; }
+            }
             _editorPending[rel] = EditorPending(rel) + 1;
             _ide.ApplyRemoteOp(full, op, previous, resulting, text => EditorApplied(rel, text));
         }

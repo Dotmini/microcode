@@ -145,6 +145,7 @@ static class PhoneCompanionTests
             Check(stale.Item1 == 401, "RotateTokenAndUrl invalidates previous session tokens");
 
             // 3i. Hardening: no wildcard CORS, trusted-local only for real local requests, Host / Origin checks, loopback bind
+            pc.SetRequireApproval(false); // RotateTokenAndUrl cleared the approvals; these checks are about Host / Origin
             var rawResp = hc.GetAsync(baseUrl + "/api/state?token=" + Uri.EscapeDataString(pc.PairingToken)).Result;
             Check(!rawResp.Headers.Contains("Access-Control-Allow-Origin") && !rawResp.Content.Headers.Contains("Access-Control-Allow-Origin"), "Companion responses carry no Access-Control-Allow-Origin (no wildcard CORS)");
             var pageFromWeb = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, null, null, "Origin", "https://evil.example");
