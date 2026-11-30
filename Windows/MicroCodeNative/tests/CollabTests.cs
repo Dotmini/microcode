@@ -589,6 +589,12 @@ static class CollabTests
         int before = host.Tasks.Count;
         Post(baseUrl + "/api/collab/sync", new Dictionary<string, object> { { "userId", "web-111" }, { "teamTasksJSON", "[{\"id\":\"x\",\"title\":\"broken\"}]" } });
         Check(host.Tasks.Count == before, "tasks: a pushed list with an invalid task is ignored as a whole");
+        // a poll answer that left the host before our edit landed carries an older copy of the task: it must not undo the edit
+        var nowT = new DateTime(2026, 11, 30, 3, 0, 10, 500, DateTimeKind.Utc);
+        var localT = new List<TeamTask> { new TeamTask { Id = "k1", Title = "x", UpdatedAt = nowT } };
+        Check(CollabService.IsStaleTaskList(new List<TeamTask> { new TeamTask { Id = "k1", Title = "x", UpdatedAt = nowT.AddSeconds(-3) } }, localT), "tasks: a poll list with an older copy of a task we changed is stale");
+        Check(!CollabService.IsStaleTaskList(new List<TeamTask> { new TeamTask { Id = "k1", Title = "x", UpdatedAt = new DateTime(2026, 11, 30, 3, 0, 10, DateTimeKind.Utc) } }, localT), "tasks: the same second on the wire (no fractions) is not stale");
+        Check(!CollabService.IsStaleTaskList(new List<TeamTask> { new TeamTask { Id = "k2", Title = "y", UpdatedAt = nowT.AddSeconds(-60) } }, localT), "tasks: a list with only tasks we don't hold is not stale");
 
         // the agent sees only the selected contract
         host.Tasks.Select(t1.Id);

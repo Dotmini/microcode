@@ -315,6 +315,21 @@ namespace MicroCode.Views
 
         /// <summary>A list from the room (sync payload or the teamTasks WebSocket message). Swift decodes the array all-or-nothing:
         /// one invalid task drops the whole list, and so does this.</summary>
+        /// <summary>True when the room's list has an older copy (by UpdatedAt) of any task we hold: it left the host before one of
+        /// our edits reached it, so applying it would undo that edit (and our next push would carry the undo back to the room).</summary>
+        public static bool IsStaleTaskList(List<TeamTask> remote, List<TeamTask> local)
+        {
+            // the wire format has whole seconds only, so compare at that precision (a same-second edit cannot be told apart)
+            var mine = new Dictionary<string, long>();
+            foreach (var t in local) if (t.Id != null) mine[t.Id] = t.UpdatedAt.Ticks / TimeSpan.TicksPerSecond;
+            foreach (var r in remote)
+            {
+                long ours;
+                if (r.Id != null && mine.TryGetValue(r.Id, out ours) && ours > r.UpdatedAt.Ticks / TimeSpan.TicksPerSecond) return true;
+            }
+            return false;
+        }
+
         void ApplyRoomTasks(string json, bool authoritative)
         {
             if (json == null) return;
@@ -322,6 +337,8 @@ namespace MicroCode.Views
             if (list == null) { Trace("tasks: invalid list ignored"); return; }
             // a poll answer that left the host before our own push landed must not undo it (the WS echo is authoritative)
             if (!authoritative && (DateTime.UtcNow - _tasksPushedAt).TotalMilliseconds < 1500) return;
+            // ...nor may one that arrives later than that: a poll answer that has an older copy of a task we changed since is stale
+            if (!authoritative && IsStaleTaskList(list, Tasks.Tasks)) { Trace("tasks: stale poll list ignored"); return; }
             Tasks.ApplyRemoteTasks(list);
         }
 
