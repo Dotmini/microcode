@@ -1,0 +1,19 @@
+name: Windows branch check
+on:
+  push:
+    branches: ["claude/windows-parity-**"]
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: cmd
+        working-directory: Windows/MicroCodeNative
+        run: call build.cmd out-ci
+      - name: Tests
+        shell: cmd
+        working-directory: Windows/MicroCodeNative
+        run: call tests\run-tests.cmd
