@@ -39,6 +39,7 @@ static class ShellTests
             TestVsix(root);
             TestEmbedded();
             TestCloudGpu();
+            TestNotebookRemote();
         }
         catch (Exception ex) { Check(false, "Unhandled exception: " + ex); }
         finally { try { Directory.Delete(root, true); } catch { } }
@@ -289,5 +290,13 @@ static class ShellTests
         Check(CloudGpuService.IdleTimeoutMinutes == 60 && CloudGpuService.MaxSessionBudgetThb == 0, "Cloud GPU guardrail defaults match the Mac (no cap, 60 min idle)");
         Check(CloudGpuService.TopUpPackages.Length == 4 && CloudGpuService.TopUpPackages[1][0] == "gpu_500", "Cloud GPU top-up packages");
         Check(CloudGpuService.TopUpAsync(null, 50).Result.Item2 == "Minimum top-up is ฿100.", "Cloud GPU custom top-up minimum");
+    }
+
+    static void TestNotebookRemote()
+    {
+        Check(NbRemote.MissingPackage("Traceback ...\nModuleNotFoundError: No module named 'sklearn.linear_model'") == "scikit-learn" && NbRemote.MissingPackage("ModuleNotFoundError: No module named 'requests'") == "requests" && NbRemote.MissingPackage("ok") == null, "Auto ENV maps a missing module to its pip package");
+        string cmd = NbRemote.BuildCommand("print(1)", "numpy");
+        Check(cmd.Contains("$HOME/.microcode/venv") && cmd.Contains("-m pip install -q numpy") && cmd.Contains("print(1)"), "Auto ENV runs cells in ~/.microcode/venv and installs on demand");
+        Check(!NbRemote.BuildCommand("x", "evil; rm -rf /").Contains("pip install"), "Auto ENV refuses an unsafe package name");
     }
 }
