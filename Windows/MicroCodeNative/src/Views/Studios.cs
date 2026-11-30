@@ -787,12 +787,263 @@ namespace MicroCode.Views
         }
     }
 
+    /// <summary>ProteinStructureDocument (ScienceService.loadStructure): atoms of a PDB or PDBx/mmCIF file and the counts
+    /// shown under the structure preview.</summary>
+    public class ProteinStructure
+    {
+        public class Atom { public double X, Y, Z, B; public string Chain = "", Name = "", Res = ""; public int Seq; public bool Het; }
+        public string Name = "", Format = "";
+        public readonly List<Atom> Atoms = new List<Atom>();
+        public int SourceAtomCount, ResidueCount, LigandCount;
+        public List<string> Chains = new List<string>();
+        public double? MeanConfidence;
+        public bool WasDownsampled;
+        /// <summary>CA atoms per chain in file order (the backbone trace that is drawn).</summary>
+        public Dictionary<string, List<Atom>> Backbone = new Dictionary<string, List<Atom>>();
+    }
+
+    public static class ProteinStructureParser
+    {
+        public const int MaxRenderedAtoms = 6000;
+
+        public static ProteinStructure Load(string path)
+        {
+            string ext = Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
+            var s = Parse(File.ReadAllText(path), ext == "cif" || ext == "mmcif" ? "mmcif" : "pdb");
+            s.Name = Path.GetFileName(path);
+            return s;
+        }
+
+        static double D(string v) { double d; return double.TryParse((v ?? "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : double.NaN; }
+        static string Col(string line, int start, int len) { if (line.Length <= start) return ""; return line.Substring(start, Math.Min(len, line.Length - start)).Trim(); }
+
+        public static ProteinStructure Parse(string text, string format)
+        {
+            var s = new ProteinStructure { Format = format == "mmcif" ? "PDBx/mmCIF" : "PDB" };
+            var atoms = new List<ProteinStructure.Atom>();
+            if (format == "mmcif") ParseCif(text ?? "", atoms); else ParsePdb(text ?? "", atoms);
+            s.SourceAtomCount = atoms.Count;
+            var residues = new HashSet<string>(); var ligands = new HashSet<string>();
+            double bSum = 0; int bN = 0;
+            foreach (var a in atoms)
+            {
+                if (!s.Chains.Contains(a.Chain)) s.Chains.Add(a.Chain);
+                if (!a.Het) residues.Add(a.Chain + ":" + a.Seq);
+                else if (a.Res != "HOH" && a.Res != "WAT") ligands.Add(a.Chain + ":" + a.Seq + ":" + a.Res);
+                if (!double.IsNaN(a.B)) { bSum += a.B; bN++; }
+                if (!a.Het && a.Name == "CA")
+                {
+                    List<ProteinStructure.Atom> trace;
+                    if (!s.Backbone.TryGetValue(a.Chain, out trace)) { trace = new List<ProteinStructure.Atom>(); s.Backbone[a.Chain] = trace; }
+                    trace.Add(a);
+                }
+            }
+            s.ResidueCount = residues.Count;
+            s.LigandCount = ligands.Count;
+            if (bN > 0) s.MeanConfidence = bSum / bN;
+            int step = atoms.Count > MaxRenderedAtoms ? (int)Math.Ceiling(atoms.Count / (double)MaxRenderedAtoms) : 1;
+            s.WasDownsampled = step > 1;
+            for (int i = 0; i < atoms.Count; i += step) s.Atoms.Add(atoms[i]);
+            return s;
+        }
+
+        static void ParsePdb(string text, List<ProteinStructure.Atom> atoms)
+        {
+            foreach (var line in text.Replace("\r", "").Split('\n'))
+            {
+                bool atom = line.StartsWith("ATOM  ") || line.StartsWith("ATOM "), het = line.StartsWith("HETATM");
+                if (line.StartsWith("ENDMDL")) break; // first model only
+                if (!atom && !het) continue;
+                int seq; int.TryParse(Col(line, 22, 4), out seq);
+                var a = new ProteinStructure.Atom { Name = Col(line, 12, 4), Res = Col(line, 17, 3), Chain = Col(line, 21, 1), Seq = seq, X = D(Col(line, 30, 8)), Y = D(Col(line, 38, 8)), Z = D(Col(line, 46, 8)), B = D(Col(line, 60, 6)), Het = het };
+                if (double.IsNaN(a.X) || double.IsNaN(a.Y) || double.IsNaN(a.Z)) continue;
+                atoms.Add(a);
+            }
+        }
+
+        static List<string> CifTokens(string line)
+        {
+            var list = new List<string>();
+            int i = 0;
+            while (i < line.Length)
+            {
+                if (char.IsWhiteSpace(line[i])) { i++; continue; }
+                if (line[i] == '\'' || line[i] == '"')
+                {
+                    char q = line[i]; int end = line.IndexOf(q, i + 1);
+                    if (end < 0) end = line.Length;
+                    list.Add(line.Substring(i + 1, end - i - 1)); i = end + 1; continue;
+                }
+                int j = i; while (j < line.Length && !char.IsWhiteSpace(line[j])) j++;
+                list.Add(line.Substring(i, j - i)); i = j;
+            }
+            return list;
+        }
+
+        static void ParseCif(string text, List<ProteinStructure.Atom> atoms)
+        {
+            var lines = text.Replace("\r", "").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (lines[i].Trim() != "loop_") continue;
+                var cols = new List<string>();
+                int k = i + 1;
+                while (k < lines.Length && lines[k].StartsWith("_atom_site.")) { cols.Add(lines[k].Trim().Substring(11)); k++; }
+                if (cols.Count == 0) continue;
+                Func<string, int> idx = n => cols.IndexOf(n);
+                int cGroup = idx("group_PDB"), cX = idx("Cartn_x"), cY = idx("Cartn_y"), cZ = idx("Cartn_z"), cB = idx("B_iso_or_equiv"),
+                    cName = idx("label_atom_id"), cRes = idx("label_comp_id"), cChain = idx("auth_asym_id") >= 0 ? idx("auth_asym_id") : idx("label_asym_id"),
+                    cSeq = idx("auth_seq_id") >= 0 ? idx("auth_seq_id") : idx("label_seq_id"), cModel = idx("pdbx_PDB_model_num");
+                string firstModel = null;
+                for (; k < lines.Length; k++)
+                {
+                    string l = lines[k];
+                    if (l.StartsWith("#") || l.StartsWith("loop_") || l.StartsWith("_")) break;
+                    var tk = CifTokens(l);
+                    if (tk.Count < cols.Count) continue;
+                    if (cModel >= 0) { if (firstModel == null) firstModel = tk[cModel]; else if (tk[cModel] != firstModel) break; }
+                    int seq; int.TryParse(cSeq >= 0 ? tk[cSeq] : "0", out seq);
+                    var a = new ProteinStructure.Atom
+                    {
+                        Het = cGroup >= 0 && tk[cGroup] == "HETATM", X = D(tk[cX]), Y = D(tk[cY]), Z = D(tk[cZ]), B = cB >= 0 ? D(tk[cB]) : double.NaN,
+                        Name = cName >= 0 ? tk[cName].Trim('"') : "", Res = cRes >= 0 ? tk[cRes] : "", Chain = cChain >= 0 ? tk[cChain] : "", Seq = seq
+                    };
+                    if (cX < 0 || double.IsNaN(a.X) || double.IsNaN(a.Y) || double.IsNaN(a.Z)) continue;
+                    atoms.Add(a);
+                }
+                return;
+            }
+        }
+
+        /// <summary>Science project index (ScienceProjectContext): artifact files by kind, skipping build / VCS folders.</summary>
+        public static Dictionary<string, List<string>> IndexArtifacts(string root, int maxFiles)
+        {
+            var d = new Dictionary<string, List<string>> { { "Structures", new List<string>() }, { "Sequences", new List<string>() }, { "Results", new List<string>() }, { "Papers", new List<string>() } };
+            if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return d;
+            var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".git", "node_modules", ".venv", "venv", "__pycache__", "build", "dist", ".microcode" };
+            var stack = new Stack<string>();
+            stack.Push(root);
+            int seen = 0;
+            while (stack.Count > 0 && seen < maxFiles)
+            {
+                string dir = stack.Pop();
+                string[] files, dirs;
+                try { files = Directory.GetFiles(dir); dirs = Directory.GetDirectories(dir); }
+                catch (IOException) { continue; }
+                catch (UnauthorizedAccessException) { continue; }
+                foreach (var f in files.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                {
+                    if (++seen > maxFiles) break;
+                    string k = KindOf(f);
+                    if (k != null) d[k].Add(f);
+                }
+                foreach (var sub in dirs) if (!skip.Contains(Path.GetFileName(sub))) stack.Push(sub);
+            }
+            return d;
+        }
+
+        public static string KindOf(string path)
+        {
+            switch (Path.GetExtension(path).TrimStart('.').ToLowerInvariant())
+            {
+                case "pdb": case "ent": case "cif": case "mmcif": return "Structures";
+                case "fasta": case "fa": case "faa": case "fna": case "a3m": return "Sequences";
+                case "png": case "jpg": case "jpeg": case "gif": case "webp": case "bmp": case "tiff": case "svg": case "html": case "htm": case "csv": case "tsv": return "Results";
+                case "tex": case "bib": case "pdf": return "Papers";
+                default: return null;
+            }
+        }
+    }
+
+    /// <summary>Protein preview (the Mac renders SceneKit): an orthographic CA trace / atom cloud, drag to rotate.</summary>
+    public class StructureCanvas : FrameworkElement
+    {
+        readonly ProteinStructure _s;
+        double _yaw = 0.6, _pitch = -0.3;
+        Point? _drag;
+        public bool ShowBackbone = true;
+        static readonly Color[] Palette = { Color.FromRgb(10, 132, 255), Color.FromRgb(255, 159, 10), Color.FromRgb(50, 215, 75), Color.FromRgb(191, 90, 242), Color.FromRgb(255, 69, 58), Color.FromRgb(100, 210, 255), Color.FromRgb(255, 214, 10) };
+
+        public StructureCanvas(ProteinStructure s)
+        {
+            _s = s;
+            ClipToBounds = true;
+            Cursor = Cursors.SizeAll;
+            MouseLeftButtonDown += (o, e) => { _drag = e.GetPosition(this); CaptureMouse(); };
+            MouseMove += (o, e) =>
+            {
+                if (_drag == null) return;
+                var p = e.GetPosition(this);
+                _yaw += (p.X - _drag.Value.X) * 0.01; _pitch += (p.Y - _drag.Value.Y) * 0.01;
+                _drag = p; InvalidateVisual();
+            };
+            MouseLeftButtonUp += (o, e) => { _drag = null; ReleaseMouseCapture(); };
+        }
+
+        protected override void OnRender(DrawingContext dc)
+        {
+            dc.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, ActualWidth, ActualHeight));
+            if (_s.Atoms.Count == 0) return;
+            double cx = _s.Atoms.Average(a => a.X), cy = _s.Atoms.Average(a => a.Y), cz = _s.Atoms.Average(a => a.Z);
+            double r = Math.Max(1, _s.Atoms.Max(a => Math.Sqrt((a.X - cx) * (a.X - cx) + (a.Y - cy) * (a.Y - cy) + (a.Z - cz) * (a.Z - cz))));
+            double scale = Math.Min(ActualWidth, ActualHeight) * 0.45 / r;
+            double cyw = Math.Cos(_yaw), syw = Math.Sin(_yaw), cp = Math.Cos(_pitch), sp = Math.Sin(_pitch);
+            Func<ProteinStructure.Atom, Point> proj = a =>
+            {
+                double x = a.X - cx, y = a.Y - cy, z = a.Z - cz;
+                double x1 = x * cyw + z * syw, z1 = -x * syw + z * cyw;
+                double y1 = y * cp - z1 * sp;
+                return new Point(ActualWidth / 2 + x1 * scale, ActualHeight / 2 - y1 * scale);
+            };
+            int ci = 0;
+            foreach (var chain in _s.Chains)
+            {
+                var c = Palette[ci++ % Palette.Length];
+                List<ProteinStructure.Atom> trace;
+                if (ShowBackbone && _s.Backbone.TryGetValue(chain, out trace) && trace.Count > 1)
+                {
+                    var geo = new StreamGeometry();
+                    using (var g = geo.Open())
+                    {
+                        g.BeginFigure(proj(trace[0]), false, false);
+                        for (int i = 1; i < trace.Count; i++)
+                        {
+                            bool gap = Math.Abs(trace[i].Seq - trace[i - 1].Seq) > 1;
+                            if (gap) g.BeginFigure(proj(trace[i]), false, false);
+                            else g.LineTo(proj(trace[i]), true, true);
+                        }
+                    }
+                    geo.Freeze();
+                    var pen = new Pen(new SolidColorBrush(c), 2.2) { LineJoin = PenLineJoin.Round, StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
+                    pen.Freeze();
+                    dc.DrawGeometry(null, pen, geo);
+                }
+                else
+                {
+                    var b = new SolidColorBrush(Color.FromArgb(170, c.R, c.G, c.B)); b.Freeze();
+                    foreach (var a in _s.Atoms) if (a.Chain == chain && !a.Het) dc.DrawEllipse(b, null, proj(a), 1.6, 1.6);
+                }
+            }
+            var het = new SolidColorBrush(Color.FromRgb(255, 55, 95)); het.Freeze();
+            foreach (var a in _s.Atoms) if (a.Het && a.Res != "HOH" && a.Res != "WAT") dc.DrawEllipse(het, null, proj(a), 2.6, 2.6);
+        }
+    }
+
+    /// <summary>Port of ScienceModeView: "Science · Research workspace" toolbar (workspace picker, Project / Structure /
+    /// Results / Paper, AlphaFold, MedGemma, Analyze in Cells, Research use, Open Artifact); the left column keeps the Windows
+    /// science tools (sequence analysis, PubChem / UniProt / PDB / AlphaFold DB lookups, AlphaFold 3 JSON) where the Mac embeds a
+    /// science-scoped agent chat; workflows are sent to the workspace agent.</summary>
     public class ScienceStudioView : Grid
     {
+        static readonly string[] Panels = { "Project", "Structure", "Results", "Paper" };
+        const string PaperPrompt = "Draft a publication-quality LaTeX paper grounded only in this project's indexed context, memory and artifacts. Inspect the relevant wild-type/mutant structures, sequences, figures, data and methods first. Explain the proposed protein malfunction by separating observations, quantitative results, inferences and hypotheses. Include methods, uncertainty, limitations, reproducibility details and only verified citations/identifiers. Write the result to a .tex file in the workspace and ensure it can be previewed in Science Mode.";
         readonly AppState _app;
-        int _tab;
-        readonly Border _body = new Border();
-        readonly Border _header = new Border();
+        int _tab, _panel;
+        string _root = Defaults.Str("scienceWorkspaceRoot", ""), _artifact, _loadError;
+        Dictionary<string, List<string>> _index;
+        bool _indexing, _showBackbone = true;
+        ProteinStructure _structure;
+        readonly Border _body = new Border(), _toolbar = new Border(), _toolsTabs = new Border(), _panelHost = new Border();
         TextBox _fastaBox, _lookupQuery, _afJobName, _afSeq, _afLigand, _afJsonBox, _lookupOut;
         string _lookupProvider = "PubChem";
         UIElement _proteinResultsPanel;
@@ -801,25 +1052,258 @@ namespace MicroCode.Views
         public ScienceStudioView(AppState app)
         {
             _app = app;
-            Background = Theme.Current.EditorBackground;
+            var t = Theme.Current;
+            Background = t.EditorBackground;
+            if (_root.Length > 0 && !Directory.Exists(_root)) _root = "";
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            RowDefinitions.Add(new RowDefinition { Height = new GridLength(1) });
             RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            Children.Add(_header);
-            Grid.SetRow(_body, 1);
-            Children.Add(_body);
-            BuildHeader();
+            Children.Add(_toolbar);
+            var div = V.Line(t.Separator, true); SetRow(div, 1); Children.Add(div);
+            var split = new Grid();
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 420 });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(4) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 360 });
+            var left = new DockPanel();
+            DockPanel.SetDock(_toolsTabs, Dock.Top);
+            left.Children.Add(_toolsTabs);
+            left.Children.Add(_body);
+            split.Children.Add(left);
+            var gs = new GridSplitter { Width = 4, HorizontalAlignment = HorizontalAlignment.Stretch, Background = t.P(0.06) };
+            Grid.SetColumn(gs, 1); split.Children.Add(gs);
+            Grid.SetColumn(_panelHost, 2); split.Children.Add(_panelHost);
+            SetRow(split, 2); Children.Add(split);
+            RenderToolbar();
+            RenderToolsTabs();
             RenderTab();
+            RefreshIndex();
         }
 
-        void BuildHeader()
+        void Send(string prompt)
         {
-            _header.Child = StudioUi.Header("atom", "Science Mode", "Bioinformatics, Chemistry, PubChem / PDB / UniProt & AlphaFold 3",
-                StudioUi.TabBar(new[] { "Protein & FASTA", "PubChem / Bio DB", "AlphaFold 3" }, _tab, delegate(int idx)
+            _app.SwitchToMode(EditorMode.AIAgent);
+            _app.Notify("agent:send:" + prompt);
+        }
+
+        void RenderToolbar()
+        {
+            var t = Theme.Current;
+            Func<string, Action, UIElement> btn = (label, act) => V.Button(V.Box(V.T(label, 11, FontWeights.Medium, t.Primary), V.P(9, 4), t.P(0.07), 5, t.P(0.1), 1), act);
+            var seg = StudioUi.TabBar(Panels, _panel, i => { _panel = i; RenderToolbar(); RenderPanel(); });
+            var ws = V.Button(V.Box(V.H(5, Sym.Icon("folder", 11, t.Secondary), V.T(_root.Length > 0 ? Path.GetFileName(_root.TrimEnd('\\')) : "Choose research workspace", 11.5, FontWeights.Medium, t.Primary)), V.P(8, 4), t.P(0.05), 5), ChooseWorkspace);
+            ws.ToolTip = _root.Length > 0 ? _root : "Scientific artifacts are kept separate from the Editor workspace.";
+            var row = V.H(12,
+                V.H(6, Sym.Icon("atom", 15, t.Accent), V.T("Science", 14, FontWeights.Bold, t.Primary), V.T("Research workspace", 11, FontWeights.Normal, t.Secondary)),
+                V.Size(V.Line(t.Separator, false), 1, 16), ws, seg, V.Sp(),
+                btn("AlphaFold", () => { _panel = 0; RenderToolbar(); RenderPanel(); Send("Inspect this scientific project's FASTA/A3M, AlphaFold inputs and existing prediction outputs. Validate the input locally, identify the exact configured pipeline, evaluate pLDDT/PAE/pTM/ipTM where available, and propose or run only a reproducible locally supported next step. Do not treat predictions as experimental evidence."); }),
+                btn("MedGemma", () => Send("Prepare a MedGemma research workflow for this project. First inspect the available evidence and current model catalog, then state clearly that MedGemma is not currently exposed by the configured provider if unavailable. Specify the inputs, validation protocol and safety limits; do not substitute an unnamed model silently.")),
+                btn("Analyze in Cells", OpenInCells),
+                V.Box(V.T("Research use", 10, FontWeights.SemiBold, t.SysOrange), V.P(6, 2), t.Op(t.SysOrange, 0.12), 4),
+                btn("Open Artifact", OpenArtifact));
+            _toolbar.Child = V.Box(row, V.P(14, 8), t.PanelBackground, 0);
+        }
+
+        void RenderToolsTabs()
+        {
+            var t = Theme.Current;
+            _toolsTabs.Child = V.Box(StudioUi.TabBar(new[] { "Protein & FASTA", "PubChem / Bio DB", "AlphaFold 3" }, _tab, idx => { _tab = idx; RenderToolsTabs(); RenderTab(); }), V.P(12, 8), null, 0);
+        }
+
+        void ChooseWorkspace()
+        {
+            var p = Native.PickFolder("Choose Research Workspace", _root.Length > 0 ? _root : _app.WorkspaceFolder);
+            if (p == null) return;
+            _root = p; Defaults.Set("scienceWorkspaceRoot", p);
+            _artifact = null; _structure = null;
+            RenderToolbar(); RefreshIndex();
+        }
+
+        void RefreshIndex()
+        {
+            if (_root.Length == 0) { _index = null; RenderPanel(); return; }
+            _indexing = true; RenderPanel();
+            string root = _root;
+            Task.Run(() => ProteinStructureParser.IndexArtifacts(root, 5000)).ContinueWith(tk => Dispatcher.BeginInvoke(new Action(() => { _indexing = false; _index = tk.Result; RenderPanel(); })));
+        }
+
+        void OpenArtifact()
+        {
+            if (_root.Length == 0) { _loadError = "Choose a Science workspace first. Scientific artifacts are kept separate from the Editor workspace."; _panel = 0; RenderToolbar(); RenderPanel(); ChooseWorkspace(); return; }
+            var dlg = new Microsoft.Win32.OpenFileDialog { Title = "Open Scientific Artifact", InitialDirectory = _root };
+            if (dlg.ShowDialog() == true) SelectArtifact(dlg.FileName);
+        }
+
+        /// <summary>routeActiveArtifact: structures open the Structure panel, papers the Paper panel, everything else Results.</summary>
+        void SelectArtifact(string path)
+        {
+            _artifact = path;
+            _structure = null; _loadError = null;
+            string kind = ProteinStructureParser.KindOf(path);
+            string ext = Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
+            _panel = kind == "Structures" ? 1 : (ext == "tex" || ext == "bib" || (kind == "Papers" && ext != "pdf")) ? 3 : (ext == "pdf" && path.IndexOf("paper", StringComparison.OrdinalIgnoreCase) >= 0 ? 3 : 2);
+            RenderToolbar(); RenderPanel();
+            if (kind == "Structures")
+            {
+                Task.Run(() => ProteinStructureParser.Load(path)).ContinueWith(tk => Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    _tab = idx;
-                    BuildHeader();
-                    RenderTab();
-                }));
+                    if (_artifact != path) return;
+                    if (tk.IsFaulted) _loadError = tk.Exception.GetBaseException().Message; else _structure = tk.Result;
+                    RenderPanel();
+                })));
+            }
+        }
+
+        void OpenInCells()
+        {
+            string path = _artifact ?? _root;
+            string code = "# Science Mode → local Cell analysis\nfrom pathlib import Path\n\nartifact = Path(r\"" + path + "\")\nprint(f\"Artifact: {artifact}\")\nprint(f\"Exists: {artifact.exists()}\")\n\n# Add a reproducible local analysis below. Record package versions,\n# random seeds, units, sample size, and output artifact paths.\n";
+            if (NbStore.Docs.Count == 0) NbStore.Load();
+            var doc = NbStore.NewDoc("Science · " + (path.Length > 0 ? Path.GetFileName(path.TrimEnd('\\')) : "analysis"));
+            doc.Cells.Clear();
+            doc.Cells.Add(NbCell.Create("Code", "Python", code));
+            NbStore.Docs.Insert(0, doc);
+            NbStore.ActiveId = doc.Id;
+            NbStore.Save();
+            _app.SwitchToMode(EditorMode.Notebook);
+            if (NotebookView.Current != null) NotebookView.Current.RenderAll();
+        }
+
+        // ── artifact panel ──
+        void RenderPanel()
+        {
+            var t = Theme.Current;
+            var head = V.H(8, V.T(Panels[_panel].ToUpperInvariant(), 10, FontWeights.Bold, t.Secondary), V.Sp());
+            if (_panel == 1 && _structure != null)
+                head.Children.Add(V.H(6, V.T("Backbone", 10.5, FontWeights.Medium, t.Secondary), StudioUi.PillButton(_showBackbone ? "On" : "Off", null, _showBackbone, () => { _showBackbone = !_showBackbone; RenderPanel(); })));
+            UIElement body;
+            switch (_panel)
+            {
+                case 0: body = ProjectPanel(); break;
+                case 1: body = StructurePanel(); break;
+                case 2: body = ResultsPanel(); break;
+                default: body = PaperPanel(); break;
+            }
+            var g = new Grid();
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            g.Children.Add(V.Box(head, V.P(14, 8), t.PanelBackground, 0));
+            Grid.SetRow(body, 1); g.Children.Add(body);
+            _panelHost.Child = g;
+        }
+
+        static UIElement Section(string title, string body)
+        {
+            var t = Theme.Current;
+            var s = V.VLead(4, V.T(title, 11.5, FontWeights.SemiBold, t.Primary), V.Wrap(V.T(body, 11, FontWeights.Normal, t.Secondary), TextAlignment.Left));
+            return V.Self(s, Cross.Stretch);
+        }
+
+        static UIElement Empty(string title, string text, UIElement extra)
+        {
+            var t = Theme.Current;
+            var s = V.VLead(10, V.T(title, 15, FontWeights.SemiBold, t.Primary), V.Self(V.Wrap(V.T(text, 11.5, FontWeights.Normal, t.Secondary), TextAlignment.Left), Cross.Stretch), extra);
+            s.Align = Cross.Stretch;
+            return V.Box(s, V.P(20), null, 0);
+        }
+
+        UIElement ProjectPanel()
+        {
+            var t = Theme.Current;
+            var col = V.VLead(14);
+            col.Align = Cross.Stretch;
+            string name = _root.Length > 0 ? Path.GetFileName(_root.TrimEnd('\\')) : "Choose a research workspace";
+            col.Children.Add(V.Self(V.H(8, V.VLead(3, V.T(name, 14, FontWeights.SemiBold, t.Primary), V.T(_indexing ? "Indexing scientific artifacts…" : _root.Length > 0 ? "Project-aware scientific context is ready" : "Scientific artifacts are kept separate from the Editor workspace.", 11, FontWeights.Normal, t.Secondary)), V.Sp(),
+                _root.Length > 0 ? StudioUi.PillButton("Refresh Context", "arrow.clockwise", false, RefreshIndex) : StudioUi.PillButton("Choose Workspace…", "folder", true, ChooseWorkspace)), Cross.Stretch));
+            if (_loadError != null) col.Children.Add(V.Self(V.Wrap(V.T(_loadError, 11, FontWeights.Normal, t.SysOrange), TextAlignment.Left), Cross.Stretch));
+            var metrics = new System.Windows.Controls.Primitives.UniformGrid { Rows = 1 };
+            foreach (var k in new[] { "Structures", "Sequences", "Results", "Papers" })
+            {
+                int n = _index != null ? _index[k].Count : 0;
+                var tile = V.Box(V.VLead(2, V.T(n.ToString(), 17, FontWeights.SemiBold, t.Primary), V.T(k, 10, FontWeights.Medium, t.Secondary)), V.P(10, 8), t.P(0.035), 6, t.P(0.08), 1);
+                tile.Margin = new Thickness(0, 0, 8, 0);
+                metrics.Children.Add(tile);
+            }
+            col.Children.Add(V.Self(metrics, Cross.Stretch));
+            if (_index != null)
+                foreach (var kv in _index.Where(x => x.Value.Count > 0))
+                {
+                    var wrap = new WrapPanel();
+                    foreach (var f in kv.Value.Take(30))
+                    {
+                        string file = f;
+                        bool sel = file == _artifact;
+                        var chip = V.Button(V.Box(V.H(4, Sym.Icon(kv.Key == "Structures" ? "atom" : kv.Key == "Sequences" ? "text.alignleft" : kv.Key == "Papers" ? "doc.richtext" : "chart.bar", 10, t.Secondary), V.T(Path.GetFileName(f), 10.5, FontWeights.Medium, t.Primary)), V.P(7, 3), sel ? t.A(0.15) : t.P(0.05), 5), () => SelectArtifact(file));
+                        chip.ToolTip = f; chip.Margin = new Thickness(0, 0, 5, 5);
+                        wrap.Children.Add(chip);
+                    }
+                    col.Children.Add(V.Self(V.VLead(5, V.T(kv.Key, 10.5, FontWeights.Bold, t.Secondary), V.Self(wrap, Cross.Stretch)), Cross.Stretch));
+                }
+            col.Children.Add(V.Self(V.Line(t.Separator, true), Cross.Stretch));
+            col.Children.Add(V.T("Scientific workflows", 12, FontWeights.SemiBold, t.Primary));
+            Action<string, string> wf = (title, prompt) => col.Children.Add(V.Self(V.Button(V.Box(V.H(6, V.T(title, 11, FontWeights.Medium, t.Primary), V.Sp(), Sym.Icon("arrow.right", 9, t.Secondary)), V.P(12, 11), t.P(0.035), 5, t.S(0.14), 1), () => Send(prompt)), Cross.Stretch));
+            wf("Analyze project evidence", "Inspect this scientific workspace and build an evidence map. Identify structures, sequences, datasets, figures, scripts and papers; separate observations from hypotheses and recommend the next reproducible analyses.");
+            wf("Compare wild type and mutation", "Find the wild-type and mutant structures or sequences in this project. Compare them using appropriate structural and sequence metrics, inspect confidence, and explain plausible functional consequences without overstating causality.");
+            wf("AlphaFold prediction workflow", "Inspect this project's sequence/MSA and AlphaFold-related files. Validate inputs, assess existing confidence outputs, and propose or execute only the locally configured reproducible next step.");
+            wf("Draft evidence-grounded paper", PaperPrompt);
+            col.Children.Add(V.Self(V.Line(t.Separator, true), Cross.Stretch));
+            col.Children.Add(Section("Context + Memory + local RAG", "The Agent receives a compact index of this project on every Science request, retrieves relevant memory, then reads the exact artifacts it needs. Coordinates and large arrays stay local until explicitly used."));
+            col.Children.Add(Section("Scientific reasoning", "Responses must separate observations, inferences and hypotheses; retain provenance, units, uncertainty, controls, software/model versions and identifiers."));
+            return StudioUi.Scroller(V.Box(col, V.P(16), null, 0));
+        }
+
+        UIElement StructurePanel()
+        {
+            var t = Theme.Current;
+            if (_artifact != null && _structure == null && _loadError == null && ProteinStructureParser.KindOf(_artifact) == "Structures")
+                return V.Vs(10, V.Sp(), new ProgressBar { IsIndeterminate = true, Width = 120, Height = 4 }, V.T("Parsing structure off the main thread…", 11.5, FontWeights.Normal, t.Secondary), V.Sp());
+            if (_structure == null)
+            {
+                var chips = V.H(8);
+                foreach (var c in new[] { "PDB", "mmCIF", "AlphaFold" }) chips.Children.Add(V.Box(V.T(c, 10.5, FontWeights.Medium, t.Secondary), V.P(8, 3), t.P(0.06), 5));
+                return Empty("Protein Structure Preview", _loadError ?? "Open a PDB or PDBx/mmCIF structure. AlphaFold 3 model outputs can be previewed directly.",
+                    V.VLead(10, chips, StudioUi.PillButton("Choose Structure…", "folder", false, OpenArtifact)));
+            }
+            var s = _structure;
+            var g = new Grid();
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.Children.Add(new StructureCanvas(s) { ShowBackbone = _showBackbone, Margin = new Thickness(8) });
+            Func<string, string, UIElement> metric = (l, v) => V.VLead(1, V.T(v, 13, FontWeights.SemiBold, t.Primary), V.T(l, 9.5, FontWeights.Medium, t.Secondary));
+            var meta = V.VLead(8,
+                V.Self(V.H(6, V.T(s.Name, 11, FontWeights.SemiBold, t.Primary), V.Sp(), V.T(s.Format, 9, FontWeights.Normal, t.Secondary)), Cross.Stretch),
+                V.H(18, metric("Atoms", s.SourceAtomCount.ToString()), metric("Residues", s.ResidueCount.ToString()), metric("Chains", s.Chains.Count.ToString()), metric("Ligands", s.LigandCount.ToString()),
+                    s.MeanConfidence.HasValue ? metric("Mean B / confidence", s.MeanConfidence.Value.ToString("0.0", CultureInfo.InvariantCulture)) : null));
+            meta.Align = Cross.Stretch;
+            if (s.WasDownsampled) meta.Children.Add(V.T("Rendering is sampled to protect UI performance; analysis uses the complete parsed structure.", 10, FontWeights.Normal, t.Secondary));
+            var mb = V.Box(meta, V.P(14, 10), t.PanelBackground, 0, t.Separator, 0);
+            mb.BorderThickness = new Thickness(0, 1, 0, 0);
+            Grid.SetRow(mb, 1); g.Children.Add(mb);
+            return g;
+        }
+
+        UIElement ResultsPanel()
+        {
+            if (_artifact == null || ProteinStructureParser.KindOf(_artifact) == "Structures")
+                return Empty("Results preview", "Select a figure, PDF, HTML result, table, or sequence from the project tree. It opens here without leaving Science Mode.", null);
+            return FilePreview.ForItem(new PreviewItem { Id = "science:" + _artifact, Path = _artifact, Title = Path.GetFileName(_artifact), Kind = FileKinds.Detect(_artifact) }, _app);
+        }
+
+        UIElement PaperPanel()
+        {
+            var t = Theme.Current;
+            string ext = _artifact != null ? Path.GetExtension(_artifact).TrimStart('.').ToLowerInvariant() : "";
+            if (ext == "tex" || ext == "pdf")
+            {
+                var g = new Grid();
+                g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+                g.Children.Add(V.Box(V.H(8, V.T(Path.GetFileName(_artifact), 11, FontWeights.SemiBold, t.Primary), V.Sp(), StudioUi.PillButton("Revise with Science Agent", "sparkles", false, () => Send(PaperPrompt))), V.P(12, 6), null, 0));
+                var prev = FilePreview.ForItem(new PreviewItem { Id = "science:" + _artifact, Path = _artifact, Title = Path.GetFileName(_artifact), Kind = FileKinds.Detect(_artifact) }, _app);
+                Grid.SetRow(prev, 1); g.Children.Add(prev);
+                return g;
+            }
+            return Empty("Scientific paper workspace", "Select a .tex or PDF paper to preview it here, or ask the Science Agent to draft a reproducible LaTeX paper from project evidence, context and memory.",
+                StudioUi.PillButton("Draft LaTeX Paper", "doc.richtext", true, () => Send(PaperPrompt)));
         }
 
         void RenderTab()
@@ -1002,6 +1486,9 @@ namespace MicroCode.Views
         public string ProxyJump = "";
         public string Protocol = "ssh";
         public string RemotePath = ".";
+        /// <summary>Cloud preset id (aws, gcp, digitalocean, runpod, azure) or empty for a custom VPS.</summary>
+        public string Provider = "";
+        public DateTime? LastConnected;
         public bool IsCustom;
     }
 
@@ -1123,6 +1610,7 @@ namespace MicroCode.Views
                     ProxyJump = DJ.Str(d, "proxyJump") ?? "",
                     Protocol = DJ.Str(d, "protocol") ?? "ssh",
                     RemotePath = DJ.Str(d, "remotePath") ?? ".",
+                    Provider = DJ.Str(d, "provider") ?? "",
                     IsCustom = true
                 });
             }
@@ -1141,7 +1629,7 @@ namespace MicroCode.Views
                     {
                         { "id", p.Id }, { "name", p.Name }, { "hostName", p.HostName },
                         { "user", p.User }, { "port", p.Port }, { "identityFile", p.IdentityFile },
-                        { "proxyJump", p.ProxyJump }, { "protocol", p.Protocol }, { "remotePath", p.RemotePath }
+                        { "proxyJump", p.ProxyJump }, { "protocol", p.Protocol }, { "remotePath", p.RemotePath }, { "provider", p.Provider ?? "" }
                     });
                 }
             }
@@ -1264,19 +1752,140 @@ namespace MicroCode.Views
         }
     }
 
+    /// <summary>known_hosts handling for the host-key prompt: BatchMode SSH refuses unknown hosts, so before the first
+    /// connection the key is fetched (ssh-keyscan), its fingerprint shown, and appended to ~/.ssh/known_hosts on Trust.</summary>
+    public static class SshHostKeys
+    {
+        public class Fingerprint { public int Bits; public string Hash = "", Type = ""; }
+
+        public static string KnownHostsPath { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh", "known_hosts"); } }
+
+        /// <summary>The name OpenSSH files a host under: "host", or "[host]:port" off port 22.</summary>
+        public static string HostPattern(string host, int port) { return port > 0 && port != 22 ? "[" + host + "]:" + port : host; }
+
+        static string Tool(string name) { return StudioProcess.FindExecutable(@"C:\Windows\System32\OpenSSH\" + name + ".exe", name + ".exe", name); }
+
+        public static bool IsKnown(string host, int port)
+        {
+            string keygen = Tool("ssh-keygen");
+            if (keygen == null || !File.Exists(KnownHostsPath)) return false;
+            var r = StudioProcess.Run(keygen, "-F " + StudioProcess.QuoteArg(HostPattern(host, port)) + " -f " + StudioProcess.QuoteArg(KnownHostsPath), null, 8000, null);
+            return r.ExitCode == 0 && r.StdOut.Trim().Length > 0;
+        }
+
+        /// <summary>ssh-keyscan output lines ("host keytype base64"), comments dropped.</summary>
+        public static List<string> Scan(string host, int port, out string error)
+        {
+            error = "";
+            var lines = new List<string>();
+            string scan = Tool("ssh-keyscan");
+            if (scan == null) { error = "ssh-keyscan.exe not found (install the Windows OpenSSH Client feature)."; return lines; }
+            var r = StudioProcess.Run(scan, "-T 6 -p " + (port > 0 ? port : 22) + " " + StudioProcess.QuoteArg(host), null, 15000, null);
+            foreach (var l in (r.StdOut ?? "").Replace("\r", "").Split('\n')) if (l.Trim().Length > 0 && !l.StartsWith("#")) lines.Add(l.Trim());
+            if (lines.Count == 0) error = r.Combined.Trim().Length > 0 ? r.Combined.Trim() : "No host key received from " + host + ".";
+            return lines;
+        }
+
+        /// <summary>Parses `ssh-keygen -lf` output: "256 SHA256:abc… host (ED25519)".</summary>
+        public static List<Fingerprint> ParseFingerprints(string output)
+        {
+            var list = new List<Fingerprint>();
+            foreach (var raw in (output ?? "").Replace("\r", "").Split('\n'))
+            {
+                var m = Regex.Match(raw.Trim(), @"^(\d+)\s+(\S+)\s+.*\(([^)]+)\)\s*$");
+                if (!m.Success) continue;
+                int bits; int.TryParse(m.Groups[1].Value, out bits);
+                list.Add(new Fingerprint { Bits = bits, Hash = m.Groups[2].Value, Type = m.Groups[3].Value });
+            }
+            return list;
+        }
+
+        public static List<Fingerprint> Fingerprints(List<string> keyLines)
+        {
+            string keygen = Tool("ssh-keygen");
+            if (keygen == null || keyLines.Count == 0) return new List<Fingerprint>();
+            string tmp = Path.Combine(Path.GetTempPath(), "mc-hostkey-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".pub");
+            try
+            {
+                File.WriteAllText(tmp, string.Join("\n", keyLines) + "\n");
+                return ParseFingerprints(StudioProcess.Run(keygen, "-lf " + StudioProcess.QuoteArg(tmp), null, 8000, null).StdOut);
+            }
+            finally { try { File.Delete(tmp); } catch { } }
+        }
+
+        public static void Trust(List<string> keyLines)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(KnownHostsPath));
+            string existing = File.Exists(KnownHostsPath) ? File.ReadAllText(KnownHostsPath) : "";
+            var sb = new StringBuilder();
+            if (existing.Length > 0 && !existing.EndsWith("\n")) sb.Append('\n');
+            foreach (var l in keyLines) if (existing.IndexOf(l, StringComparison.Ordinal) < 0) sb.Append(l).Append('\n');
+            File.AppendAllText(KnownHostsPath, sb.ToString());
+        }
+
+        /// <summary>UI thread: true when the host is already known or the user trusts the scanned key; false when declined
+        /// or unreachable (the reason goes to error).</summary>
+        public static bool EnsureTrusted(Window owner, SSHConfigProfile p, out string error)
+        {
+            error = "";
+            string host = !string.IsNullOrWhiteSpace(p.HostName) ? p.HostName : p.Name;
+            int port = p.Port > 0 ? p.Port : 22;
+            if (IsKnown(host, port)) return true;
+            var keys = Scan(host, port, out error);
+            if (keys.Count == 0) return false;
+            var fps = Fingerprints(keys);
+            string list = fps.Count > 0 ? string.Join("\n", fps.Select(f => f.Type + "  " + f.Hash)) : string.Join("\n", keys);
+            var r = MessageBox.Show(owner,
+                "The authenticity of host '" + HostPattern(host, port) + "' can't be established.\n\n" + list +
+                "\n\nCompare the fingerprint with the one your server provider shows before trusting it. Add this host to ~/.ssh/known_hosts and connect?",
+                "Unknown SSH Host Key", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+            if (r != MessageBoxResult.Yes) { error = "Host key not trusted."; return false; }
+            try { Trust(keys); return true; }
+            catch (IOException ex) { error = ex.Message; return false; }
+            catch (UnauthorizedAccessException ex) { error = ex.Message; return false; }
+        }
+    }
+
+    /// <summary>RemoteXView quick cloud presets: default user and key path per provider.</summary>
+    public static class RemoteCloudPresets
+    {
+        public static readonly string[][] All =
+        {
+            // id, display name, icon, default user, key path
+            new[] { "aws", "AWS EC2", "cloud.fill", "ec2-user", "" },
+            new[] { "gcp", "Google Cloud", "network", "google_compute_engine", @"~\.ssh\google_compute_engine" },
+            new[] { "digitalocean", "DigitalOcean", "water.waves", "root", "" },
+            new[] { "runpod", "RunPod GPU", "bolt.horizontal.fill", "root", @"~\.ssh\id_ed25519" },
+            new[] { "azure", "Azure VPS", "square.stack.3d.up.fill", "azureuser", "" }
+        };
+
+        public static string ExpandHome(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !path.StartsWith("~")) return path ?? "";
+            return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + path.Substring(1);
+        }
+    }
+
+    /// <summary>Port of RemoteXView: server list + add form (with cloud presets), and per server a dashboard or, once
+    /// connected, Terminal (interactive ssh in ConPTY) · Files (ls / scp) · Info tabs.</summary>
     public class RemoteXStudioView : Grid
     {
         readonly AppState _app;
         List<SSHConfigProfile> _profiles = new List<SSHConfigProfile>();
-        SSHConfigProfile _selected;
+        SSHConfigProfile _selected, _connected;
+        int _tab; // 0 Terminal, 1 Files, 2 Info
         string _remoteDir = ".";
         List<RemoteEntry> _entries = new List<RemoteEntry>();
-        string _status = "Select a host from ~/.ssh/config or add a custom profile.";
         readonly StackPanel _profileList = new StackPanel();
         readonly StackPanel _fileList = new StackPanel();
-        TextBox _pathBox, _cmdBox, _cmdOut, _newName, _newHost, _newUser, _newPort;
-        string _newProto = "ssh";
+        readonly Border _detail = new Border();
+        TextBox _pathBox, _cmdBox, _cmdOut, _newName, _newHost, _newUser, _newPort, _newKey;
+        string _newProto = "ssh", _newProvider = "";
         readonly TextBlock _statusText;
+        TerminalSession _term;
+        TextBox _termOut, _termIn;
+        readonly StringBuilder _termBuf = new StringBuilder();
+        UIElement _terminalPane, _filesPane;
 
         public RemoteXStudioView() : this(AppState.Shared) { }
         public RemoteXStudioView(AppState app)
@@ -1284,13 +1893,13 @@ namespace MicroCode.Views
             _app = app ?? AppState.Shared;
             var t = Theme.Current;
             Background = t.EditorBackground;
-            _statusText = V.T(_status, 11, FontWeights.Normal, t.Secondary);
+            _statusText = V.T("Select a host from ~/.ssh/config or add a custom profile.", 11, FontWeights.Normal, t.Secondary);
 
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
             Children.Add(StudioUi.Header("server.rack", "Remote Explorer", "OpenSSH / SFTP / FTP Workspace Browser",
-                StudioUi.PillButton("Reload ~/.ssh/config", "arrow.clockwise", false, ReloadProfiles)));
+                StudioUi.PillButton("Import ~/.ssh/config", "arrow.clockwise", false, ReloadProfiles)));
 
             var split = new Grid();
             split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(280) });
@@ -1298,17 +1907,17 @@ namespace MicroCode.Views
             split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             Grid.SetRow(split, 1);
             Children.Add(split);
-
-            var left = BuildLeftPane();
-            split.Children.Add(left);
+            split.Children.Add(BuildLeftPane());
             var sep = V.Line(t.Separator, false);
             Grid.SetColumn(sep, 1);
             split.Children.Add(sep);
-            var right = BuildRightPane();
-            Grid.SetColumn(right, 2);
-            split.Children.Add(right);
-
+            Grid.SetColumn(_detail, 2);
+            split.Children.Add(_detail);
+            _filesPane = BuildFilesPane();
+            _terminalPane = BuildTerminalPane();
+            Unloaded += delegate { };
             ReloadProfiles();
+            RenderDetail();
         }
 
         UIElement BuildLeftPane()
@@ -1318,19 +1927,18 @@ namespace MicroCode.Views
             var hb = StudioUi.InputBox("Host / IP", "", 0, out _newHost);
             var ub = StudioUi.InputBox("User", "root", 0, out _newUser);
             var pb = StudioUi.InputBox("Port", "22", 0, out _newPort);
+            var kb = StudioUi.InputBox("Key path (optional)", "", 0, out _newKey);
 
             var protoRow = V.H(4);
-            var protos = new[] { "ssh", "sftp", "ftp" };
-            for (int i = 0; i < protos.Length; i++)
+            foreach (var pr in new[] { "ssh", "sftp", "ftp" })
             {
-                string pr = protos[i];
-                var btn = StudioUi.PillButton(pr.ToUpperInvariant(), null, pr == _newProto, delegate { _newProto = pr; });
-                protoRow.Children.Add(btn);
+                string proto = pr;
+                protoRow.Children.Add(StudioUi.PillButton(pr.ToUpperInvariant(), null, pr == _newProto, delegate { _newProto = proto; if (proto == "ftp" && _newPort.Text == "22") _newPort.Text = "21"; else if (proto != "ftp" && _newPort.Text == "21") _newPort.Text = "22"; }));
             }
 
             var addForm = V.VLead(6,
                 V.T("Add Custom Profile", 11.5, FontWeights.SemiBold, t.Secondary),
-                nb, hb, V.H(6, V.Flex(ub), V.Size(pb, 64, double.NaN)),
+                nb, hb, V.H(6, V.Flex(ub), V.Size(pb, 64, double.NaN)), kb,
                 protoRow,
                 StudioUi.PillButton("Save Profile", "plus", true, delegate
                 {
@@ -1338,49 +1946,66 @@ namespace MicroCode.Views
                     int pt = 22;
                     int.TryParse(_newPort.Text, out pt);
                     var custom = RemoteProfileStore.LoadCustomProfiles();
-                    custom.Add(new SSHConfigProfile
+                    var prof = new SSHConfigProfile
                     {
                         Name = string.IsNullOrWhiteSpace(_newName.Text) ? _newHost.Text.Trim() : _newName.Text.Trim(),
                         HostName = _newHost.Text.Trim(),
                         User = _newUser.Text.Trim(),
                         Port = pt > 0 ? pt : 22,
+                        IdentityFile = RemoteCloudPresets.ExpandHome(_newKey.Text.Trim()),
                         Protocol = _newProto,
+                        Provider = _newProvider,
                         IsCustom = true
-                    });
+                    };
+                    custom.Add(prof);
                     RemoteProfileStore.SaveCustomProfiles(custom);
-                    _newName.Text = ""; _newHost.Text = "";
+                    _newName.Text = ""; _newHost.Text = ""; _newKey.Text = ""; _newProvider = "";
                     ReloadProfiles();
+                    _selected = _profiles.FirstOrDefault(x => x.Id == prof.Id);
+                    RenderProfiles(); RenderDetail();
                 }));
 
             var leftGrid = new Grid { Background = t.PanelBackground };
+            leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             leftGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            leftGrid.Children.Add(StudioUi.Scroller(V.Box(_profileList, V.P(10), Brushes.Transparent, 0)));
+            leftGrid.Children.Add(V.Box(V.T("REMOTE SERVERS", 10, FontWeights.Bold, t.Secondary), V.P(12, 10, 12, 4), null, 0));
+            var sc = StudioUi.Scroller(V.Box(_profileList, V.P(10), Brushes.Transparent, 0));
+            Grid.SetRow(sc, 1); leftGrid.Children.Add(sc);
             var formBox = V.Box(addForm, V.P(10), t.ElevatedBackground, 0, t.Separator, 1);
-            Grid.SetRow(formBox, 1);
+            Grid.SetRow(formBox, 2);
             leftGrid.Children.Add(formBox);
             return leftGrid;
         }
 
-        UIElement BuildRightPane()
+        void ApplyPreset(string[] preset)
+        {
+            _newProvider = preset[0];
+            _newProto = "ssh";
+            _newName.Text = "New " + preset[1];
+            _newUser.Text = preset[3];
+            _newPort.Text = "22";
+            _newKey.Text = preset[4];
+            _newHost.Focus();
+        }
+
+        UIElement BuildFilesPane()
         {
             var t = Theme.Current;
             var pathInput = StudioUi.InputBox("Remote directory (e.g. /home/user)", ".", 220, out _pathBox);
             var cmdInput = StudioUi.InputBox("Remote command (e.g. uname -a && nvidia-smi)", "pwd && ls -1", 220, out _cmdBox);
             _cmdOut = StudioUi.MultiLineEditor("", true, true);
             _cmdOut.Height = 140;
-
             var right = new Grid();
             right.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             right.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             right.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
             var topBar = V.VLead(6,
                 V.H(6,
                     StudioUi.PillButton("Up", "arrow.up", false, delegate
                     {
                         int slash = _remoteDir.TrimEnd('/').LastIndexOf('/');
-                        _remoteDir = slash > 0 ? _remoteDir.Substring(0, slash) : ".";
+                        _remoteDir = slash > 0 ? _remoteDir.Substring(0, slash) : (slash == 0 ? "/" : ".");
                         _pathBox.Text = _remoteDir;
                         BrowseRemote();
                     }),
@@ -1392,18 +2017,106 @@ namespace MicroCode.Views
                     })),
                 _statusText);
             right.Children.Add(V.Box(topBar, V.P(12, 8), t.PanelBackground, 0));
-
             var filesScroll = StudioUi.Scroller(V.Box(_fileList, V.P(12), Brushes.Transparent, 0));
             Grid.SetRow(filesScroll, 1);
             right.Children.Add(filesScroll);
-
-            var cmdPanel = V.VLead(6,
-                V.H(6, V.Flex(cmdInput), StudioUi.PillButton("Run SSH Cmd", "terminal", true, RunRemoteCmd)),
-                _cmdOut);
+            var cmdPanel = V.VLead(6, V.H(6, V.Flex(cmdInput), StudioUi.PillButton("Run SSH Cmd", "terminal", true, RunRemoteCmd)), _cmdOut);
             var cmdWrap = V.Box(cmdPanel, V.P(12, 8), t.PanelBackground, 0, t.Separator, 1);
             Grid.SetRow(cmdWrap, 2);
             right.Children.Add(cmdWrap);
             return right;
+        }
+
+        UIElement BuildTerminalPane()
+        {
+            var t = Theme.Current;
+            var g = new Grid { Background = t.EditorBackground };
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            _termOut = new TextBox { IsReadOnly = true, FontFamily = UIFonts.Mono, FontSize = 13, Padding = new Thickness(10, 8, 10, 0), BorderThickness = new Thickness(0), Background = Brushes.Transparent, Foreground = t.EditorText, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, TextWrapping = TextWrapping.Wrap, CaretBrush = Brushes.Transparent };
+            g.Children.Add(_termOut);
+            var field = Styles.Field("Type a command and press Enter (Ctrl+C interrupts)", 13, t.EditorText, t.Secondary, out _termIn);
+            _termIn.FontFamily = UIFonts.Mono;
+            var prompt = V.Box(V.H(6, V.Mono("❯", 13, FontWeights.Bold, t.SysGreen), V.Flex(field)), V.P(10, 6), t.PanelBackground, 0);
+            Grid.SetRow(prompt, 1); g.Children.Add(prompt);
+            _termIn.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (_term == null || !_term.IsRunning) return;
+                if (e.Key == Key.C && (Keyboard.Modifiers & ModifierKeys.Control) != 0 && string.IsNullOrEmpty(_termIn.SelectedText)) { _term.WriteInput("\x03"); e.Handled = true; return; }
+                if (e.Key == Key.Enter)
+                {
+                    string cmd = _termIn.Text; _termIn.Text = "";
+                    if (!_term.UsingConPty) TermAppend(cmd + "\n");
+                    _term.WriteInput(cmd + "\r\n");
+                    e.Handled = true;
+                }
+            };
+            return g;
+        }
+
+        void TermAppend(string s)
+        {
+            _termBuf.Append(s);
+            if (_termBuf.Length > 400000) _termBuf.Remove(0, 100000);
+            _termOut.Text = _termBuf.ToString();
+            _termOut.ScrollToEnd();
+        }
+
+        /// <summary>Interactive ssh in ConPTY: password / OTP / passphrase prompts are answered in the terminal itself.</summary>
+        void StartTerminal(SSHConfigProfile p)
+        {
+            StopTerminal();
+            string ssh = RemoteWorkspaceManager.FindSshExe();
+            _termBuf.Clear();
+            if (ssh == null) { TermAppend("OpenSSH ssh.exe not found — enable Settings ▸ Apps ▸ Optional features ▸ OpenSSH Client.\n"); return; }
+            var sb = new StringBuilder();
+            sb.Append(StudioProcess.QuoteArg(ssh)).Append(" -tt ");
+            if (p.Port > 0 && p.Port != 22) sb.Append("-p ").Append(p.Port).Append(" ");
+            if (!string.IsNullOrWhiteSpace(p.IdentityFile)) sb.Append("-i ").Append(StudioProcess.QuoteArg(p.IdentityFile)).Append(" ");
+            if (!string.IsNullOrWhiteSpace(p.ProxyJump)) sb.Append("-J ").Append(StudioProcess.QuoteArg(p.ProxyJump)).Append(" ");
+            sb.Append(RemoteWorkspaceManager.BuildSshTarget(p));
+            _term = new TerminalSession();
+            var session = _term;
+            _term.OutputReceived += raw => { string clean = ConPty.StripAnsi(raw); if (!string.IsNullOrEmpty(clean)) Dispatcher.BeginInvoke(new Action(() => { if (_term == session) TermAppend(clean); })); };
+            _term.Exited += code => Dispatcher.BeginInvoke(new Action(() => { if (_term == session) TermAppend("\n[ssh exited with code " + code + "]\n"); }));
+            TermAppend("$ ssh " + RemoteWorkspaceManager.BuildSshTarget(p) + (p.Port != 22 ? " -p " + p.Port : "") + "\n");
+            if (!_term.Start(sb.ToString(), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), 120, 34)) TermAppend("Could not start ssh.\n");
+        }
+
+        void StopTerminal()
+        {
+            if (_term == null) return;
+            try { _term.Dispose(); } catch { }
+            _term = null;
+        }
+
+        void Connect(SSHConfigProfile p, int tab)
+        {
+            string err;
+            if (p.Protocol != "ftp" && !SshHostKeys.EnsureTrusted(Window.GetWindow(this), p, out err))
+            {
+                _statusText.Text = "Not connected: " + err;
+                MessageBox.Show(Window.GetWindow(this), "Could not verify " + p.Name + ": " + err, "Remote Explorer");
+                return;
+            }
+            _connected = p;
+            p.LastConnected = DateTime.Now;
+            _tab = p.Protocol == "ssh" ? tab : 1;
+            if (p.Protocol == "ssh") StartTerminal(p);
+            _remoteDir = string.IsNullOrEmpty(p.RemotePath) ? "." : p.RemotePath;
+            _pathBox.Text = _remoteDir;
+            RenderProfiles();
+            RenderDetail();
+            if (_tab == 1) BrowseRemote();
+        }
+
+        void Disconnect()
+        {
+            StopTerminal();
+            _connected = null;
+            _entries.Clear();
+            RenderProfiles();
+            RenderDetail();
         }
 
         void ReloadProfiles()
@@ -1411,7 +2124,9 @@ namespace MicroCode.Views
             _profiles = new List<SSHConfigProfile>();
             _profiles.AddRange(SSHConfigParser.ParseDefaultConfig());
             _profiles.AddRange(RemoteProfileStore.LoadCustomProfiles());
+            if (_selected != null) _selected = _profiles.FirstOrDefault(x => x.Id == _selected.Id || (x.Name == _selected.Name && x.HostName == _selected.HostName));
             RenderProfiles();
+            RenderDetail();
         }
 
         void RenderProfiles()
@@ -1420,47 +2135,134 @@ namespace MicroCode.Views
             _profileList.Children.Clear();
             if (_profiles.Count == 0)
             {
-                _profileList.Children.Add(V.T("No SSH hosts found in ~/.ssh/config.", 11.5, FontWeights.Normal, t.Secondary));
+                _profileList.Children.Add(V.Wrap(V.T("No Servers Added. Add your remote Linux servers, Cloud GPUs, or VPS instances to start developing.", 11.5, FontWeights.Normal, t.Secondary), TextAlignment.Left));
                 return;
             }
-            for (int i = 0; i < _profiles.Count; i++)
+            foreach (var p in _profiles)
             {
-                var p = _profiles[i];
+                var prof = p;
                 bool sel = _selected != null && _selected.Id == p.Id;
+                bool online = _connected != null && _connected.Id == p.Id;
                 var row = V.H(6,
                     Sym.Icon(p.IsCustom ? "link" : "server.rack", 12, sel ? Brushes.White : t.Accent),
                     V.Flex(V.VLead(1,
                         V.T(p.Name, 12, FontWeights.SemiBold, sel ? Brushes.White : t.Primary),
                         V.T(p.Protocol.ToUpperInvariant() + " · " + RemoteWorkspaceManager.BuildSshTarget(p) + ":" + p.Port, 10, FontWeights.Normal, sel ? Brushes.White : t.Secondary))));
+                if (online) row.Children.Add(V.Box(V.T("ONLINE", 8.5, FontWeights.Bold, sel ? Brushes.White : t.SysGreen), V.P(5, 1), sel ? Theme.B(Theme.WithAlpha(Colors.White, 0.2)) : t.Op(t.SysGreen, 0.14), 4));
                 if (p.IsCustom)
                 {
-                    var del = V.Button(Sym.Icon("trash", 11, t.SysRed), delegate
+                    row.Children.Add(V.Button(Sym.Icon("trash", 11, sel ? Brushes.White : t.SysRed), delegate
                     {
-                        var custom = RemoteProfileStore.LoadCustomProfiles().Where(x => x.Id != p.Id).ToList();
-                        RemoteProfileStore.SaveCustomProfiles(custom);
-                        if (_selected == p) _selected = null;
+                        if (MessageBox.Show(Window.GetWindow(this), "Delete the server profile \"" + prof.Name + "\"?", "Remote Explorer", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+                        RemoteProfileStore.SaveCustomProfiles(RemoteProfileStore.LoadCustomProfiles().Where(x => x.Id != prof.Id).ToList());
+                        if (_selected != null && _selected.Id == prof.Id) _selected = null;
+                        if (_connected != null && _connected.Id == prof.Id) Disconnect();
                         ReloadProfiles();
-                    });
-                    row.Children.Add(del);
+                    }));
                 }
-                var card = V.Button(V.Box(row, V.P(8, 6), sel ? t.Accent : t.ElevatedBackground, 6), delegate
-                {
-                    _selected = p;
-                    _remoteDir = string.IsNullOrEmpty(p.RemotePath) ? "." : p.RemotePath;
-                    _pathBox.Text = _remoteDir;
-                    RenderProfiles();
-                    BrowseRemote();
-                });
+                var card = V.Button(V.Box(row, V.P(8, 6), sel ? t.Accent : t.ElevatedBackground, 6), delegate { _selected = prof; RenderProfiles(); RenderDetail(); });
                 card.Margin = new Thickness(0, 0, 0, 6);
                 _profileList.Children.Add(card);
             }
         }
 
+        static string SshCommand(SSHConfigProfile p) { return "ssh " + RemoteWorkspaceManager.BuildSshTarget(p) + " -p " + p.Port; }
+
+        void RenderDetail()
+        {
+            var t = Theme.Current;
+            if (_selected == null) { _detail.Child = Welcome(); return; }
+            var p = _selected;
+            bool connected = _connected != null && _connected.Id == p.Id;
+            var head = V.H(8, Sym.Icon("server.rack", 14, t.Accent), V.T(p.Name, 13.5, FontWeights.SemiBold, t.Primary), V.Sp());
+            if (connected)
+            {
+                var labels = p.Protocol == "ssh" ? new[] { "Terminal", "Files", "Info" } : new[] { "Files", "Info" };
+                int active = p.Protocol == "ssh" ? _tab : _tab - 1;
+                head.Children.Add(StudioUi.TabBar(labels, active, i => { _tab = p.Protocol == "ssh" ? i : i + 1; RenderDetail(); if (_tab == 1 && _entries.Count == 0) BrowseRemote(); }));
+            }
+            var copy = V.Button(Sym.Icon("doc.on.doc", 10, t.Secondary), () => { try { Clipboard.SetText(SshCommand(p)); } catch (Exception ex) { Debug.WriteLine("clipboard: " + ex.Message); } });
+            copy.ToolTip = "Copy SSH Command";
+            head.Children.Add(V.Box(V.H(5, V.Mono(RemoteWorkspaceManager.BuildSshTarget(p) + ":" + p.Port, 10.5, FontWeights.Medium, t.Secondary), copy), V.P(8, 3), t.P(0.06), 6));
+            if (connected) head.Children.Add(StudioUi.PillButton("Disconnect", null, false, Disconnect));
+            else head.Children.Add(StudioUi.PillButton("Connect", "bolt.fill", true, () => Connect(p, p.Protocol == "ssh" ? 0 : 1)));
+            var root = new Grid();
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.Children.Add(V.Box(head, V.P(14, 8), t.PanelBackground, 0, t.Separator, 0));
+            UIElement body;
+            if (!connected) body = Dashboard(p);
+            else if (_tab == 0) body = _terminalPane;
+            else if (_tab == 1) body = _filesPane;
+            else body = InfoTab(p);
+            var fe = body as FrameworkElement;
+            if (fe != null && fe.Parent is Panel) ((Panel)fe.Parent).Children.Remove(fe);
+            Grid.SetRow(body, 1);
+            root.Children.Add(body);
+            _detail.Child = root;
+            if (connected && _tab == 0) Dispatcher.BeginInvoke(new Action(() => _termIn.Focus()), System.Windows.Threading.DispatcherPriority.Input);
+        }
+
+        UIElement Dashboard(SSHConfigProfile p)
+        {
+            var t = Theme.Current;
+            Func<string, string, string, UIElement> tile = (title, value, icon) => V.Box(V.VLead(4, V.H(5, Sym.Icon(icon, 10, t.Secondary), V.T(title, 9.5, FontWeights.Bold, t.Secondary)), V.T(value, 12.5, FontWeights.SemiBold, t.Primary)), V.P(14, 10), t.P(0.04), 10, t.P(0.08), 1);
+            var avatar = new Border { Width = 64, Height = 64, CornerRadius = new CornerRadius(32), Background = t.P(0.05), BorderBrush = t.P(0.12), BorderThickness = new Thickness(1), Child = Sym.Icon("terminal", 24, t.Primary) };
+            ((FrameworkElement)avatar.Child).HorizontalAlignment = HorizontalAlignment.Center; ((FrameworkElement)avatar.Child).VerticalAlignment = VerticalAlignment.Center;
+            var col = V.Vs(16, V.Sp(), avatar, V.T(p.Name, 16, FontWeights.Bold, t.Primary), V.Mono(SshCommand(p), 11.5, FontWeights.Normal, t.Secondary),
+                V.H(14, tile("PROTOCOL", p.Protocol.ToUpperInvariant(), "network"), tile("HOST", string.IsNullOrEmpty(p.HostName) ? p.Name : p.HostName, "server.rack"), tile("PORT", p.Port.ToString(), "number"), tile("AUTH", string.IsNullOrWhiteSpace(p.IdentityFile) ? "Key / Password" : "SSH Key", "key.fill")),
+                V.H(14,
+                    p.Protocol == "ssh" ? StudioUi.PillButton("Connect Terminal (SSH)", "terminal", true, () => Connect(p, 0)) : null,
+                    StudioUi.PillButton("Browse Files (SFTP)", "folder", p.Protocol != "ssh", () => Connect(p, 1))),
+                V.Sp());
+            return col;
+        }
+
+        UIElement InfoTab(SSHConfigProfile p)
+        {
+            var t = Theme.Current;
+            Func<string, string, UIElement> row = (l, v) => { var lab = V.T(l, 12, FontWeights.Medium, t.Secondary); lab.Width = 130; return V.H(8, lab, V.Mono(v, 12, FontWeights.Normal, t.Primary)); };
+            var rows = V.VLead(12, V.T("Connection Details", 12.5, FontWeights.SemiBold, t.Primary), row("Name", p.Name), row("Type", p.Protocol.ToUpperInvariant()),
+                row("Host", string.IsNullOrEmpty(p.HostName) ? p.Name : p.HostName), row("Port", p.Port.ToString()), row("Username", p.User));
+            if (!string.IsNullOrEmpty(p.Provider))
+            {
+                var preset = RemoteCloudPresets.All.FirstOrDefault(x => x[0] == p.Provider);
+                rows.Children.Add(row("Cloud Provider", preset != null ? preset[1] : p.Provider));
+            }
+            if (!string.IsNullOrWhiteSpace(p.IdentityFile)) rows.Children.Add(row("Key Path", p.IdentityFile));
+            if (!string.IsNullOrWhiteSpace(p.ProxyJump)) rows.Children.Add(row("Proxy Jump", p.ProxyJump));
+            if (p.LastConnected.HasValue) rows.Children.Add(row("Last Connected", p.LastConnected.Value.ToString("g")));
+            rows.Children.Add(row("Known Host", SshHostKeys.HostPattern(string.IsNullOrEmpty(p.HostName) ? p.Name : p.HostName, p.Port)));
+            return StudioUi.Scroller(V.Box(V.Box(rows, V.P(16), t.P(0.03), 10, t.P(0.08), 1), V.P(20), null, 0));
+        }
+
+        UIElement Welcome()
+        {
+            var t = Theme.Current;
+            var presets = new System.Windows.Controls.Primitives.UniformGrid { Columns = 5 };
+            foreach (var pr in RemoteCloudPresets.All)
+            {
+                var preset = pr;
+                var b = V.Button(V.Box(V.Vs(6, Sym.Icon(pr[2], 16, t.Accent), V.T(pr[1], 11, FontWeights.Medium, t.Primary)), V.P(8, 12), t.P(0.04), 10, t.P(0.08), 1), () => ApplyPreset(preset));
+                b.Margin = new Thickness(0, 0, 8, 0);
+                presets.Children.Add(b);
+            }
+            return V.Vs(14, V.Sp(),
+                Sym.Icon("server.rack", 34, t.P(0.85)),
+                V.T("Remote Explorer", 18, FontWeights.Bold, t.Primary),
+                V.T("Select an existing server from the left sidebar or create a new remote session.", 12, FontWeights.Normal, t.Secondary),
+                V.H(10, StudioUi.PillButton("Add Remote Server", "plus", true, () => _newHost.Focus()), StudioUi.PillButton("Import ~/.ssh/config", "square.and.arrow.down", false, ReloadProfiles)),
+                new Border { Height = 10 },
+                V.T("Quick Cloud Presets", 11, FontWeights.Bold, t.Secondary),
+                V.Size(presets, 560, double.NaN),
+                V.Sp());
+        }
+
         void BrowseRemote()
         {
-            if (_selected == null) { _statusText.Text = "Select a profile first."; return; }
-            _statusText.Text = "Listing " + _remoteDir + " on " + _selected.Name + "...";
-            var prof = _selected;
+            var prof = _connected ?? _selected;
+            if (prof == null) { _statusText.Text = "Select a profile first."; return; }
+            _statusText.Text = "Listing " + _remoteDir + " on " + prof.Name + "...";
             string dir = _remoteDir;
             Task.Run(delegate
             {
@@ -1469,7 +2271,7 @@ namespace MicroCode.Views
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     _entries = entries;
-                    _statusText.Text = string.IsNullOrEmpty(err) ? ("Listed " + entries.Count + " items in " + dir) : ("SSH error: " + err);
+                    _statusText.Text = string.IsNullOrEmpty(err) ? ("Listed " + entries.Count + " items in " + dir) : ("SSH error: " + err.Trim());
                     RenderEntries();
                 }));
             });
@@ -1479,26 +2281,19 @@ namespace MicroCode.Views
         {
             var t = Theme.Current;
             _fileList.Children.Clear();
-            for (int i = 0; i < _entries.Count; i++)
+            foreach (var e in _entries)
             {
-                var e = _entries[i];
+                var entry = e;
                 var row = V.H(8,
                     Sym.Icon(e.IsDirectory ? "folder.fill" : "doc.text", 13, e.IsDirectory ? t.SysBlue : t.Secondary),
                     V.Flex(V.T(e.Name, 12, FontWeights.Medium, t.Primary)),
+                    V.Mono(e.Modified, 10.5, FontWeights.Normal, t.Tertiary),
                     V.Mono(e.IsDirectory ? "<DIR>" : (e.SizeBytes + " B"), 10.5, FontWeights.Normal, t.Secondary),
                     V.Mono(e.Permissions, 10.5, FontWeights.Normal, t.Tertiary));
                 var btn = V.Button(V.Box(row, V.P(8, 5), t.ElevatedBackground, 5), delegate
                 {
-                    if (e.IsDirectory)
-                    {
-                        _remoteDir = e.FullPath;
-                        _pathBox.Text = _remoteDir;
-                        BrowseRemote();
-                    }
-                    else
-                    {
-                        PullAndOpen(e);
-                    }
+                    if (entry.IsDirectory) { _remoteDir = entry.FullPath; _pathBox.Text = _remoteDir; BrowseRemote(); }
+                    else PullAndOpen(entry);
                 });
                 btn.Margin = new Thickness(0, 0, 0, 4);
                 _fileList.Children.Add(btn);
@@ -1507,8 +2302,8 @@ namespace MicroCode.Views
 
         void PullAndOpen(RemoteEntry entry)
         {
-            if (_selected == null) return;
-            var prof = _selected;
+            var prof = _connected ?? _selected;
+            if (prof == null) return;
             string cacheDir = Path.Combine(Path.Combine(Defaults.Dir, "RemoteCache"), prof.Name);
             _statusText.Text = "Pulling " + entry.FullPath + "...";
             Task.Run(delegate
@@ -1517,32 +2312,22 @@ namespace MicroCode.Views
                 string local = RemoteWorkspaceManager.FetchFile(prof, entry.FullPath, cacheDir, out err);
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    if (local != null)
-                    {
-                        _statusText.Text = "Opened " + local;
-                        (_app ?? AppState.Shared).OpenFile(local);
-                    }
-                    else
-                    {
-                        _statusText.Text = "Fetch failed: " + err;
-                    }
+                    if (local != null) { _statusText.Text = "Opened " + local; (_app ?? AppState.Shared).OpenFile(local); }
+                    else _statusText.Text = "Fetch failed: " + err;
                 }));
             });
         }
 
         void RunRemoteCmd()
         {
-            if (_selected == null) { _cmdOut.Text = "Select a host first."; return; }
-            var prof = _selected;
+            var prof = _connected ?? _selected;
+            if (prof == null) { _cmdOut.Text = "Select a host first."; return; }
             string cmd = _cmdBox.Text;
             _cmdOut.Text = "Running on " + prof.Name + "...";
             Task.Run(delegate
             {
                 var r = RemoteWorkspaceManager.RunCommand(prof, cmd, 20000);
-                Dispatcher.BeginInvoke(new Action(delegate
-                {
-                    _cmdOut.Text = "Exit " + r.ExitCode + " (" + r.ElapsedMs + " ms)\n" + r.Combined;
-                }));
+                Dispatcher.BeginInvoke(new Action(delegate { _cmdOut.Text = "Exit " + r.ExitCode + " (" + r.ElapsedMs + " ms)\n" + r.Combined; }));
             });
         }
     }

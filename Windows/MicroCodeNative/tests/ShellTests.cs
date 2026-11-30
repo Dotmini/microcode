@@ -34,6 +34,8 @@ static class ShellTests
             TestSubAgents(root);
             TestInference();
             TestPlayground();
+            TestSsh();
+            TestScience(root);
         }
         catch (Exception ex) { Check(false, "Unhandled exception: " + ex); }
         finally { try { Directory.Delete(root, true); } catch { } }
@@ -182,5 +184,46 @@ static class ShellTests
         Check(PlaygroundData.PathCode("javascript", "a.json", @"C:\tmp\a.json") == "const a_json = 'C:/tmp/a.json';\n", "Playground inserts a forward-slash path for JavaScript");
         Check(PlaygroundData.Icon("x.csv") == "tablecells" && PlaygroundData.Icon("x.bin") == "doc", "Playground data file icons");
         Check(PlaygroundData.Previewable("html") && PlaygroundData.Previewable("markdown") && !PlaygroundData.Previewable("python"), "Playground GUI preview covers HTML and Markdown");
+    }
+
+    static void TestSsh()
+    {
+        Check(SshHostKeys.HostPattern("example.com", 22) == "example.com" && SshHostKeys.HostPattern("10.0.0.5", 2222) == "[10.0.0.5]:2222", "known_hosts host pattern ([host]:port off 22)");
+        var fps = SshHostKeys.ParseFingerprints("256 SHA256:AbCdEf0123456789+/xyz example.com (ED25519)\r\n3072 SHA256:Zz9 example.com (RSA)\nbogus\n");
+        Check(fps.Count == 2 && fps[0].Bits == 256 && fps[0].Hash == "SHA256:AbCdEf0123456789+/xyz" && fps[0].Type == "ED25519" && fps[1].Type == "RSA", "ssh-keygen -lf fingerprint parsing");
+        Check(RemoteCloudPresets.All.Length == 5 && RemoteCloudPresets.All.First(p => p[0] == "aws")[3] == "ec2-user" && RemoteCloudPresets.All.First(p => p[0] == "azure")[3] == "azureuser", "Cloud presets carry the Mac's default users");
+        Check(RemoteCloudPresets.ExpandHome(@"~\.ssh\id_ed25519").StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)) && RemoteCloudPresets.ExpandHome(@"C:\k") == @"C:\k", "Key path ~ expansion");
+    }
+
+    static void TestScience(string root)
+    {
+        string pdb =
+            "HEADER    TEST\n" +
+            "ATOM      1  N   MET A   1      11.104   6.134  -6.504  1.00 80.00           N\n" +
+            "ATOM      2  CA  MET A   1      11.639   6.071  -5.147  1.00 90.00           C\n" +
+            "ATOM      3  CA  ALA A   2      12.000   7.000  -4.000  1.00 70.00           C\n" +
+            "ATOM      4  CA  GLY B   1       1.000   2.000   3.000  1.00 60.00           C\n" +
+            "HETATM    5  C1  LIG A 101       5.000   5.000   5.000  1.00 50.00           C\n" +
+            "HETATM    6  O   HOH A 201       9.000   9.000   9.000  1.00 30.00           O\n" +
+            "ENDMDL\n" +
+            "ATOM      7  CA  MET A   1      99.000  99.000  99.000  1.00 10.00           C\n";
+        var s = ProteinStructureParser.Parse(pdb, "pdb");
+        Check(s.SourceAtomCount == 6 && s.ResidueCount == 3 && s.Chains.Count == 2 && s.LigandCount == 1, "PDB parse: atoms, residues, chains, ligands (waters excluded, first model only)");
+        Check(s.MeanConfidence.HasValue && Math.Abs(s.MeanConfidence.Value - 63.333) < 0.01 && s.Backbone["A"].Count == 2 && s.Backbone["B"].Count == 1, "PDB parse: mean B-factor and CA backbone per chain");
+        string cif =
+            "data_test\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.B_iso_or_equiv\n_atom_site.pdbx_PDB_model_num\n" +
+            "ATOM 1 CA MET A 1 1.0 2.0 3.0 91.5 1\nATOM 2 CA ALA A 2 2.0 3.0 4.0 88.5 1\nHETATM 3 \"C1'\" NAG A 301 0.5 0.5 0.5 70.0 1\nATOM 4 CA MET A 1 9.0 9.0 9.0 10.0 2\n#\n";
+        var c = ProteinStructureParser.Parse(cif, "mmcif");
+        Check(c.Format == "PDBx/mmCIF" && c.SourceAtomCount == 3 && c.ResidueCount == 2 && c.LigandCount == 1 && c.Backbone["A"].Count == 2, "mmCIF parse: atom_site loop, quoted atom ids, first model only");
+        Check(ProteinStructureParser.KindOf("x.cif") == "Structures" && ProteinStructureParser.KindOf("x.a3m") == "Sequences" && ProteinStructureParser.KindOf("fig.png") == "Results" && ProteinStructureParser.KindOf("paper.tex") == "Papers" && ProteinStructureParser.KindOf("x.py") == null, "Science artifact kinds");
+        string ws = Path.Combine(root, "science-ws");
+        Directory.CreateDirectory(Path.Combine(ws, "data"));
+        Directory.CreateDirectory(Path.Combine(ws, "node_modules"));
+        File.WriteAllText(Path.Combine(ws, "data", "wt.pdb"), pdb);
+        File.WriteAllText(Path.Combine(ws, "seq.fasta"), ">a\nMA\n");
+        File.WriteAllText(Path.Combine(ws, "node_modules", "skip.pdb"), pdb);
+        File.WriteAllText(Path.Combine(ws, "paper.tex"), "\\documentclass{article}");
+        var idx = ProteinStructureParser.IndexArtifacts(ws, 1000);
+        Check(idx["Structures"].Count == 1 && idx["Sequences"].Count == 1 && idx["Papers"].Count == 1 && idx["Results"].Count == 0, "Science project index skips node_modules");
     }
 }
