@@ -443,6 +443,27 @@ namespace MicroCode.Views
             var comp = Pill(compRow, 6.5, null, null, null, null, null, null, "Select Compute Engine: " + ComputeTargets.Display(target));
             comp.MenuItems = ComputeMenu;
             bar.Children.Add(comp);
+            if (target == "Your Cloud (SSH)")
+            {
+                // Auto SSH server (Remote Explorer profiles) + Auto ENV badge, as on the Mac toolbar
+                var active = NbRemote.Active();
+                var srvRow = V.H(4, Sym.Icon("server.rack", 10, t.Secondary, FontWeights.Medium), V.T(active != null ? active.Name : "Auto SSH", 10, FontWeights.Medium, t.Primary), Sym.Icon("chevron.down", 7.5, t.S(0.8), FontWeights.SemiBold));
+                var srv = Pill(srvRow, 6.5, null, null, null, null, null, null, "Active SSH Compute Server (Auto-synced with Remote Explorer)");
+                srv.MenuItems = () =>
+                {
+                    var servers = NbRemote.Servers();
+                    if (servers.Count == 0) return new List<MenuItemSpec> { new MenuItemSpec { Title = "No servers — add one in Remote Explorer (SSH)", Disabled = true } };
+                    string cur = active != null ? active.Name : "";
+                    return servers.Select(s => new MenuItemSpec { Title = s.Name, Icon = "server.rack", Checked = s.Name == cur, Action = () => { NbRemote.SelectedName = s.Name; RenderToolbar(); } }).ToList();
+                };
+                bar.Children.Add(srv);
+                if (!compact)
+                {
+                    var env = V.Box(V.H(3, V.Dot(5, t.SysGreen), V.T("Auto ENV", 9.5, FontWeights.SemiBold, t.SysGreen)), V.P(6, 2), NbColor.Alpha(t.SysGreen, 0.12), 4.5);
+                    env.ToolTip = "Remote Python Environment: Auto venv (~/.microcode/venv) with on-demand package installation";
+                    bar.Children.Add(env);
+                }
+            }
 
             // live variables pill
             int varCount = Kernel.Variables.Count;
@@ -968,14 +989,16 @@ namespace MicroCode.Views
                 }
                 if (target == "Your Cloud (SSH)")
                 {
-                    string sshHost = Defaults.Str("cloudGpuSshTarget", "");
+                    var remoteProf = NbRemote.Active();
+                    if (remoteProf == null) { done(Finalize(c, "⚠ No SSH server selected — add one in Remote Explorer (SSH) and pick it from the Auto SSH menu.", null, null, null, true)); return; }
+                    string remoteCode = c.Content ?? "";
                     System.Threading.Tasks.Task.Run(() =>
                     {
                         var swRemote = System.Diagnostics.Stopwatch.StartNew();
-                        var prof = new SSHConfigProfile { Name = sshHost, HostName = sshHost };
-                        int at = sshHost.IndexOf('@');
-                        if (at > 0) { prof.User = sshHost.Substring(0, at); prof.HostName = sshHost.Substring(at + 1); prof.Name = prof.HostName; }
-                        var res = RemoteWorkspaceManager.RunCommand(prof, "python3 - <<'__MC_EOF__'\n" + (c.Content ?? "") + "\n__MC_EOF__", 60000);
+                        // Auto ENV: run in ~/.microcode/venv; a missing module is installed once and the cell re-runs
+                        var res = RemoteWorkspaceManager.RunCommand(remoteProf, NbRemote.BuildCommand(remoteCode, null), 120000);
+                        string pkg = NbRemote.MissingPackage(res.StdErr + "\n" + res.StdOut);
+                        if (pkg != null) res = RemoteWorkspaceManager.RunCommand(remoteProf, NbRemote.BuildCommand(remoteCode, pkg), 300000);
                         swRemote.Stop();
                         Dispatcher.BeginInvoke(new Action(() =>
                         {

@@ -17,6 +17,7 @@ rem   SubscriptionTests   Web Subscription (Code Assist, Codex, Claude OAuth), E
 rem   AgentLoopTests      agent loop parity: retry/Retry-After, failover, continuation, compaction, stall guard, plan-mode gate, parallel tools, turn_context
 rem   TranscriptTests     Inline Edit patch engine (Ctrl+K), diff hunks, stream throttle, autoscroll, concurrent chats, PROBLEMS / ANALYSIS
 rem   AcpTests            ACP host (JSON-RPC sessions, fs/terminal, permissions, cancel), --acp-server, sub-agent depth/concurrency/swarm
+rem   ShellTests          keymap file, Runtime Manager versions, New File rules, commit quoting, SubAgent Monitor adapter, model discovery
 setlocal
 set FW=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319
 set WPF=%FW%\WPF
@@ -61,6 +62,8 @@ if errorlevel 1 set FAILED=1
 call :suite TranscriptTests
 if errorlevel 1 set FAILED=1
 call :suite AcpTests
+if errorlevel 1 set FAILED=1
+call :suite ShellTests
 if errorlevel 1 set FAILED=1
 exit /b %FAILED%
 

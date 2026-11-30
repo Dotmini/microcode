@@ -42,7 +42,10 @@ namespace MicroCode.Views
             Title = DotminiNet.StandaloneAI ? "MicroCode AI" : "MicroCode";
             var wa = SystemParameters.WorkArea;
             Width = Math.Min(1440, wa.Width * 0.92); Height = Math.Min(900, wa.Height * 0.92);
-            MinWidth = Math.Min(860, wa.Width); MinHeight = Math.Min(560, wa.Height);
+            // README §1.1: min content 1200×800, never below the hard minimum 720×480 (small screens get the work area)
+            MinWidth = Math.Max(Math.Min(720, wa.Width), Math.Min(1200, wa.Width)); MinHeight = Math.Max(Math.Min(480, wa.Height), Math.Min(800, wa.Height));
+            Width = Math.Max(Width, MinWidth); Height = Math.Max(Height, MinHeight);
+            TaskbarItemInfo = new TaskbarItemInfo();
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
@@ -75,22 +78,136 @@ namespace MicroCode.Views
             }
             _revealed = app.SidebarVisible ? app.SidebarWidth : 0;
 
-            SourceInitialized += delegate { Native.StyleWindow(this, Theme.Current.IsDark); };
+            SourceInitialized += delegate { Native.StyleWindow(this, Theme.Current.IsDark); ApplyBackdrop(); };
             StateChanged += delegate { _root.Margin = WindowState == WindowState.Maximized ? MaximizedInset() : new Thickness(0); };
             app.Changed += OnChanged;
             Closing += delegate(object s, System.ComponentModel.CancelEventArgs e)
             {
+                // README §1.1 / MicroCodeApp.swift windowShouldClose: closing while an AI task runs only hides the window
+                if (!_quitting && AgentRunner.IsWorkspaceRunActive && ShowInTaskbar) { e.Cancel = true; HideToTray(false); return; }
                 var dirty = _app.OpenFiles.Where(f => f.IsUnsaved).ToList();
                 if (dirty.Count > 0)
                 {
+                    if (!IsVisible) RestoreFromTray();
                     var r = MessageBox.Show(this, "You have " + dirty.Count + " unsaved file(s). Save before closing?", "MicroCode", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
-                    if (r == MessageBoxResult.Cancel) { e.Cancel = true; return; }
+                    if (r == MessageBoxResult.Cancel) { e.Cancel = true; _quitting = false; _quitAfterRun = false; return; }
                     if (r == MessageBoxResult.Yes) foreach (var f in dirty) _app.Save(f);
                 }
                 Defaults.Flush();
             };
+            Closed += delegate { if (_tray != null) _tray.Dispose(); AgentRunner.RunStateChanged -= OnAgentRunState; };
+            AgentRunner.RunStateChanged += OnAgentRunState;
+            Keymap.Load();
+            Keymap.Watch();
+            Keymap.Changed += () => Dispatcher.BeginInvoke(new Action(InstallShortcuts));
             InstallShortcuts();
             Render();
+            // re-register CLI agents configured in Agent & Ecosystem Settings (path / launch arguments) with the ACP host
+            System.Threading.Tasks.Task.Run(() => { try { AgentConnectionCatalog.ApplySaved(); } catch (Exception ex) { System.Diagnostics.Debug.WriteLine("acp adapters: " + ex.Message); } });
+        }
+
+        // MARK: - Background AI: hide to tray, taskbar "AI" badge, quit confirmation (MicroCodeApp.swift:680-770)
+        TrayIcon _tray;
+        bool _quitting, _quitAfterRun;
+
+        void OnAgentRunState(bool active)
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                UpdateRunBadge();
+                if (active) return;
+                // runs can chain (queued messages): settle for a moment before treating the agent as finished
+                var settle = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+                settle.Tick += delegate
+                {
+                    settle.Stop();
+                    if (AgentRunner.IsWorkspaceRunActive) return;
+                    UpdateRunBadge();
+                    if (_quitAfterRun) { AgentStore.Save(); _quitting = true; Close(); return; }
+                    if (!IsVisible && _tray != null && _tray.IsVisible)
+                    {
+                        _tray.Show("MicroCode — AI task finished");
+                        _tray.Balloon("MicroCode AI ทำงานเสร็จแล้ว", "คลิกเพื่อกลับมาดูผลลัพธ์");
+                    }
+                };
+                settle.Start();
+            }));
+        }
+
+        void UpdateRunBadge()
+        {
+            bool running = AgentRunner.IsWorkspaceRunActive;
+            if (TaskbarItemInfo != null)
+            {
+                TaskbarItemInfo.Overlay = running ? TaskbarBadge.AI : null;
+                TaskbarItemInfo.Description = running ? "MicroCode — AI is working" : null;
+            }
+            if (_tray != null && _tray.IsVisible) _tray.Show(running ? "MicroCode AI — working in the background" : "MicroCode");
+        }
+
+        void EnsureTray()
+        {
+            if (_tray != null) return;
+            _tray = new TrayIcon();
+            _tray.Activated += RestoreFromTray;
+            _tray.Menu.Add(Tuple.Create<string, Action>("Show MicroCode", RestoreFromTray));
+            _tray.Menu.Add(Tuple.Create<string, Action>(null, null));
+            _tray.Menu.Add(Tuple.Create<string, Action>("Quit MicroCode", RequestQuit));
+        }
+
+        void HideToTray(bool quitWhenDone)
+        {
+            EnsureTray();
+            if (quitWhenDone) _quitAfterRun = true;
+            _tray.Show("MicroCode AI — working in the background");
+            Hide();
+            if (quitWhenDone) _tray.Balloon("MicroCode AI จะปิดแอปอัตโนมัติเมื่อทำเสร็จ", "ระบบกำลังทำงานต่อเบื้องหลังและจะบันทึกข้อมูลก่อนปิดแอปให้อัตโนมัติ");
+            else _tray.Balloon("MicroCode AI กำลังทำงานต่อเบื้องหลัง", "หน้าต่างถูกซ่อนไว้โดยไม่ตัดการทำงานของ AI คลิกไอคอน MicroCode ในถาดระบบเพื่อกลับมาดูผลลัพธ์ได้ตลอดเวลา");
+        }
+
+        public void RestoreFromTray()
+        {
+            Show();
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            Native.BringToFront(this);
+            if (_tray != null) _tray.Hide();
+            UpdateRunBadge();
+        }
+
+        /// <summary>Exit MicroCode / tray Quit: asks first while an AI task runs (the macOS 4-choice dialog, Thai copy).</summary>
+        public void RequestQuit()
+        {
+            if (!AgentRunner.IsWorkspaceRunActive) { _quitting = true; if (!IsVisible) RestoreFromTray(); Close(); return; }
+            if (!IsVisible) RestoreFromTray();
+            int choice = QuitWhileRunningDialog.Ask(this);
+            if (choice == 0) HideToTray(false);
+            else if (choice == 1) HideToTray(true);
+            else if (choice == 2) { AgentStore.Save(); _quitting = true; Close(); }
+        }
+
+        // MARK: - Mica / Acrylic for the glass themes (falls back to the opaque theme colors on Windows 10)
+        static bool _backdropOn;
+        /// <summary>The shell's background: the theme's workspace color, or a translucent tint of it over Mica.</summary>
+        public static Brush ShellBackground
+        {
+            get
+            {
+                var t = Theme.Current;
+                return _backdropOn ? Theme.B(Theme.WithAlpha(t.WorkspaceBackground.Color, t.IsDark ? 0.55 : 0.62)) : (Brush)t.WorkspaceBackground;
+            }
+        }
+
+        void ApplyBackdrop()
+        {
+            var t = Theme.Current;
+            string kind = t.Def.IsGlass ? Defaults.Str("windowBackdrop", "mica") : "none";
+            bool on = Native.ApplyBackdrop(this, kind);
+            if (on != _backdropOn)
+            {
+                _backdropOn = on;
+                var chrome = WindowChrome.GetWindowChrome(this);
+                if (chrome != null) chrome.GlassFrameThickness = on ? new Thickness(-1) : new Thickness(0, 0, 0, 1);
+            }
         }
 
         static Thickness MaximizedInset()
@@ -119,6 +236,7 @@ namespace MicroCode.Views
             {
                 case "theme":
                     Native.StyleWindow(this, Theme.Current.IsDark);
+                    ApplyBackdrop();
                     _workspace = null; _welcome = null; _editorArea = null; _agentView = null; _xcodeSidebar = null; _agentSidebar = null; _modeViews.Clear();
                     Render(); break;
                 case "workspace": case "mode": case "files":
@@ -142,8 +260,8 @@ namespace MicroCode.Views
         public void Render()
         {
             var t = Theme.Current;
-            Background = t.WorkspaceBackground;
-            _root.Background = t.WorkspaceBackground;
+            Background = _backdropOn ? Brushes.Transparent : (Brush)t.WorkspaceBackground;
+            _root.Background = ShellBackground;
             if (ShouldShowWelcome)
             {
                 if (_welcome == null) _welcome = new WelcomeScreen(_app);
@@ -210,7 +328,7 @@ namespace MicroCode.Views
             _workspace.Children.Add(_sidebarClip);
 
             // main: unified 36pt header + active surface (+ right inspector)
-            var main = new Grid { Background = t.WorkspaceBackground };
+            var main = new Grid { Background = ShellBackground };
             main.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 320 });
             main.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var col = new Grid();
@@ -231,11 +349,8 @@ namespace MicroCode.Views
             // NativePaneResizeSplitter (leading pane): 6pt hit area over the seam, grip pill, collapse below 95pt, double-click = 270
             _splitter = new Border { Width = 6, HorizontalAlignment = HorizontalAlignment.Left, Background = Brushes.Transparent, Cursor = Cursors.SizeWE };
             Grid.SetColumnSpan(_splitter, 2);
-            var pill = new Border { Width = 3, Height = 28, CornerRadius = new CornerRadius(1.5), Background = t.P(0.28), Opacity = 0, VerticalAlignment = VerticalAlignment.Center };
-            _splitter.Child = pill;
+            PaneSplitter.Decorate(_splitter, HorizontalAlignment.Center, null);
             double startX = 0, startW = 0;
-            _splitter.MouseEnter += delegate { pill.Opacity = 1; };
-            _splitter.MouseLeave += delegate { if (!_splitter.IsMouseCaptured) pill.Opacity = 0; };
             _splitter.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 if (e.ClickCount == 2) { _app.SetSidebarWidth(270); AnimateTo(270); e.Handled = true; return; }
@@ -245,14 +360,14 @@ namespace MicroCode.Views
             {
                 if (!_splitter.IsMouseCaptured) return;
                 double w = startW + (e.GetPosition(this).X - startX);
-                if (w < 95) { _splitter.ReleaseMouseCapture(); pill.Opacity = 0; _app.SetSidebarVisible(false); return; }
+                if (w < 95) { _splitter.ReleaseMouseCapture(); _app.SetSidebarVisible(false); return; }
                 w = Math.Max(160, Math.Min(600, w));
                 _app.SetSidebarWidth(w);
                 _sidebarInner.Width = w;
                 _revealed = w;
                 ApplySidebarFrames();
             };
-            _splitter.MouseLeftButtonUp += delegate { _splitter.ReleaseMouseCapture(); pill.Opacity = 0; };
+            _splitter.MouseLeftButtonUp += delegate { _splitter.ReleaseMouseCapture(); };
             _workspace.Children.Add(_splitter);
         }
 
@@ -316,51 +431,115 @@ namespace MicroCode.Views
             Dispatcher.BeginInvoke(new Action(() => { if (_editorArea != null && _editorArea.ActiveEditor != null) _editorArea.ActiveEditor.GoToLine(line); }), DispatcherPriority.Loaded);
         }
 
-        // MARK: - Keyboard shortcuts (⌘ → Ctrl, ⌥ → Alt, ⌃ → Alt for the mode switcher)
-        void Bind(Key key, ModifierKeys mods, Action a)
+        // MARK: - Keyboard shortcuts — every chord comes from the keymap (Core/Keymap.cs + %APPDATA%\MicroCode\keymap.json)
+        readonly List<InputBinding> _keyBindings = new List<InputBinding>();
+        readonly List<CommandBinding> _commandBindings = new List<CommandBinding>();
+        Dictionary<string, Action> _commands;
+
+        /// <summary>Keymap command id → action. Ids without an entry here are listed in the keymap but do nothing.</summary>
+        Dictionary<string, Action> CommandTable()
+        {
+            var a = _app;
+            var d = new Dictionary<string, Action>();
+            d["app.settings"] = () => SettingsWindow.Show(a);
+            d["file.new"] = () => { if (a.Mode == EditorMode.AIAgent || a.Surface == Surface.Agent) a.Notify("agent:new"); else NewFileSheet.Show(a); };
+            d["agent.new"] = () => { a.SwitchToMode(EditorMode.AIAgent); a.Notify("agent:new"); };
+            d["file.open"] = a.OpenFileDialog;
+            d["folder.open"] = a.OpenFolderDialog;
+            d["tab.close"] = () => { if (a.CurrentFile != null) a.CloseFile(a.CurrentFile); };
+            d["tab.closeOthers"] = () => { var cur = a.CurrentFile; foreach (var f in a.OpenFiles.Where(x => x != cur).ToList()) a.CloseFile(f); };
+            d["workspace.close"] = a.CloseWorkspace;
+            d["tab.next"] = () => CycleTab(1);
+            d["tab.previous"] = () => CycleTab(-1);
+            d["file.save"] = a.SaveCurrentFile;
+            d["file.saveAs"] = a.SaveFileAs;
+            d["code.run"] = a.RunCode;
+            d["code.build"] = a.BuildProject;
+            d["code.stop"] = a.StopExecution;
+            d["search.find"] = () => { a.SwitchToMode(EditorMode.Code); a.Notify("search:find"); };
+            d["search.replace"] = () => { a.SwitchToMode(EditorMode.Code); a.Notify("search:replace"); };
+            d["ai.refactor"] = () => a.Notify("agent:send:Refactor the current file for clarity and performance.");
+            d["ai.explain"] = () => a.Notify("agent:send:Explain the current file.");
+            d["ai.analysis"] = () => { a.ConsoleVisible = true; a.SelectedConsoleTab = 3; a.Notify("console"); };
+            d["view.sidebar"] = a.ToggleSidebar;
+            d["view.inspector"] = a.ToggleAgenticContext;
+            d["view.context"] = a.ToggleAgenticContext;
+            d["view.console"] = a.ToggleConsole;
+            d["view.terminal"] = () => { a.ConsoleVisible = true; a.SelectedConsoleTab = 1; a.Notify("console"); };
+            d["view.git"] = () => { a.SwitchToMode(EditorMode.Code); if (!a.SidebarVisible) a.ToggleSidebar(); a.Notify("sidebar:git"); };
+            d["view.deviceDock"] = () =>
+            {
+                if (a.AgenticContextVisible && PreviewDock.Tab == "preview") { a.AgenticContextVisible = false; a.Notify("inspector"); }
+                else PreviewDock.SelectTab("preview");
+            };
+            d["help.shortcuts"] = ShortcutsWindow.Show;
+            d["font.increase"] = () => a.SetFontSize(a.FontSize + 1);
+            d["font.decrease"] = () => a.SetFontSize(a.FontSize - 1);
+            d["font.reset"] = () => a.SetFontSize(16);
+            d["mode.welcome"] = () => { a.ShowingWelcomeHome = !a.ShowingWelcomeHome; a.Notify("mode"); };
+            d["mode.code"] = () => a.SwitchToMode(EditorMode.Code);
+            d["mode.agent"] = () => a.SwitchToMode(EditorMode.AIAgent);
+            d["mode.notebook"] = () => a.SwitchToMode(EditorMode.Notebook);
+            d["mode.playground"] = () => a.SwitchToMode(EditorMode.Playground);
+            d["mode.science"] = () => a.SwitchToMode(EditorMode.Science);
+            d["mode.browser"] = () => a.SwitchToMode(EditorMode.Browser);
+            d["mode.remote"] = () => a.SwitchToMode(EditorMode.RemoteX);
+            d["mode.embedded"] = () => a.SwitchToMode(EditorMode.Embedded);
+            d["mode.api"] = () => a.SwitchToMode(EditorMode.ApiClient);
+            d["mode.extensions"] = () => a.SwitchToMode(EditorMode.Extensions);
+            d["git.refresh"] = () => a.Notify("tree");
+            d["git.commit"] = () => CommitSheet.Show(a);
+            d["git.push"] = () => GitActions.Run(a, "push");
+            d["git.pull"] = () => GitActions.Run(a, "pull");
+            d["tools.runtimes"] = () => RuntimeManagerWindow.Show();
+            d["tools.subagents"] = () => SubAgentMonitorWindow.Show();
+            d["tools.ecosystem"] = () => AgentEcosystemWindow.Show(a, 0);
+            d["tools.connections"] = () => AgentConnectionsWindow.Show(a);
+            d["tools.keymap"] = () => a.LoadFile(Keymap.EnsureFile());
+            return d;
+        }
+
+        /// <summary>Runs a keymap command by id (menus and buttons use the same table as the key bindings).</summary>
+        public void RunCommand(string id)
+        {
+            if (_commands == null) _commands = CommandTable();
+            Action act;
+            if (_commands.TryGetValue(id, out act)) act();
+        }
+
+        /// <summary>The menu hint for a command ("Ctrl+Shift+B"), or null when the user unbound it.</summary>
+        static string K(string id) { return Keymap.Display(id); }
+
+        void Bind(KeyChord chord, Action a)
         {
             var cmd = new RoutedCommand();
-            CommandBindings.Add(new CommandBinding(cmd, delegate { a(); }));
-            InputBindings.Add(new KeyBinding(cmd, key, mods));
+            // Ctrl+Alt chords must not swallow AltGr characters ({ [ ] } @ … on many European layouts): AltGr arrives as
+            // LeftCtrl + RightAlt, so the binding steps aside while Right Alt is down and the key reaches the text box.
+            bool ctrlAlt = (chord.Mods & (ModifierKeys.Control | ModifierKeys.Alt)) == (ModifierKeys.Control | ModifierKeys.Alt);
+            var cb = new CommandBinding(cmd, delegate { a(); }, delegate(object s, CanExecuteRoutedEventArgs e) { e.CanExecute = !(ctrlAlt && Keyboard.IsKeyDown(Key.RightAlt)); e.Handled = true; });
+            KeyBinding kb;
+            try { kb = new KeyBinding(cmd, chord.Key, chord.Mods); }
+            catch (NotSupportedException) { return; } // e.g. a bare letter: WPF only allows modifier chords and function keys
+            catch (ArgumentException) { return; }
+            CommandBindings.Add(cb); _commandBindings.Add(cb);
+            InputBindings.Add(kb); _keyBindings.Add(kb);
         }
 
         void InstallShortcuts()
         {
-            var C = ModifierKeys.Control; var CS = ModifierKeys.Control | ModifierKeys.Shift; var CA = ModifierKeys.Control | ModifierKeys.Alt; var A = ModifierKeys.Alt;
-            Bind(Key.OemComma, C, () => SettingsWindow.Show(_app));
-            Bind(Key.N, C, () => { if (_app.Mode == EditorMode.AIAgent) _app.Notify("agent:new"); else _app.NewFile(); });
-            Bind(Key.N, CS, () => { _app.SwitchToMode(EditorMode.AIAgent); _app.Notify("agent:new"); });
-            Bind(Key.O, C, _app.OpenFileDialog);
-            Bind(Key.O, CS, _app.OpenFolderDialog);
-            Bind(Key.W, C, () => { if (_app.CurrentFile != null) _app.CloseFile(_app.CurrentFile); });
-            Bind(Key.W, CA, () => { var cur = _app.CurrentFile; foreach (var f in _app.OpenFiles.Where(x => x != cur).ToList()) _app.CloseFile(f); });
-            Bind(Key.W, CS, _app.CloseWorkspace);
-            Bind(Key.OemCloseBrackets, C, () => CycleTab(1));
-            Bind(Key.OemOpenBrackets, C, () => CycleTab(-1));
-            Bind(Key.Tab, C, () => CycleTab(1));
-            Bind(Key.Tab, CS, () => CycleTab(-1));
-            Bind(Key.S, C, _app.SaveCurrentFile);
-            Bind(Key.S, CS, _app.SaveFileAs);
-            Bind(Key.L, C, () => _app.ToggleAgenticContext());
-            Bind(Key.B, C, _app.ToggleSidebar);
-            Bind(Key.I, C, _app.ToggleAgenticContext);
-            Bind(Key.J, C, _app.ToggleConsole);
-            Bind(Key.R, C, _app.RunCode);
-            Bind(Key.B, CS, _app.BuildProject);
-            Bind(Key.OemPeriod, C, _app.StopExecution);
-            Bind(Key.OemPlus, C, () => _app.SetFontSize(_app.FontSize + 1));
-            Bind(Key.Add, C, () => _app.SetFontSize(_app.FontSize + 1));
-            Bind(Key.OemMinus, C, () => _app.SetFontSize(_app.FontSize - 1));
-            Bind(Key.Subtract, C, () => _app.SetFontSize(_app.FontSize - 1));
-            Bind(Key.D0, C, () => _app.SetFontSize(16));
-            Bind(Key.OemQuestion, C, () => ShortcutsWindow.Show());
-            Bind(Key.F, CS, () => { _app.SwitchToMode(EditorMode.Code); _app.Notify("search:find"); });
-            Bind(Key.T, CA, _app.ToggleConsole);
-            var modes = new[] { EditorMode.Code, EditorMode.AIAgent, EditorMode.Notebook, EditorMode.Playground, EditorMode.Science, EditorMode.Browser, EditorMode.RemoteX, EditorMode.Embedded, EditorMode.ApiClient };
-            var keys = new[] { Key.D1, Key.D2, Key.D3, Key.D4, Key.D5, Key.D6, Key.D7, Key.D8, Key.D9 };
-            for (int i = 0; i < modes.Length; i++) { var m = modes[i]; Bind(keys[i], A, () => _app.SwitchToMode(m)); }
-            Bind(Key.D0, A, () => { _app.ShowingWelcomeHome = !_app.ShowingWelcomeHome; _app.Notify("mode"); });
-            Bind(Key.E, A, () => _app.SwitchToMode(EditorMode.Extensions));
+            foreach (var kb in _keyBindings) InputBindings.Remove(kb);
+            foreach (var cb in _commandBindings) CommandBindings.Remove(cb);
+            _keyBindings.Clear(); _commandBindings.Clear();
+            if (_commands == null) _commands = CommandTable();
+            foreach (var c in Keymap.Commands)
+            {
+                if (DotminiNet.StandaloneAI && c.IdeOnly) continue;
+                Action act;
+                if (!_commands.TryGetValue(c.Id, out act)) continue;
+                foreach (var chord in Keymap.For(c.Id)) Bind(chord, act);
+            }
+            if (_shortcutsHooked) return;
+            _shortcutsHooked = true;
             PreviewKeyUp += delegate(object s, KeyEventArgs e)
             {
                 // Windows convention: a lone Alt press reveals the menu bar (the macOS window has no in-window menu).
@@ -372,6 +551,7 @@ namespace MicroCode.Views
                 if (e.Key == Key.Escape) { MacMenu.CloseAll(); _menuStrip.Hide(); }
             };
         }
+        bool _shortcutsHooked;
         bool _altClean;
 
         void CycleTab(int d)
@@ -415,56 +595,90 @@ namespace MicroCode.Views
             }
         }
 
-        // MARK: - macOS menu bar commands
+        // MARK: - macOS menu bar commands (shortcut hints come from the keymap, so a remapped chord shows here too)
         public List<Tuple<string, Func<List<MenuItemSpec>>>> Menus()
         {
             var a = _app;
-            Func<string, string, string, Action, MenuItemSpec> I = (title, icon, sc, act) => new MenuItemSpec { Title = title, Icon = icon, Shortcut = sc, Action = act };
+            bool ai = DotminiNet.StandaloneAI;
+            Func<string, string, Action, MenuItemSpec> C = (title, id, act) => new MenuItemSpec { Title = title, Shortcut = K(id), Action = act ?? (() => RunCommand(id)) };
+            Func<string, string, MenuItemSpec> R = (title, id) => C(title, id, null);
             var list = new List<Tuple<string, Func<List<MenuItemSpec>>>>();
-            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("MicroCode", () => new List<MenuItemSpec> {
-                I("About MicroCode", null, null, () => MessageBox.Show(this, "MicroCode for Windows\nVersion " + AppInfo.Version + " (" + AppInfo.Build + ")\n\n" + AppInfo.Copyright, "About MicroCode")),
-                MenuItemSpec.Sep(), I("Settings...", null, "Ctrl+,", () => SettingsWindow.Show(a)), MenuItemSpec.Sep(), I("Exit MicroCode", null, "Alt+F4", Close) }));
-            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("File", () => new List<MenuItemSpec> {
-                I("New File", null, "Ctrl+N", a.NewFile), I("New AI Conversation", null, "Ctrl+Shift+N", () => { a.SwitchToMode(EditorMode.AIAgent); a.Notify("agent:new"); }),
-                I("Open File...", null, "Ctrl+O", a.OpenFileDialog), I("Open Folder...", null, "Ctrl+Shift+O", a.OpenFolderDialog), MenuItemSpec.Sep(),
-                I("Import .ARX Capsule…", null, null, () => ImportArxCapsule(a)),
-                I("Export .ARX Capsule…", null, null, () => ExportArxCapsule(a)), MenuItemSpec.Sep(),
-                I("Close Tab", null, "Ctrl+W", () => { if (a.CurrentFile != null) a.CloseFile(a.CurrentFile); }),
-                I("Close Other Tabs", null, "Ctrl+Alt+W", () => { var cur = a.CurrentFile; foreach (var f in a.OpenFiles.Where(x => x != cur).ToList()) a.CloseFile(f); }),
-                I("Close Workspace", null, "Ctrl+Shift+W", a.CloseWorkspace), MenuItemSpec.Sep(),
-                I("Next Tab", null, "Ctrl+]", () => CycleTab(1)), I("Previous Tab", null, "Ctrl+[", () => CycleTab(-1)), MenuItemSpec.Sep(),
-                I("Save", null, "Ctrl+S", a.SaveCurrentFile), I("Save As...", null, "Ctrl+Shift+S", a.SaveFileAs) }));
+            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>(ai ? "MicroCode AI" : "MicroCode", () => new List<MenuItemSpec> {
+                new MenuItemSpec { Title = ai ? "About MicroCode AI" : "About MicroCode", Action = () => MessageBox.Show(this, (ai ? "MicroCode AI" : "MicroCode") + " for Windows\nVersion " + AppInfo.Version + " (" + AppInfo.Build + ")\n\n" + AppInfo.Copyright, "About MicroCode") },
+                MenuItemSpec.Sep(), R("Settings...", "app.settings"), MenuItemSpec.Sep(),
+                new MenuItemSpec { Title = ai ? "Exit MicroCode AI" : "Exit MicroCode", Shortcut = "Alt+F4", Action = RequestQuit } }));
+            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("File", () =>
+            {
+                var f = new List<MenuItemSpec>();
+                if (!ai) f.Add(R("New File...", "file.new"));
+                f.Add(R("New AI Conversation", "agent.new"));
+                f.Add(R("Open File...", "file.open")); f.Add(R("Open Folder...", "folder.open")); f.Add(MenuItemSpec.Sep());
+                f.Add(MenuItemSpec.Item("Import .ARX Capsule…", null, () => ImportArxCapsule(a)));
+                f.Add(MenuItemSpec.Item("Export .ARX Capsule…", null, () => ExportArxCapsule(a))); f.Add(MenuItemSpec.Sep());
+                if (!ai)
+                {
+                    f.Add(R("Close Tab", "tab.close")); f.Add(R("Close Other Tabs", "tab.closeOthers"));
+                }
+                f.Add(R("Close Workspace", "workspace.close"));
+                if (!ai)
+                {
+                    f.Add(MenuItemSpec.Sep()); f.Add(R("Next Tab", "tab.next")); f.Add(R("Previous Tab", "tab.previous")); f.Add(MenuItemSpec.Sep());
+                    f.Add(R("Save", "file.save")); f.Add(R("Save As...", "file.saveAs"));
+                }
+                return f;
+            }));
             list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Edit", () => new List<MenuItemSpec> {
-                I("Undo", null, "Ctrl+Z", () => ApplicationCommands.Undo.Execute(null, Keyboard.FocusedElement)), I("Redo", null, "Ctrl+Y", () => ApplicationCommands.Redo.Execute(null, Keyboard.FocusedElement)), MenuItemSpec.Sep(),
-                I("Cut", null, "Ctrl+X", () => ApplicationCommands.Cut.Execute(null, Keyboard.FocusedElement)), I("Copy", null, "Ctrl+C", () => ApplicationCommands.Copy.Execute(null, Keyboard.FocusedElement)),
-                I("Paste", null, "Ctrl+V", () => ApplicationCommands.Paste.Execute(null, Keyboard.FocusedElement)), I("Select All", null, "Ctrl+A", () => ApplicationCommands.SelectAll.Execute(null, Keyboard.FocusedElement)) }));
-            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Modes", () => new List<MenuItemSpec> {
-                I("Code Editor", null, "Alt+1", () => a.SwitchToMode(EditorMode.Code)), I("AI Agent Workspace", null, "Alt+2", () => a.SwitchToMode(EditorMode.AIAgent)),
-                I("Cell Mode (Notebook)", null, "Alt+3", () => a.SwitchToMode(EditorMode.Notebook)), I("Playground Mode", null, "Alt+4", () => a.SwitchToMode(EditorMode.Playground)),
-                I("Science Mode", null, "Alt+5", () => a.SwitchToMode(EditorMode.Science)), I("IDE Web Browser", null, "Alt+6", () => a.SwitchToMode(EditorMode.Browser)),
-                I("Remote Explorer (SSH)", null, "Alt+7", () => a.SwitchToMode(EditorMode.RemoteX)), I("Embed & IoT Studio", null, "Alt+8", () => a.SwitchToMode(EditorMode.Embedded)),
-                I("API Studio", null, "Alt+9", () => a.SwitchToMode(EditorMode.ApiClient)), I("Extension Studio", null, "Alt+E", () => a.SwitchToMode(EditorMode.Extensions)), MenuItemSpec.Sep(),
-                I("Welcome Dashboard", null, "Alt+0", () => { a.ShowingWelcomeHome = true; a.Notify("mode"); }) }));
-            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Code", () => new List<MenuItemSpec> {
-                I("Run Code", null, "Ctrl+R", a.RunCode), I("Build Project", null, "Ctrl+Shift+B", a.BuildProject), I("Stop Execution", null, "Ctrl+.", a.StopExecution), MenuItemSpec.Sep(),
-                I("Find in Workspace...", null, "Ctrl+Shift+F", () => a.Notify("search:find")), I("Replace in Workspace...", null, "Ctrl+Shift+H", () => a.Notify("search:replace")), MenuItemSpec.Sep(),
-                I("Refactor with AI", null, "Ctrl+Alt+R", () => a.Notify("agent:send:Refactor the current file for clarity and performance.")),
-                I("Explain Code", null, "Ctrl+Alt+E", () => a.Notify("agent:send:Explain the current file.")) }));
-            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("View", () => new List<MenuItemSpec> {
-                I("Toggle Sidebar", null, "Ctrl+B", a.ToggleSidebar), I("Toggle Preview & Inspector", null, "Ctrl+I", a.ToggleAgenticContext),
-                I("Toggle Terminal / Console", null, "Ctrl+J", a.ToggleConsole), MenuItemSpec.Sep(), I("Keyboard Shortcuts...", null, "Ctrl+/", ShortcutsWindow.Show), MenuItemSpec.Sep(),
-                I("Increase Font Size", null, "Ctrl++", () => a.SetFontSize(a.FontSize + 1)), I("Decrease Font Size", null, "Ctrl+-", () => a.SetFontSize(a.FontSize - 1)),
-                I("Reset Font Size", null, "Ctrl+0", () => a.SetFontSize(16)) }));
-            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Tools", () => new List<MenuItemSpec> { I("Terminal", null, "Ctrl+Alt+T", a.ToggleConsole) }));
-            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Git", () => new List<MenuItemSpec> {
-                I("Refresh Status", null, "Ctrl+Alt+R", () => a.Notify("tree")), I("Commit Changes", null, null, () => GitActions.Commit(a)),
-                I("Push", null, null, () => GitActions.Run(a, "push")), I("Pull", null, null, () => GitActions.Run(a, "pull")) }));
+                I("Undo", "Ctrl+Z", () => ApplicationCommands.Undo.Execute(null, Keyboard.FocusedElement)), I("Redo", "Ctrl+Y", () => ApplicationCommands.Redo.Execute(null, Keyboard.FocusedElement)), MenuItemSpec.Sep(),
+                I("Cut", "Ctrl+X", () => ApplicationCommands.Cut.Execute(null, Keyboard.FocusedElement)), I("Copy", "Ctrl+C", () => ApplicationCommands.Copy.Execute(null, Keyboard.FocusedElement)),
+                I("Paste", "Ctrl+V", () => ApplicationCommands.Paste.Execute(null, Keyboard.FocusedElement)), I("Select All", "Ctrl+A", () => ApplicationCommands.SelectAll.Execute(null, Keyboard.FocusedElement)) }));
+            if (!ai)
+            {
+                list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Modes", () => new List<MenuItemSpec> {
+                    R("Code Editor", "mode.code"), R("AI Agent Workspace", "mode.agent"), R("Cell Mode (Notebook)", "mode.notebook"), R("Playground Mode", "mode.playground"),
+                    R("Science Mode", "mode.science"), R("IDE Web Browser", "mode.browser"), R("Remote Explorer (SSH)", "mode.remote"), R("Embed & IoT Studio", "mode.embedded"),
+                    R("API Studio", "mode.api"), R("Extension Studio", "mode.extensions"), MenuItemSpec.Sep(),
+                    C("Welcome Dashboard", "mode.welcome", () => { a.ShowingWelcomeHome = true; a.Notify("mode"); }) }));
+                list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Code", () => new List<MenuItemSpec> {
+                    R("Run Code", "code.run"), R("Build Project", "code.build"), R("Stop Execution", "code.stop"), MenuItemSpec.Sep(),
+                    R("Find in Workspace...", "search.find"), R("Replace in Workspace...", "search.replace"), MenuItemSpec.Sep(),
+                    R("Refactor with AI", "ai.refactor"), R("Explain Code", "ai.explain"), R("Code Analysis", "ai.analysis") }));
+            }
+            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("View", () =>
+            {
+                var v = new List<MenuItemSpec> { R("Toggle Sidebar", "view.sidebar"), R("Toggle Preview & Inspector", "view.inspector") };
+                if (!ai) { v.Add(R("Toggle Terminal / Console", "view.console")); v.Add(R("Show Source Control", "view.git")); }
+                v.Add(R("Toggle Device Preview Dock", "view.deviceDock"));
+                v.Add(MenuItemSpec.Sep()); v.Add(R("Keyboard Shortcuts...", "help.shortcuts")); v.Add(MenuItemSpec.Sep());
+                v.Add(R("Increase Font Size", "font.increase")); v.Add(R("Decrease Font Size", "font.decrease")); v.Add(R("Reset Font Size", "font.reset"));
+                return v;
+            }));
+            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Tools", () =>
+            {
+                var tl = new List<MenuItemSpec>();
+                if (!ai) { tl.Add(R("Terminal", "view.terminal")); tl.Add(R("Runtime Manager...", "tools.runtimes")); tl.Add(MenuItemSpec.Sep()); }
+                tl.Add(R("SubAgent Monitor...", "tools.subagents"));
+                tl.Add(R("Connect External Agents...", "tools.connections"));
+                tl.Add(R("Agent & Ecosystem Settings...", "tools.ecosystem"));
+                tl.Add(MenuItemSpec.Sep());
+                tl.Add(R("Open Keymap File", "tools.keymap"));
+                return tl;
+            }));
+            if (!ai)
+                list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Git", () => new List<MenuItemSpec> {
+                    R("Refresh Status", "git.refresh"), R("Commit Changes...", "git.commit"), R("Push", "git.push"), R("Pull", "git.pull") }));
             list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Window", () => new List<MenuItemSpec> {
-                I("Minimize", null, null, () => WindowState = WindowState.Minimized), I("Zoom", null, null, () => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized) }));
-            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Help", () => new List<MenuItemSpec> {
-                I("Keyboard Shortcuts...", null, "Ctrl+/", ShortcutsWindow.Show), MenuItemSpec.Sep(), I("Welcome to MicroCode", null, null, () => { a.ShowingWelcomeHome = true; a.Notify("mode"); }) }.Concat(new[] { MenuItemSpec.Sep() }).Concat(ReleaseHooks.HelpMenuItems()).ToList()));
+                I("Minimize", null, () => WindowState = WindowState.Minimized), I("Zoom", null, () => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized) }));
+            list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Help", () =>
+            {
+                var h = new List<MenuItemSpec> { R("Keyboard Shortcuts...", "help.shortcuts") };
+                if (!ai) { h.Add(MenuItemSpec.Sep()); h.Add(MenuItemSpec.Item("Welcome to MicroCode", null, () => { a.ShowingWelcomeHome = true; a.Notify("mode"); })); }
+                h.Add(MenuItemSpec.Sep()); h.AddRange(ReleaseHooks.HelpMenuItems());
+                return h;
+            }));
             return list;
         }
+
+        static MenuItemSpec I(string title, string shortcut, Action act) { return new MenuItemSpec { Title = title, Shortcut = shortcut, Action = act }; }
     }
 
     // MARK: - Unified 36pt Workspace Header Bar
@@ -501,7 +715,7 @@ namespace MicroCode.Views
         public void Render()
         {
             var t = Theme.Current;
-            Background = t.WorkspaceBackground;
+            Background = MainWindow.ShellBackground;
             bool compact = _bucket != Bucket.Regular, tight = _bucket == Bucket.Tight || _bucket == Bucket.UltraTight, ultra = _bucket == Bucket.UltraTight;
             bool agentSurface = _app.Surface == Surface.Agent || _app.Mode == EditorMode.AIAgent;
             bool own = !_sidebarShown;
@@ -550,7 +764,8 @@ namespace MicroCode.Views
                 Tab("brain", ultra ? null : "Agent", agentSurface, compact, () => _app.SwitchToMode(EditorMode.AIAgent), "Agent Mode"),
                 Tab("curlybraces", ultra ? null : (compact ? "Editor" : "Code Editor"), !agentSurface && _app.Mode == EditorMode.Code, compact, () => _app.SwitchToMode(EditorMode.Code), "Code Editor Mode"),
                 MoreModeTab(moreActive, compact, ultra));
-            row.Children.Add(V.Box(seg, V.P(2), t.P(0.04), 6));
+            // the MicroCode AI edition is Agent-only: no surface / mode switcher (README §0.4)
+            if (!DotminiNet.StandaloneAI) row.Children.Add(V.Box(seg, V.P(2), t.P(0.04), 6));
 
             // trailing: [📱] mobile connect, [...] layout menu, [◨] inspector, [⚙] settings
             var trailing = V.H(compact ? 4 : 6);
@@ -736,8 +951,9 @@ namespace MicroCode.Views
             b.MenuItems = () => new List<MenuItemSpec>
             {
                 MenuItemSpec.Header("Agents, Rules & MCP"),
-                MenuItemSpec.Item("Connect External Agents (1-Click)…", "link.badge.plus", () => SettingsWindow.Show(_app, 2)),
-                MenuItemSpec.Item("Rules, MCP & Context Settings…", "slider.horizontal.3", () => SettingsWindow.Show(_app, 0)),
+                MenuItemSpec.Item("Connect External Agents (1-Click)…", "link.badge.plus", () => AgentConnectionsWindow.Show(_app)),
+                MenuItemSpec.Item("Rules, MCP & Context Settings…", "slider.horizontal.3", () => AgentEcosystemWindow.Show(_app, 1)),
+                MenuItemSpec.Item("SubAgent Monitor…", "cpu", () => SubAgentMonitorWindow.Show()),
                 MenuItemSpec.Item("Team Tasks…", "checklist", () => AgentStore.SelectTask()),
                 MenuItemSpec.Item("Configure Team Collaboration…", "person.2", () => SettingsWindow.Show(_app, 12)),
                 MenuItemSpec.Sep(),
@@ -759,12 +975,23 @@ namespace MicroCode.Views
 
         List<MenuItemSpec> LayoutMenu()
         {
+            if (DotminiNet.StandaloneAI)
+                return new List<MenuItemSpec>
+                {
+                    MenuItemSpec.Header("Agents"),
+                    MenuItemSpec.Item("SubAgent Monitor…", "cpu", () => SubAgentMonitorWindow.Show()),
+                    MenuItemSpec.Item("Agent & Ecosystem Settings…", "slider.horizontal.3", () => AgentEcosystemWindow.Show(_app, 0)),
+                    MenuItemSpec.Header("Window & Panels"),
+                    MenuItemSpec.Item(_app.AgenticContextVisible ? "Hide Context Inspector" : "Show Context Inspector (Ctrl+I)", "sidebar.right", _app.ToggleAgenticContext),
+                    MenuItemSpec.Item("Connect with Phone (QR)…", "qrcode", () => SettingsWindow.Show(_app, 11))
+                };
             return new List<MenuItemSpec>
             {
                 MenuItemSpec.Header("Developer Tools"),
-                MenuItemSpec.Item("Run Code (Ctrl+R)", "play.fill", _app.RunCode),
-                MenuItemSpec.Item("Build Project (Ctrl+Shift+B)", "hammer.fill", _app.BuildProject),
-                MenuItemSpec.Item(_app.ConsoleVisible ? "Hide Terminal / Console" : "Show Terminal / Console (Ctrl+J)", "terminal.fill", _app.ToggleConsole),
+                new MenuItemSpec { Title = "Run Code", Icon = "play.fill", Shortcut = Keymap.Display("code.run"), Action = _app.RunCode },
+                new MenuItemSpec { Title = "Build Project", Icon = "hammer.fill", Shortcut = Keymap.Display("code.build"), Action = _app.BuildProject },
+                new MenuItemSpec { Title = _app.ConsoleVisible ? "Hide Terminal / Console" : "Show Terminal / Console", Icon = "terminal.fill", Shortcut = Keymap.Display("view.console"), Action = _app.ToggleConsole },
+                MenuItemSpec.Item("Runtime Manager…", "shippingbox", () => RuntimeManagerWindow.Show()),
                 MenuItemSpec.Header("Specialized Studios"),
                 MenuItemSpec.Item("Database Studio", "server.rack", () => ModeViews.ShowStudio("Database Studio")),
                 MenuItemSpec.Item("API Studio", "network", () => _app.SwitchToMode(EditorMode.ApiClient)),
