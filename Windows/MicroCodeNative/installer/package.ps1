@@ -72,11 +72,15 @@ try {
     }
     if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) is not available' }
     Write-Host "Using $iscc"
-    $isccArgs = @('/Qp', "/DAppVersion=$Version", "/DNumericVersion=$numeric", "/DSourceDir=$build", "/DOutputDir=$dist")
+    $isccArgs = @("/DAppVersion=$Version", "/DNumericVersion=$numeric", "/DSourceDir=$build", "/DOutputDir=$dist")
     if ($sign) {
         $isccArgs += '/DSIGN'
-        # Inno replaces $q with a quote and $f with the quoted file to sign
-        $isccArgs += ('/Smcsign=powershell.exe -NoProfile -ExecutionPolicy Bypass -File $q' + $signScript + '$q -File $f')
+        # Inno replaces $q with a quote and $f with the quoted file to sign. Prefer PowerShell 7: Windows PowerShell 5.1
+        # mangles native arguments that contain double quotes (e.g. in the certificate password).
+        $psExe = 'powershell.exe'
+        $pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+        if ($pwsh) { $psExe = $pwsh.Source }
+        $isccArgs += ('/Smcsign=$q' + $psExe + '$q -NoProfile -ExecutionPolicy Bypass -File $q' + $signScript + '$q -File $f')
     }
     & $iscc @isccArgs (Join-Path $installerDir 'MicroCode.iss')
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }

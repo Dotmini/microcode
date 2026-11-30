@@ -86,7 +86,7 @@ CI ใส่เวอร์ชันของ tag `v*` ให้ build release, 
 | `WINDOWS_CERT_PASSWORD` | รหัสผ่านของ `.pfx` |
 
 ไม่มี secret = ข้ามขั้น sign (log บอก "Code signing skipped") และยังได้ไฟล์ทั้งหมดตามปกติ. timestamp server เปลี่ยนได้ด้วย env `WINDOWS_TIMESTAMP_URL`.
-ไฟล์ `.pfx` ถูกเขียนลง `RUNNER_TEMP` เฉพาะตอน package และลบทิ้งทันที; รหัสผ่านส่งผ่าน env ไม่อยู่บน command line (`installer\sign.ps1`)
+ไฟล์ `.pfx` ถูกเขียนลง `RUNNER_TEMP` เฉพาะตอน package และลบทิ้งทันที; รหัสผ่านส่งผ่าน env ถึง `installer\sign.ps1` (ไม่อยู่ใน command line ของ ISCC และไม่ถูก log); ใช้ PowerShell 7 เพื่อให้รหัสที่มี `"` ใช้ได้
 
 **Accessibility** — ปุ่มแบบกำหนดเอง (`Btn`) เป็น UI Automation Button ที่กด (Invoke) ได้ ชื่อมาจาก `AutomationProperties.Name` → tooltip → ข้อความบนปุ่ม → ชื่อไอคอน
 (`gearshape` = Settings, `sidebar.left` = Toggle Sidebar ฯลฯ ใน `src/Core/Accessibility.cs`) จึงใช้ได้กับ Narrator และการทดสอบแบบ UIA. Mac ไม่มีไฟล์แปลภาษา (`.strings`) จึงยังไม่ทำ localization

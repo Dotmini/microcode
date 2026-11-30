@@ -53,6 +53,8 @@ static class ReleaseTests
         Check(r.ChecksumsUrl != null && r.ChecksumsUrl.EndsWith("/" + Updater.ChecksumAssetName), "ParseRelease: checksum asset");
         var r2 = Updater.ParseRelease(@"{""tag_name"":""v1.0.0"",""assets"":[{""name"":""Dotmini_MicroCode_Windows_x64_Setup.exe"",""browser_download_url"":""http://insecure.example/x.exe""}]}");
         Check(r2.InstallerUrl == null, "non-https asset URLs are ignored");
+        var w = new UpdateWindow(r);
+        Check(w.Title == "Software Update" && w.Content != null, "UpdateWindow builds (notes, Skip / Later / Update) without downloading");
 
         // ── checksums ──
         string h1 = new string('a', 64), h2 = new string('B', 64);
