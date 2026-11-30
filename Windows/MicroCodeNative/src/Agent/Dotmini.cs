@@ -325,7 +325,8 @@ namespace MicroCode.Views
             if (!resp.IsSuccessStatusCode) throw new Exception("ส่งอีเมลรีเซ็ตรหัสผ่านไม่สำเร็จ กรุณารอสักครู่แล้วลองใหม่");
         }
 
-        /// <summary>Registers the microcode:// custom URL scheme in HKCU (no admin required) so web OAuth callbacks return to Windows MicroCode.</summary>
+        /// <summary>Registers the microcode:// and codetuner:// URL schemes in HKCU (no admin required) so web OAuth callbacks and
+        /// invite links return to Windows MicroCode, as "MicroCode.exe" --open-url "%1" (see UrlProtocol).</summary>
         public static void RegisterUriScheme()
         {
             try
@@ -334,18 +335,10 @@ namespace MicroCode.Views
                     ? System.Reflection.Assembly.GetEntryAssembly().Location
                     : System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
                 if (string.IsNullOrEmpty(exePath)) return;
-                using (var root = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Classes\microcode"))
-                {
-                    if (root == null) return;
-                    root.SetValue("", "URL:MicroCode Protocol");
-                    root.SetValue("URL Protocol", "");
-                    using (var cmd = root.CreateSubKey(@"shell\open\command"))
-                    {
-                        if (cmd != null) cmd.SetValue("", "\"" + exePath + "\" \"%1\"");
-                    }
-                }
+                UrlProtocol.EnsureRegistered(exePath);
             }
-            catch { }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
         }
 
         public static bool TryForwardDeepLinkToRunningInstance(string uri)
@@ -353,10 +346,13 @@ namespace MicroCode.Views
             if (string.IsNullOrWhiteSpace(uri) || !uri.StartsWith("microcode://", StringComparison.OrdinalIgnoreCase)) return false;
             try
             {
+                string token = File.Exists(LocalBridge.TokenFilePath) ? File.ReadAllText(LocalBridge.TokenFilePath).Trim() : "";
+                if (token.Length == 0) return false;
                 using (var client = new HttpClient { Timeout = TimeSpan.FromMilliseconds(6000) })
                 {
-                    var resp = client.PostAsync("http://127.0.0.1:" + LocalBridge.Port + "/v1/auth/deeplink",
-                        DJ.Body(new Dictionary<string, object> { { "url", uri } })).Result;
+                    var req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:" + LocalBridge.Port + "/v1/auth/deeplink") { Content = DJ.Body(new Dictionary<string, object> { { "url", uri } }) };
+                    req.Headers.TryAddWithoutValidation("X-MicroCode-Bridge-Token", token);
+                    var resp = client.SendAsync(req).Result;
                     return resp.IsSuccessStatusCode;
                 }
             }
@@ -411,6 +407,9 @@ namespace MicroCode.Views
             }
             if (host == "auth" || host == "auth-callback" || path == "auth" || path == "auth/callback")
             {
+                // GoTrue authorization-code flow: only the matching in-memory PKCE attempt can consume it (never falls through
+                // to the token hand-off below, so a forged ?code= link cannot sign anyone in)
+                if (qp.ContainsKey("code") || qp.ContainsKey("state")) return await HandleOAuthCallback(rawUri.Trim());
                 string token; qp.TryGetValue("token", out token);
                 if (string.IsNullOrEmpty(token)) qp.TryGetValue("access_token", out token);
                 if (!string.IsNullOrEmpty(token))
@@ -443,11 +442,86 @@ namespace MicroCode.Views
             return d;
         }
 
-        /// <summary>startBrowserSignIn: opens microcode.dotmini.net auth portal with loopback :18888 AND microcode:// callback fallback.</summary>
+        // ── OAuth authorization-code flow with PKCE (SupabaseAuthService.makeOAuthURL / handleCallback) ──
+
+        sealed class PendingOAuth { public string State, Verifier, Redirect; public DateTime Expires; }
+        static PendingOAuth _pendingOAuth;
+        static readonly object _oauthGate = new object();
+
+        public static string OAuthRedirectUrl { get { return Defaults.Str("microcode.supabase.redirect-url", null) ?? "microcode://auth/callback"; } }
+
+        /// <summary>A fresh sign-in attempt: random state + S256 code challenge (the verifier stays in memory, 10 minutes, one
+        /// use). Returns GoTrue's /auth/v1/authorize URL, or null when the configured redirect is not microcode://auth/callback.</summary>
+        public static string MakeOAuthUrl(string provider)
+        {
+            Uri redirect;
+            if (!Uri.TryCreate(OAuthRedirectUrl, UriKind.Absolute, out redirect) || redirect.Scheme != "microcode" || redirect.Host != "auth" || redirect.AbsolutePath != "/callback") return null;
+            string state = LocalServerTrust.NewToken();
+            string verifier = LocalServerTrust.NewPkceVerifier();
+            string challenge = LocalServerTrust.PkceChallenge(verifier);
+            string callback = "microcode://auth/callback?state=" + state;
+            lock (_oauthGate) _pendingOAuth = new PendingOAuth { State = state, Verifier = verifier, Redirect = callback, Expires = DateTime.UtcNow.AddMinutes(10) };
+            return BaseUrl + "/auth/v1/authorize?provider=" + Uri.EscapeDataString((provider ?? "google").Trim().ToLowerInvariant())
+                + "&redirect_to=" + Uri.EscapeDataString(callback)
+                + "&code_challenge=" + Uri.EscapeDataString(challenge)
+                + "&code_challenge_method=s256";
+        }
+
+        public static bool HasPendingOAuth { get { lock (_oauthGate) return _pendingOAuth != null && _pendingOAuth.Expires > DateTime.UtcNow; } }
+
+        /// <summary>Validates a microcode://auth/callback?state=…&amp;code=… URL against the pending attempt and consumes it (one try,
+        /// including failed or replayed exchanges). Returns {code, verifier}, or null when it is not ours.</summary>
+        public static Tuple<string, string> ConsumeOAuthCallback(string url)
+        {
+            PendingOAuth pending;
+            lock (_oauthGate) pending = _pendingOAuth;
+            if (pending == null || pending.Expires <= DateTime.UtcNow) return null;
+            Uri u;
+            if (!Uri.TryCreate((url ?? "").Trim(), UriKind.Absolute, out u)) return null;
+            if (u.Scheme != "microcode" || u.Host != "auth" || u.AbsolutePath != "/callback" || u.Fragment.Length > 0 || u.UserInfo.Length > 0 || !u.IsDefaultPort) return null;
+            var states = new List<string>(); var codes = new List<string>();
+            foreach (var part in u.Query.TrimStart('?').Split('&'))
+            {
+                int eq = part.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = part.Substring(0, eq), v;
+                try { v = Uri.UnescapeDataString(part.Substring(eq + 1)); } catch (UriFormatException) { return null; }
+                if (k == "state") states.Add(v); else if (k == "code") codes.Add(v);
+            }
+            if (states.Count != 1 || !LocalServerTrust.ConstantTimeEquals(states[0], pending.State)) return null;
+            if (codes.Count != 1 || codes[0].Length == 0) return null;
+            lock (_oauthGate) { if (_pendingOAuth != pending) return null; _pendingOAuth = null; }
+            return Tuple.Create(codes[0], pending.Verifier);
+        }
+
+        /// <summary>Exchanges a validated authorization code (grant_type=pkce) and persists the session.</summary>
+        public static async Task<bool> HandleOAuthCallback(string url)
+        {
+            var cv = ConsumeOAuthCallback(url);
+            if (cv == null) { LastError = "Ignored a sign-in link that MicroCode did not start."; return false; }
+            try
+            {
+                var resp = await DotminiNet.Http.SendAsync(Req(HttpMethod.Post, "/auth/v1/token?grant_type=pkce", new Dictionary<string, object> { { "auth_code", cv.Item1 }, { "code_verifier", cv.Item2 } }));
+                string raw = await resp.Content.ReadAsStringAsync();
+                if (!resp.IsSuccessStatusCode) { LastError = "Sign-in failed (HTTP " + (int)resp.StatusCode + ")"; return false; }
+                var s = Decode(DJ.Obj(raw));
+                if (s == null) { LastError = "Supabase returned an invalid authentication response."; return false; }
+                Persist(s);
+                await RefreshEntitlement();
+                DotminiNet.Raise(LocalBridge.BringToFront);
+                return true;
+            }
+            catch (HttpRequestException ex) { LastError = ex.GetBaseException().Message; return false; }
+            catch (TaskCanceledException) { LastError = "Sign-in timed out."; return false; }
+        }
+
+        /// <summary>startBrowserSignIn: opens microcode.dotmini.net auth portal with loopback :18888 AND microcode:// callback fallback.
+        /// Like the Mac's startOAuth, a PKCE attempt is prepared first so an authorization-code callback can be redeemed.</summary>
         public static bool StartBrowserSignIn(string provider)
         {
             DotminiNet.EnableTls();
             RegisterUriScheme();
+            MakeOAuthUrl(string.IsNullOrEmpty(provider) ? "google" : provider);
             bool bridge = LocalBridge.Start();
             string url = Portal + "/auth.html?source=macapp" + (string.IsNullOrEmpty(provider) ? "" : "&provider=" + Uri.EscapeDataString(provider));
             DotminiNet.OpenExternalUrl(url);
@@ -1266,15 +1340,58 @@ namespace MicroCode.Views
         public static Func<string, string> McpRpcHandler;
         public static bool Running { get { return _listener != null; } }
 
+        /// <summary>Per-launch secret required by native (non-browser) callers of the tool-executing and deep-link routes
+        /// (MCPServer.bridgeToken). Loopback alone is no authentication boundary: any local process — an npm postinstall
+        /// script, a malicious extension — could otherwise drive file_write / shell through MicroCode. Published to
+        /// %USERPROFILE%\.microcode\run\bridge-token for trusted local clients.</summary>
+        public static readonly string BridgeToken = LocalServerTrust.NewToken();
+        public static string TokenFilePath { get { return Path.Combine(TaskFiles.Home, "run", "bridge-token"); } }
+
+        static void PublishBridgeToken()
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(TokenFilePath);
+                Directory.CreateDirectory(dir);
+                string tmp = Path.Combine(dir, ".bridge-token." + Guid.NewGuid().ToString("N"));
+                File.WriteAllText(tmp, BridgeToken, new UTF8Encoding(false));
+                if (File.Exists(TokenFilePath)) File.Replace(tmp, TokenFilePath, null); else File.Move(tmp, TokenFilePath);
+            }
+            catch (IOException ex) { Error = "could not publish bridge token: " + ex.Message; }
+            catch (UnauthorizedAccessException ex) { Error = "could not publish bridge token: " + ex.Message; }
+        }
+
+        /// <summary>Constant-time check of Authorization: Bearer &lt;token&gt; or X-MicroCode-Bridge-Token: &lt;token&gt;.</summary>
+        public static bool IsAuthorizedBridgeCaller(IDictionary<string, string> headers)
+        {
+            string presented = null;
+            if (headers != null)
+                foreach (var kv in headers)
+                {
+                    string k = (kv.Key ?? "").ToLowerInvariant();
+                    if (k == "x-microcode-bridge-token" && !string.IsNullOrEmpty(kv.Value)) presented = kv.Value.Trim();
+                    else if (k == "authorization" && presented == null && (kv.Value ?? "").StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) presented = kv.Value.Substring(7).Trim();
+                }
+            return LocalServerTrust.ConstantTimeEquals(presented, BridgeToken);
+        }
+
+        /// <summary>Routes that run tools or act on the app: never for web pages, and native callers need the bridge token.</summary>
+        public static bool IsPrivilegedRoute(string path)
+        {
+            string p = (path ?? "").Split('?')[0].ToLowerInvariant();
+            return p == "/mcp" || p.StartsWith("/mcp/") || p.StartsWith("/v1/mcp") || p.StartsWith("/v1/auth/deeplink") || p.StartsWith("/v1/computer-use") || p.StartsWith("/v1/run");
+        }
+
         public static bool Start()
         {
             if (_listener != null) return true;
             try
             {
-                var l = new TcpListener(IPAddress.Loopback, Port); // loopback only: never reachable from the LAN
+                var l = new TcpListener(IPAddress.Loopback, Port) { ExclusiveAddressUse = true }; // loopback only: never reachable from the LAN
                 l.Start();
                 _listener = l;
                 Error = null;
+                PublishBridgeToken();
                 Task.Run(() => AcceptLoop(l));
                 return true;
             }
@@ -1349,6 +1466,9 @@ namespace MicroCode.Views
                     string status, json, extra = "";
                     if (!LoopbackHost(hostHeader)) { status = "403 Forbidden"; json = "{\"error\": \"Forbidden host\"}"; origin = null; }
                     else if (origin != null && !AllowedOrigin(origin)) { status = "403 Forbidden"; json = "{\"error\": \"Origin not allowed\"}"; origin = null; }
+                    // the MCP tool surface and the deep-link hand-off are never available to web pages (even allow-listed ones)
+                    else if (origin != null && method != "OPTIONS" && IsPrivilegedRoute(path)) { status = "403 Forbidden"; json = "{\"error\": \"MCP and deep-link routes are not available to browser origins\"}"; }
+                    else if (method != "OPTIONS" && IsPrivilegedRoute(path) && !IsAuthorizedBridgeCaller(h)) { status = "401 Unauthorized"; json = "{\"error\": \"Missing or invalid MicroCode bridge token (see %USERPROFILE%\\\\.microcode\\\\run\\\\bridge-token)\"}"; }
                     else if (method == "OPTIONS")
                     {
                         status = "200 OK"; json = "";
@@ -1389,7 +1509,7 @@ namespace MicroCode.Views
                             // Acknowledge immediately so the short-lived protocol-handler instance exits cleanly
                             // without timing out while network verification runs in the main window.
                             DotminiNet.Raise(BringToFront);
-                            var __ = Task.Run(() => DotminiAuth.HandleDeepLink(dlUrl));
+                            CollabDeepLink.Enqueue(dlUrl);
                             json = "{\"success\": true, \"queued\": true}";
                             status = "200 OK";
                         }

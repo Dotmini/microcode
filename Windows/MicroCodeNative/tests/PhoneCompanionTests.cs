@@ -20,9 +20,10 @@ static class PhoneCompanionTests
         if (ok) _pass++; else _fail++;
     }
 
-    static Tuple<int, string, string> HttpReq(HttpClient hc, HttpMethod m, string url, string jsonBody, string token, string forwardedIp)
+    static Tuple<int, string, string> HttpReq(HttpClient hc, HttpMethod m, string url, string jsonBody, string token, string forwardedIp, params string[] extra)
     {
         var req = new HttpRequestMessage(m, url);
+        for (int i = 0; i + 1 < extra.Length; i += 2) req.Headers.TryAddWithoutValidation(extra[i], extra[i + 1]);
         if (token != null) req.Headers.Add("X-Companion-Token", token);
         if (forwardedIp != null) req.Headers.Add("X-Forwarded-For", forwardedIp);
         if (jsonBody != null) req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
@@ -34,6 +35,18 @@ static class PhoneCompanionTests
             foreach (var v in vals) { setCookie = v; break; }
         return Tuple.Create((int)resp.StatusCode, body, setCookie);
     }
+
+    static Dictionary<string, string> Qs(string query)
+    {
+        var d = new Dictionary<string, string>();
+        foreach (var part in (query ?? "").TrimStart('?').Split('&'))
+        {
+            int eq = part.IndexOf('=');
+            if (eq > 0) d[Uri.UnescapeDataString(part.Substring(0, eq))] = Uri.UnescapeDataString(part.Substring(eq + 1));
+        }
+        return d;
+    }
+    static string G(Dictionary<string, string> d, string k) { string v; return d.TryGetValue(k, out v) ? v : null; }
 
     public static int Main(string[] args)
     {
@@ -130,6 +143,33 @@ static class PhoneCompanionTests
             var stale = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, oldTok, "10.0.0.55");
             Check(stale.Item1 == 401, "RotateTokenAndUrl invalidates previous session tokens");
 
+            // 3i. Hardening: no wildcard CORS, trusted-local only for real local requests, Host / Origin checks, loopback bind
+            var rawResp = hc.GetAsync(baseUrl + "/api/state?token=" + Uri.EscapeDataString(pc.PairingToken)).Result;
+            Check(!rawResp.Headers.Contains("Access-Control-Allow-Origin") && !rawResp.Content.Headers.Contains("Access-Control-Allow-Origin"), "Companion responses carry no Access-Control-Allow-Origin (no wildcard CORS)");
+            var pageFromWeb = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, null, null, "Origin", "https://evil.example");
+            Check(pageFromWeb.Item1 == 403, "A web page's request to 127.0.0.1 (cross-site Origin) is refused, not trusted as this PC");
+            var rebinding = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, null, null, "Host", "attacker.example:" + pc.ListeningPort);
+            Check(rebinding.Item1 == 403, "A DNS-rebinding Host name is refused");
+            var rebindingTok = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, pc.PairingToken, null, "Host", "attacker.example");
+            Check(rebindingTok.Item1 == 403, "A rebinding Host is refused even with the token");
+            var lanHost = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, pc.PairingToken, "10.0.0.55", "Host", "192.168.1.20:" + pc.ListeningPort);
+            Check(lanHost.Item1 == 200, "A LAN IP Host (how phones reach the PC) is accepted with the token");
+            var sameOrigin = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, pc.PairingToken, "10.0.0.55", "Origin", baseUrl);
+            Check(sameOrigin.Item1 == 200, "The companion page's own Origin is accepted");
+            var crossTok = HttpReq(hc, HttpMethod.Post, baseUrl + "/api/model/select", "{}", pc.PairingToken, "10.0.0.55", "Origin", "https://evil.example");
+            Check(crossTok.Item1 == 403, "A cross-site POST is refused even when the browser holds the session cookie (CSRF)");
+            var nullOrigin = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, null, null, "Origin", "null");
+            Check(nullOrigin.Item1 == 403, "Origin: null (sandboxed iframe / file://) is refused");
+            Check(LocalServerTrust.IsTrustedLocalRequest("127.0.0.1", new Dictionary<string, string> { { "Host", "127.0.0.1:8470" } })
+                && !LocalServerTrust.IsTrustedLocalRequest("127.0.0.1", new Dictionary<string, string> { { "Host", "127.0.0.1" }, { "X-Dotmini-Relay", "1" } })
+                && !LocalServerTrust.IsTrustedLocalRequest("127.0.0.1", new Dictionary<string, string> { { "Host", "evil.example" } })
+                && !LocalServerTrust.IsTrustedLocalRequest("127.0.0.1", new Dictionary<string, string> { { "Host", "localhost" }, { "Origin", "https://evil.example" } })
+                && LocalServerTrust.IsTrustedLocalRequest("::1", new Dictionary<string, string> { { "host", "[::1]:8470" }, { "origin", "http://localhost:8470" } })
+                && !LocalServerTrust.IsTrustedLocalRequest("192.168.1.5", new Dictionary<string, string>()),
+                "LocalServerTrust: loopback + loopback Host + no relay header + loopback Origin only");
+            Check(PhoneCompanionService.BindAddressFor(PhoneConnectionMode.Online).Equals(IPAddress.Loopback) && PhoneCompanionService.BindAddressFor(PhoneConnectionMode.LAN).Equals(IPAddress.Any) && PhoneCompanionService.BindAddressFor(PhoneConnectionMode.Tailscale).Equals(IPAddress.Any), "Companion listens on loopback in Online mode, on the network only in LAN / Tailscale mode");
+            Check(pc.ConnectionMode != PhoneConnectionMode.Online || !pc.IsReachableFromNetwork, "Companion in Online mode is not reachable from the network (" + pc.ConnectionMode + ")");
+
             pc.SetEnabled(false);
 
             // 4. LocalBridge + microcode:// deep-link & CORS Private-Network headers
@@ -145,6 +185,17 @@ static class PhoneCompanionTests
 
                 var statusResp = HttpReq(hc, HttpMethod.Get, "http://127.0.0.1:" + LocalBridge.Port + "/v1/status", null, null, null);
                 Check(statusResp.Item1 == 200 && statusResp.Item2.Contains("\"status\":\"ok\""), "LocalBridge GET /v1/status returns ok");
+
+                string bridge = "http://127.0.0.1:" + LocalBridge.Port;
+                Check(LocalBridge.BridgeToken.Length == 64 && File.Exists(LocalBridge.TokenFilePath) && File.ReadAllText(LocalBridge.TokenFilePath).Trim() == LocalBridge.BridgeToken, "LocalBridge publishes a 256-bit per-launch token to .microcode\\run\\bridge-token");
+                var dlNoTok = HttpReq(hc, HttpMethod.Post, bridge + "/v1/auth/deeplink", "{\"url\":\"microcode://collab?token=10.0.0.9%3A8491%23ABC234\"}", null, null);
+                Check(dlNoTok.Item1 == 401, "LocalBridge /v1/auth/deeplink without the bridge token is 401 (a local process cannot inject links)");
+                var dlWeb = HttpReq(hc, HttpMethod.Post, bridge + "/v1/auth/deeplink", "{\"url\":\"microcode://auth?token=x\"}", null, null, "Origin", "https://microcode.dotmini.net", "X-MicroCode-Bridge-Token", LocalBridge.BridgeToken);
+                Check(dlWeb.Item1 == 403, "LocalBridge deep-link route is closed to web pages, even allow-listed ones");
+                var rebind = HttpReq(hc, HttpMethod.Get, bridge + "/v1/status", null, null, null, "Host", "attacker.example:18888");
+                Check(rebind.Item1 == 403, "LocalBridge refuses a DNS-rebinding Host");
+                var evil = HttpReq(hc, HttpMethod.Post, bridge + "/v1/auth/sync", "{}", null, null, "Origin", "https://evil.example");
+                Check(evil.Item1 == 403, "LocalBridge refuses origins outside localhost / *.dotmini.net");
             }
             else
             {
@@ -169,9 +220,37 @@ static class PhoneCompanionTests
 
             if (LocalBridge.Running)
             {
-                var mcpHttp = HttpReq(hc, HttpMethod.Post, "http://127.0.0.1:" + LocalBridge.Port + "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}", null, null);
-                Check(mcpHttp.Item1 == 200 && mcpHttp.Item2.Contains("file_read"), "LocalBridge POST /mcp routes live MCP JSON-RPC requests");
+                string rpc = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}";
+                var mcpNoTok = HttpReq(hc, HttpMethod.Post, "http://127.0.0.1:" + LocalBridge.Port + "/mcp", rpc, null, null);
+                Check(mcpNoTok.Item1 == 401 && !mcpNoTok.Item2.Contains("file_read"), "LocalBridge POST /mcp without the bridge token is 401 (loopback is not authentication)");
+                var mcpWrong = HttpReq(hc, HttpMethod.Post, "http://127.0.0.1:" + LocalBridge.Port + "/mcp", rpc, null, null, "Authorization", "Bearer " + new string('0', 64));
+                Check(mcpWrong.Item1 == 401, "LocalBridge POST /mcp with a wrong token is 401");
+                var mcpWeb = HttpReq(hc, HttpMethod.Post, "http://127.0.0.1:" + LocalBridge.Port + "/mcp", rpc, null, null, "Origin", "https://microcode.dotmini.net", "Authorization", "Bearer " + LocalBridge.BridgeToken);
+                Check(mcpWeb.Item1 == 403, "LocalBridge POST /mcp from a browser origin is 403 even with the token");
+                var mcpHttp = HttpReq(hc, HttpMethod.Post, "http://127.0.0.1:" + LocalBridge.Port + "/mcp", rpc, null, null, "Authorization", "Bearer " + LocalBridge.BridgeToken);
+                Check(mcpHttp.Item1 == 200 && mcpHttp.Item2.Contains("file_read"), "LocalBridge POST /mcp with the bridge token routes live MCP JSON-RPC requests");
+                var mcpHdr = HttpReq(hc, HttpMethod.Post, "http://127.0.0.1:" + LocalBridge.Port + "/v1/mcp", rpc, null, null, "X-MicroCode-Bridge-Token", LocalBridge.BridgeToken);
+                Check(mcpHdr.Item1 == 200, "LocalBridge accepts X-MicroCode-Bridge-Token too");
             }
+
+            // 7. Google sign-in: PKCE (S256) + one-shot state on microcode://auth/callback
+            Check(LocalServerTrust.PkceChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "PKCE: S256 challenge matches RFC 7636 appendix B");
+            string v1 = LocalServerTrust.NewPkceVerifier();
+            Check(v1.Length == 43 && v1 != LocalServerTrust.NewPkceVerifier() && System.Text.RegularExpressions.Regex.IsMatch(v1, "^[A-Za-z0-9_-]+$"), "PKCE: verifiers are random 43-char base64url strings");
+            string authUrl = DotminiAuth.MakeOAuthUrl("google");
+            var aq = Qs(new Uri(authUrl).Query);
+            string redirectTo = G(aq, "redirect_to") ?? "";
+            string st = G(Qs(new Uri(redirectTo).Query), "state") ?? "";
+            Check(authUrl.Contains("/auth/v1/authorize?") && G(aq, "provider") == "google" && G(aq, "code_challenge_method") == "s256" && (G(aq, "code_challenge") ?? "").Length == 43 && redirectTo.StartsWith("microcode://auth/callback?state=") && st.Length == 64 && DotminiAuth.HasPendingOAuth, "Google OAuth: authorize URL carries an S256 challenge and a random state in the callback");
+            Check(DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + new string('a', 64) + "&code=evil") == null && DotminiAuth.HasPendingOAuth, "Google OAuth: a callback with a forged state is ignored (the real attempt stays pending)");
+            Check(DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?code=evil") == null, "Google OAuth: a callback without state is ignored");
+            Check(DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + st + "&state=" + st + "&code=x") == null, "Google OAuth: a repeated state is refused");
+            Check(DotminiAuth.ConsumeOAuthCallback("microcode://evil/callback?state=" + st + "&code=x") == null && DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + st + "&code=x#frag") == null, "Google OAuth: only microcode://auth/callback without a fragment is accepted");
+            var cv = DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + st + "&code=good-code");
+            Check(cv != null && cv.Item1 == "good-code" && LocalServerTrust.PkceChallenge(cv.Item2) == G(aq, "code_challenge"), "Google OAuth: our callback yields the code and the verifier that matches the challenge");
+            Check(DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + st + "&code=good-code") == null && !DotminiAuth.HasPendingOAuth, "Google OAuth: an attempt is one-shot (a replayed callback is refused)");
+            bool forgedSignIn = DotminiAuth.HandleDeepLink("microcode://auth/callback?state=nope&code=evil").Result;
+            Check(!forgedSignIn && DotminiAuth.Session == null, "Google OAuth: a forged code link through HandleDeepLink never signs in");
 
             var thaiTokens = SkillRouter.Tokenize("สร้างเว็บ Python and Rust");
             Check(thaiTokens.Contains("python") && thaiTokens.Contains("rust") && thaiTokens.Count >= 4, "SkillRouter tokenizes English and Thai spans");

@@ -669,6 +669,23 @@ namespace MicroCode.Views
     /// Client half of ot1 (ot.js Client state machine): at most one operation awaits the host's ack;
     /// later local edits compose into Buffer. Remote operations are transformed against both before touching local text.
     /// </summary>
+    /// <summary>The editor half of applying a committed op: the editor should hold previous but may already hold current
+    /// (keystrokes typed after the op was committed). Those keystrokes are transformed over it, client first, so neither side
+    /// is lost.</summary>
+    public static class CollabEditorPatch
+    {
+        public static CollabTextOperation Rebase(string previous, string current, CollabTextOperation op)
+        {
+            previous = previous ?? ""; current = current ?? "";
+            if (current == previous) return op;
+            var local = CollabTextOperation.FromDiff(previous, current);
+            return CollabTextOperation.Transform(local, op).Item2;
+        }
+
+        /// <summary>Where a caret / selection end lands after op (text inserted at the caret stays after it).</summary>
+        public static int MapIndex(CollabTextOperation op, int index) { return op.TransformIndex(index); }
+    }
+
     public class CollabOTClient
     {
         public int Revision { get; private set; }

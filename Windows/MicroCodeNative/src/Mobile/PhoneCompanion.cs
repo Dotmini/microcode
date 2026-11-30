@@ -705,11 +705,24 @@ namespace MicroCode.Views
             Defaults.Flush();
             if (IsEnabled)
             {
-                if (mode == PhoneConnectionMode.Online) StartOnlineTunnel();
+                // the listener is LAN-reachable only in Wi-Fi / Tailscale mode: rebind when that changes
+                if (_running && !BindAddressFor(mode).Equals(_boundAddress)) { Stop(); Start(); }
+                else if (mode == PhoneConnectionMode.Online) StartOnlineTunnel();
                 else StopOnlineTunnel();
             }
             NotifyChanged();
         }
+
+        /// <summary>Online mode only needs loopback (the relay uplink forwards to 127.0.0.1), so the server is reachable from the
+        /// network only when the user picked Wi-Fi / LAN or Tailscale.</summary>
+        public static IPAddress BindAddressFor(PhoneConnectionMode mode)
+        {
+            return mode == PhoneConnectionMode.Online ? IPAddress.Loopback : IPAddress.Any;
+        }
+
+        IPAddress _boundAddress = IPAddress.Loopback;
+        /// <summary>True while the listener accepts connections from other devices (LAN / Tailscale mode).</summary>
+        public bool IsReachableFromNetwork { get { return _running && !IPAddress.Loopback.Equals(_boundAddress); } }
 
         public void SetSelectedLanIp(string ip)
         {
@@ -788,9 +801,12 @@ namespace MicroCode.Views
             {
                 try
                 {
-                    var l = new TcpListener(IPAddress.Any, port) { ExclusiveAddressUse = false };
+                    var bind = BindAddressFor(ConnectionMode);
+                    // exclusive: another process must not be able to bind the same port and read the phones' requests
+                    var l = new TcpListener(bind, port) { ExclusiveAddressUse = true };
                     l.Start();
                     _listener = l;
+                    _boundAddress = bind;
                     ListeningPort = port;
                     _running = true;
                     var acceptThread = new Thread(AcceptLoop) { IsBackground = true, Name = "mobile-companion-accept" };
@@ -1341,6 +1357,49 @@ namespace MicroCode.Views
             return -1;
         }
 
+        /// <summary>DNS-rebinding and cross-site (CSRF) guard. Host must name this PC the way a client can reach it — loopback, an
+        /// IP literal (LAN / Tailscale), the machine name, a Tailscale MagicDNS name or the public tunnel — never an attacker's
+        /// domain that resolves to it. A browser's Origin must be the companion itself (same host), loopback, or the Dotmini
+        /// relay for relayed requests. Returns the error text, or null when the request may proceed.</summary>
+        public string RefuseHostOrOrigin(Dictionary<string, string> hdrs)
+        {
+            bool relayed = Hdr(hdrs, "X-Dotmini-Relay") != null;
+            string host = Hdr(hdrs, "Host");
+            if (!relayed && !IsAcceptableHost(host)) return "Forbidden host";
+            string origin = Hdr(hdrs, "Origin");
+            if (string.IsNullOrEmpty(origin)) return null;
+            if (origin == "null") return "Origin not allowed";
+            if (LocalServerTrust.IsSameOrLoopbackOrigin(origin, host)) return null;
+            string fwdHost = Hdr(hdrs, "X-Forwarded-Host");
+            if (!string.IsNullOrEmpty(fwdHost) && LocalServerTrust.IsSameOrLoopbackOrigin(origin, fwdHost)) return null;
+            Uri ou;
+            if (Uri.TryCreate(origin, UriKind.Absolute, out ou))
+            {
+                string oh = ou.Host.ToLowerInvariant();
+                if (relayed && ou.Scheme == "https" && (oh == "dotmini.net" || oh.EndsWith(".dotmini.net"))) return null;
+                Uri tu;
+                if (!string.IsNullOrEmpty(PublicTunnelUrl) && Uri.TryCreate(PublicTunnelUrl, UriKind.Absolute, out tu) && string.Equals(tu.Host, ou.Host, StringComparison.OrdinalIgnoreCase)) return null;
+            }
+            return "Origin not allowed";
+        }
+
+        public bool IsAcceptableHost(string host)
+        {
+            if (LocalServerTrust.IsLoopbackHost(host)) return true;
+            string raw = (host ?? "").Trim().ToLowerInvariant();
+            string name;
+            if (raw.StartsWith("[")) { int end = raw.IndexOf(']'); name = end > 0 ? raw.Substring(1, end - 1) : raw.Substring(1); }
+            else { int colon = raw.IndexOf(':'); name = colon >= 0 ? raw.Substring(0, colon) : raw; }
+            IPAddress ip;
+            if (IPAddress.TryParse(name, out ip)) return true; // rebinding needs a domain name; IP literals are how phones reach us
+            string machine = (Environment.MachineName ?? "").ToLowerInvariant();
+            if (machine.Length > 0 && (name == machine || name == machine + ".local" || name == machine + ".lan" || name == machine + ".home")) return true;
+            if (name.EndsWith(".ts.net")) return true; // Tailscale MagicDNS (only names inside the user's tailnet)
+            Uri tu;
+            if (!string.IsNullOrEmpty(PublicTunnelUrl) && Uri.TryCreate(PublicTunnelUrl, UriKind.Absolute, out tu) && tu.Host.ToLowerInvariant() == name) return true;
+            return false;
+        }
+
         string ExtractCookieToken(Dictionary<string, string> hdrs)
         {
             string cookie;
@@ -1357,8 +1416,12 @@ namespace MicroCode.Views
             Dictionary<string, string> hdrs, byte[] body, string remoteIp, TcpClient tcp, NetworkStream ns, out bool handledSse)
         {
             handledSse = false;
-            bool isForwarded = hdrs.ContainsKey("X-Dotmini-Relay") || hdrs.ContainsKey("Cf-Connecting-Ip") || hdrs.ContainsKey("X-Forwarded-For");
-            bool isLocalPc = !isForwarded && (remoteIp == "127.0.0.1" || remoteIp == "::1");
+            // SECURITY: only this PC is trusted without the pairing token / code. Loopback alone is not "this PC": relay frames
+            // and tunnels arrive on 127.0.0.1, and so do requests from any web page in the user's browser (incl. DNS
+            // rebinding) — LocalServerTrust rejects those.
+            bool isLocalPc = LocalServerTrust.IsTrustedLocalRequest(remoteIp, hdrs);
+            string refusal = RefuseHostOrOrigin(hdrs);
+            if (refusal != null) return MakeJson(new Dictionary<string, object> { { "ok", false }, { "error", refusal } }, "403 Forbidden");
 
             if (method == "GET" && path == "/api/icon/provider")
             {
@@ -1454,7 +1517,7 @@ namespace MicroCode.Views
                         return MakeHttp("200 OK", "text/event-stream; charset=utf-8", frame);
                     }
                     handledSse = true;
-                    string hdrStr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\ndata: " + jsonStr + "\n\n";
+                    string hdrStr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\ndata: " + jsonStr + "\n\n";
                     byte[] initBytes = Encoding.UTF8.GetBytes(hdrStr);
                     ns.Write(initBytes, 0, initBytes.Length);
                     ns.Flush();
@@ -2040,8 +2103,8 @@ namespace MicroCode.Views
             sb.Append("HTTP/1.1 ").Append(status).Append("\r\n")
               .Append("Content-Type: ").Append(contentType).Append("\r\n")
               .Append("Content-Length: ").Append(body.Length).Append("\r\n")
-              .Append("Cache-Control: no-store, no-cache, must-revalidate\r\n")
-              .Append("Access-Control-Allow-Origin: *\r\n");
+              .Append("Cache-Control: no-store, no-cache, must-revalidate\r\n");
+            // no CORS headers: the companion page is same-origin, and a wildcard let any web page read the API
             if (!string.IsNullOrEmpty(setCookie)) sb.Append("Set-Cookie: ").Append(setCookie).Append("\r\n");
             sb.Append("Connection: close\r\n\r\n");
             var head = Encoding.ASCII.GetBytes(sb.ToString());

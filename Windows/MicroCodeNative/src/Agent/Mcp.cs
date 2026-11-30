@@ -991,6 +991,39 @@ namespace MicroCode.Views
         }
 
         /// <summary>MCP OAuth 2.1 (RFC 9728 Protected Resource + Authorization Server Metadata + PKCE S256 loopback callback).</summary>
+        public class OAuthCallback { public string Code, Error; public bool StateMatched; }
+
+        /// <summary>The OAuth redirect hitting our loopback listener: "GET /callback?code=…&amp;state=…". Code is set only for that
+        /// path with exactly one state equal to expected (constant-time) and exactly one non-empty code; Error carries the
+        /// provider's error=… when the state matched.</summary>
+        public static OAuthCallback ParseOAuthCallback(string rawRequest, string expectedState)
+        {
+            var result = new OAuthCallback();
+            string reqLine = (rawRequest ?? "").Split('\n')[0].TrimEnd('\r');
+            var parts = reqLine.Split(' ');
+            if (parts.Length < 2 || parts[0] != "GET") return result;
+            string target = parts[1];
+            int qi = target.IndexOf('?');
+            string path = qi >= 0 ? target.Substring(0, qi) : target;
+            if (path != "/callback" || qi < 0) return result;
+            var states = new List<string>(); var codes = new List<string>(); string error = null;
+            foreach (var kv in target.Substring(qi + 1).Split('&'))
+            {
+                int eq = kv.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = kv.Substring(0, eq), v;
+                try { v = Uri.UnescapeDataString(kv.Substring(eq + 1).Replace('+', ' ')); } catch (UriFormatException) { continue; }
+                if (k == "state") states.Add(v);
+                else if (k == "code") codes.Add(v);
+                else if (k == "error" && error == null) error = v;
+            }
+            result.StateMatched = states.Count == 1 && LocalServerTrust.ConstantTimeEquals(states[0], expectedState);
+            if (!result.StateMatched) return result;
+            if (error != null) { result.Error = error.Length > 200 ? error.Substring(0, 200) : error; return result; }
+            if (codes.Count == 1 && codes[0].Length > 0) result.Code = codes[0];
+            return result;
+        }
+
         public static string AuthenticateOAuth(string rawName, string url, string explicitBearer)
         {
             string name = (rawName ?? "").Trim().ToLowerInvariant();
@@ -1067,7 +1100,7 @@ namespace MicroCode.Views
                 byte[] hash;
                 using (var sha = SHA256.Create()) hash = sha.ComputeHash(Encoding.ASCII.GetBytes(verifier));
                 string challenge = Convert.ToBase64String(hash).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-                string state = Guid.NewGuid().ToString("N");
+                string state = LocalServerTrust.NewToken();
 
                 string fullAuthUrl = authEndpoint + (authEndpoint.Contains("?") ? "&" : "?")
                     + "response_type=code&client_id=" + Uri.EscapeDataString(clientId)
@@ -1077,37 +1110,32 @@ namespace MicroCode.Views
 
                 DotminiNet.OpenExternalUrl(fullAuthUrl);
 
-                // Wait up to 90s for browser callback
-                string code = null;
+                // Wait up to 90s for the browser callback. Only GET /callback carrying exactly our state is accepted: anything else
+                // on the port (a favicon request, another page probing it, a forged redirect with someone else's code) is answered
+                // and ignored, so an attacker cannot log this server in with their own authorization code.
+                string code = null, oauthError = null;
                 var deadline = DateTime.UtcNow.AddSeconds(90);
-                while (DateTime.UtcNow < deadline && code == null)
+                while (DateTime.UtcNow < deadline && code == null && oauthError == null)
                 {
                     if (!cbListener.Pending()) { Thread.Sleep(100); continue; }
                     using (var client = cbListener.AcceptTcpClient())
                     {
                         var ns = client.GetStream();
-                        var buf = new byte[4096];
-                        int n = ns.Read(buf, 0, buf.Length);
-                        string reqLine = Encoding.ASCII.GetString(buf, 0, n).Split('\n')[0];
-                        int sp1 = reqLine.IndexOf(' '), sp2 = sp1 > 0 ? reqLine.IndexOf(' ', sp1 + 1) : -1;
-                        if (sp2 > sp1)
-                        {
-                            string pathQ = reqLine.Substring(sp1 + 1, sp2 - sp1 - 1);
-                            int qi = pathQ.IndexOf('?');
-                            if (qi >= 0)
-                            {
-                                foreach (var kv in pathQ.Substring(qi + 1).Split('&'))
-                                {
-                                    int eq = kv.IndexOf('=');
-                                    if (eq > 0 && kv.Substring(0, eq) == "code") code = Uri.UnescapeDataString(kv.Substring(eq + 1));
-                                }
-                            }
-                        }
-                        byte[] html = Encoding.UTF8.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style='font-family:sans-serif;background:#141417;color:#fff;padding:40px;text-align:center'><h2>MicroCode MCP Authorized</h2><p>You can close this browser tab and return to MicroCode.</p></body></html>");
-                        ns.Write(html, 0, html.Length);
+                        ns.ReadTimeout = 5000;
+                        var buf = new byte[8192];
+                        int n = 0;
+                        try { n = ns.Read(buf, 0, buf.Length); } catch (IOException) { continue; }
+                        var cb = ParseOAuthCallback(Encoding.ASCII.GetString(buf, 0, n), state);
+                        string title, detail;
+                        if (cb.Code != null) { code = cb.Code; title = "MicroCode MCP Authorized"; detail = "You can close this browser tab and return to MicroCode."; }
+                        else if (cb.Error != null && cb.StateMatched) { oauthError = cb.Error; title = "Authorization failed"; detail = WebUtility.HtmlEncode(cb.Error); }
+                        else { title = "Not a MicroCode sign-in"; detail = "This request did not come from the sign-in MicroCode started."; }
+                        byte[] html = Encoding.UTF8.GetBytes("HTTP/1.1 " + (cb.Code != null ? "200 OK" : "400 Bad Request") + "\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<html><body style='font-family:sans-serif;background:#141417;color:#fff;padding:40px;text-align:center'><h2>" + title + "</h2><p>" + detail + "</p></body></html>");
+                        try { ns.Write(html, 0, html.Length); } catch (IOException) { }
                     }
                 }
                 cbListener.Stop();
+                if (oauthError != null) return "OAuth authorization for '" + name + "' was refused: " + oauthError;
                 if (string.IsNullOrEmpty(code)) return "OAuth login timed out waiting for browser authorization on " + targetUrl + ".";
 
                 var form = new FormUrlEncodedContent(new[] {

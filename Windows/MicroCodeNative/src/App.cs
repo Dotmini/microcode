@@ -41,10 +41,16 @@ namespace MicroCode
         static int Run(string[] args)
         {
             DotminiNet.EnableTls();
-            string pendingDeepLink = null;
-            for (int i = 0; i < args.Length; i++)
-                if (args[i] != null && args[i].StartsWith("microcode://", StringComparison.OrdinalIgnoreCase)) { pendingDeepLink = args[i]; break; }
-            if (pendingDeepLink != null && Arg(args, "--snapshot") == null && DotminiAuth.TryForwardDeepLinkToRunningInstance(pendingDeepLink)) return 0;
+            // --open-url <microcode:…> is how Windows starts us for a link (HKCU protocol handler; older registrations passed the
+            // URL as a bare argument): a web page controls that string, so nothing else on that command line counts and only
+            // microcode: / codetuner: URLs are accepted.
+            string pendingDeepLink = Arg(args, "--open-url");
+            if (args.Contains("--open-url")) { if (!CollabDeepLink.IsAppUrl(pendingDeepLink)) pendingDeepLink = null; args = new string[0]; }
+            else
+            {
+                string bare = args.FirstOrDefault(a => a != null && CollabDeepLink.IsAppUrl(a) && a.IndexOf("://", StringComparison.Ordinal) > 0);
+                if (bare != null) { pendingDeepLink = bare; args = new string[0]; }
+            }
 
             // Test renders get their own data folder so they can never touch the user's settings, keys, chats or notebooks.
             string dataDir = Arg(args, "--data-dir");
@@ -84,6 +90,26 @@ namespace MicroCode
                 if (!int.TryParse(Arg(args, "--pns-port") ?? "", out pnsPort) || pnsPort <= 0) pnsPort = PnsOrchestrator.DefaultDaemonPort;
                 return PnsDaemon.RunHeadless(app, pnsPort);
             }
+            // A real run (not a snapshot / isolated test run) owns the microcode:// links: become the instance that receives links
+            // (named mutex + a random per-user pipe), or hand this launch's link to the one already running and exit.
+            SingleInstance instance = null;
+            if (dataDir == null)
+            {
+                instance = new SingleInstance(Defaults.Dir);
+                if (!instance.IsFirst)
+                {
+                    if (pendingDeepLink != null && (instance.Forward(pendingDeepLink) || DotminiAuth.TryForwardDeepLinkToRunningInstance(pendingDeepLink))) { instance.Dispose(); return 0; }
+                    // no URL (a plain second window, as before) or the running one did not answer: carry on here
+                    instance.Dispose(); instance = null;
+                }
+                else
+                {
+                    instance.Listen(CollabDeepLink.Enqueue);
+                    var inst = instance;
+                    app.Exit += delegate { inst.Dispose(); };
+                }
+            }
+            if (pendingDeepLink != null) CollabDeepLink.Enqueue(pendingDeepLink);
             var state = AppState.Shared;
             DotminiNet.StandaloneAI = args.Contains("--standalone-ai") || System.IO.Path.GetFileNameWithoutExtension(Environment.GetCommandLineArgs()[0] ?? "").Equals("MicroCode AI", StringComparison.OrdinalIgnoreCase);
             LocalBridge.McpRpcHandler = LocalMcpServer.HandleJsonRpc;
@@ -118,7 +144,8 @@ namespace MicroCode
                 var res = AgentRunner.Run(msgs, sys, !string.IsNullOrEmpty(ctx.Workspace), !ctx.Definition.AllowWrite, null, new AgentCallbacks(), ctx.Token).GetAwaiter().GetResult();
                 return res.Text ?? "";
             };
-            DotminiAuth.CollabDeepLinkReceived += uri => { var _ = CollabService.Shared.JoinFromDeepLink(uri); };
+            // a collab link never joins / shares without the confirmation prompt, whichever way it arrived
+            DotminiAuth.CollabDeepLinkReceived += uri => CollabDeepLink.Handle(uri);
             string snapshot = Arg(args, "--snapshot");
             string agentPrompt = Arg(args, "--agent-prompt");
             if (snapshot != null)
@@ -141,11 +168,6 @@ namespace MicroCode
             if (snapshot == null)
             {
                 PhoneCompanionService.Shared.StartIfEnabled();
-                if (pendingDeepLink != null)
-                {
-                    string dl = pendingDeepLink;
-                    System.Threading.Tasks.Task.Run(() => DotminiAuth.HandleDeepLink(dl));
-                }
             }
 
             // first-launch onboarding stays out of snapshots unless asked for
@@ -258,6 +280,8 @@ namespace MicroCode
             string settingsTab = Arg(args, "--settings-tab");
             if (snapshot != null && settingsTab != null) return Snapshot(app, new SettingsSheet(state, int.Parse(settingsTab)), snapshot, Arg(args, "--size") ?? "1000x700", false);
             if (snapshot != null) return Snapshot(app, win, snapshot, Arg(args, "--size") ?? "1440x900", args.Contains("--run"));
+            // links that arrived before the window was up (cold start) are handled once it has rendered
+            win.ContentRendered += delegate { CollabDeepLink.MarkReady(); };
             app.Run(win);
             return 0;
         }
