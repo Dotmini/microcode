@@ -4019,9 +4019,133 @@ final class AIClient: ObservableObject {
         let session = try await resolveGoogleCodeAssistSession(fallbackRefreshToken: fallbackRefreshToken)
         return session.accessToken
     }
+
+    /// One model the signed-in Google account can use through Code Assist / Antigravity, as the server reports it.
+    struct CodeAssistAvailableModel: Sendable, Equatable {
+        let id: String
+        let displayName: String
+        /// "google", "anthropic", "openai", … (from `modelProvider`), lowercased; empty when not reported.
+        let provider: String
+        let supportsImages: Bool
+        let maxTokens: Int?
+        /// Share of this model's quota left (0…1) when reported.
+        let remainingFraction: Double?
+    }
+
+    /// Model ids the account's live list contains, per sign-in kind; `resolveCodeAssistModelID` sends these unchanged.
+    private static let codeAssistLiveIDsLock = NSLock()
+    nonisolated(unsafe) private static var codeAssistLiveIDs: [GoogleCodeAssistOAuthKind: Set<String>] = [:]
+
+    nonisolated private static func liveCodeAssistIDs(for kind: GoogleCodeAssistOAuthKind) -> Set<String> {
+        codeAssistLiveIDsLock.lock(); defer { codeAssistLiveIDsLock.unlock() }
+        return codeAssistLiveIDs[kind] ?? []
+    }
+
+    nonisolated private static func setLiveCodeAssistIDs(_ ids: Set<String>, for kind: GoogleCodeAssistOAuthKind) {
+        codeAssistLiveIDsLock.lock(); codeAssistLiveIDs[kind] = ids; codeAssistLiveIDsLock.unlock()
+    }
+
+    /// The live model list of the Google sign-in the request path would use (same session resolution as sending):
+    /// Antigravity / Google AI Ultra (`daily-cloudcode-pa` `v1internal:fetchAvailableModels`), or Gemini CLI Code
+    /// Assist (`cloudcode-pa` `v1internal:retrieveUserQuota`, one bucket per available model). Never hardcoded.
+    static func fetchCodeAssistAvailableModels(fallbackRefreshToken: String = "") async throws -> [CodeAssistAvailableModel] {
+        let session = try await resolveGoogleCodeAssistSession(fallbackRefreshToken: fallbackRefreshToken)
+        let isJetski = session.kind == .jetski
+        let host = isJetski ? "daily-cloudcode-pa.googleapis.com" : "cloudcode-pa.googleapis.com"
+        let method = isJetski ? "fetchAvailableModels" : "retrieveUserQuota"
+        guard let url = URL(string: "https://\(host)/v1internal:\(method)") else {
+            throw NSError(domain: "AIClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid Code Assist URL"])
+        }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(
+            isJetski
+                ? "antigravity/cli/1.4.3 (aidev_client; os_type=darwin; arch=arm64; cl=1002753436; auth_method=consumer)"
+                : "GeminiCLI/0.34.0 (darwin; arm64)",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["project": session.projectId])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200, let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            var message = "HTTP \(status)"
+            if let err = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? [String: Any],
+               let text = err["message"] as? String {
+                message += ": " + String(text.prefix(140))
+            }
+            throw NSError(domain: "AIClient", code: status, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+
+        var models: [CodeAssistAvailableModel] = []
+        if isJetski {
+            let raw = json["models"] as? [String: Any] ?? [:]
+            // Not chat models: editor tab-completion and media generation/transcription entries.
+            var excluded = Set((json["imageGenerationModelIds"] as? [String]) ?? [])
+            excluded.formUnion((json["audioTranscriptionModelIds"] as? [String]) ?? [])
+            // Server order: the agent picker's own sort first, then everything else by id.
+            var order: [String] = []
+            for sort in (json["agentModelSorts"] as? [[String: Any]]) ?? [] {
+                for group in (sort["groups"] as? [[String: Any]]) ?? [] {
+                    for id in (group["modelIds"] as? [String]) ?? [] where !order.contains(id) { order.append(id) }
+                }
+            }
+            order += raw.keys.filter { !order.contains($0) }.sorted()
+            for id in order {
+                guard let info = raw[id] as? [String: Any], !id.hasPrefix("tab_"), !excluded.contains(id) else { continue }
+                let quota = info["quotaInfo"] as? [String: Any]
+                let provider = ((info["modelProvider"] as? String) ?? "")
+                    .replacingOccurrences(of: "MODEL_PROVIDER_", with: "").lowercased()
+                models.append(CodeAssistAvailableModel(
+                    id: id,
+                    displayName: (info["displayName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? Self.codeAssistDisplayName(for: id),
+                    provider: provider,
+                    supportsImages: (info["supportsImages"] as? Bool) ?? false,
+                    maxTokens: (info["maxTokens"] as? NSNumber)?.intValue,
+                    remainingFraction: (quota?["remainingFraction"] as? NSNumber)?.doubleValue
+                ))
+            }
+        } else {
+            var seen = Set<String>()
+            for bucket in (json["buckets"] as? [[String: Any]]) ?? [] {
+                guard let id = bucket["modelId"] as? String, !id.isEmpty, seen.insert(id).inserted else { continue }
+                models.append(CodeAssistAvailableModel(
+                    id: id,
+                    displayName: Self.codeAssistDisplayName(for: id),
+                    provider: id.lowercased().hasPrefix("gemini") || id.lowercased().hasPrefix("gemma") ? "google" : "",
+                    supportsImages: false,
+                    maxTokens: nil,
+                    remainingFraction: (bucket["remainingFraction"] as? NSNumber)?.doubleValue
+                ))
+            }
+        }
+        guard !models.isEmpty else {
+            throw NSError(domain: "AIClient", code: 204, userInfo: [NSLocalizedDescriptionKey: "the account reported no chat models"])
+        }
+        setLiveCodeAssistIDs(Set(models.map { $0.id.lowercased() }), for: session.kind)
+        return models
+    }
+
+    /// "gemini-4-hydrogen-sonar" -> "Gemini 4 Hydrogen Sonar" (for live ids the server sends without a display name).
+    nonisolated static func codeAssistDisplayName(for id: String) -> String {
+        id.split(whereSeparator: { $0 == "-" || $0 == "_" }).map { part -> String in
+            let word = String(part)
+            if word.first?.isNumber == true { return word }
+            if ["gpt", "oss"].contains(word.lowercased()) { return word.uppercased() }
+            return word.prefix(1).uppercased() + word.dropFirst()
+        }.joined(separator: " ")
+    }
     
     private static func resolveCodeAssistModelID(_ model: String, kind: GoogleCodeAssistOAuthKind = .jetski) -> String {
         let lower = model.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        // A model the account's live list reports is sent exactly as chosen. The alias table below only maps
+        // legacy / unknown ids (a stale saved selection, an id from another provider) onto something servable.
+        if !lower.isEmpty, liveCodeAssistIDs(for: kind).contains(lower)
+            || SubscriptionProviderType.codeAssistLiveModelIDs(for: .gemini).contains(lower)
+            || SubscriptionProviderType.codeAssistLiveModelIDs(for: .claude).contains(lower) {
+            return lower
+        }
         if kind == .geminiCLI {
             // Standard @google/gemini-cli Code Assist (`cloudcode-pa.googleapis.com`) hosts Gemini 2.5 Pro/Flash & Gemini 3 Preview
             if lower.contains("flash-lite") || lower.contains("lite") {

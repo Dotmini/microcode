@@ -313,6 +313,15 @@ public enum SubscriptionProviderType: String, CaseIterable, Identifiable, Codabl
         }
     }
 
+    static let codeAssistLiveSource = "Google account (Code Assist)"
+
+    /// Ids of the last live list for `provider` that came from the Google account (Code Assist), this session's or
+    /// restored from disk, lowercased. Lists from other sources (e.g. Anthropic /v1/models) are not Code Assist ids.
+    static func codeAssistLiveModelIDs(for provider: SubscriptionProviderType) -> Set<String> {
+        guard liveModelSources[provider] == codeAssistLiveSource else { return [] }
+        return Set((liveModelInfos[provider] ?? []).map { $0.modelID.lowercased() })
+    }
+
     static func liveModelFetchedAtDate(for provider: SubscriptionProviderType) -> Date? {
         liveModelFetchedAt[provider]
     }
@@ -1390,8 +1399,8 @@ public class SubscriptionAuthManager: ObservableObject {
             return
         }
         if tok.hasPrefix("codeassist_oauth:") {
-            // Vertex Claude through the Google AI Ultra (Antigravity) sign-in: `agy models` is that account's list.
-            applyAntigravityModels(to: .claude) { $0.contains("claude") }
+            // Vertex Claude through the Google AI Ultra (Antigravity) sign-in: the account's own live list.
+            await applyCodeAssistModels(to: .claude, token: tok, providers: ["anthropic"]) { $0.contains("claude") }
             return
         }
         // Claude Code CLI bridge: the CLI keeps its OAuth token in its own Keychain item, which MicroCode never reads.
@@ -1401,20 +1410,78 @@ public class SubscriptionAuthManager: ObservableObject {
         )
     }
 
-    /// Gemini: a Gemini API key lists `models.list`; the Google AI Ultra / Code Assist sign-in uses `agy models`.
+    /// Gemini, in the same order requests are routed (AIClient): a Google sign-in (Antigravity / Google AI Ultra or
+    /// Gemini CLI Code Assist, from the stored token or this Mac's ~/.gemini login) lists the account's own models;
+    /// otherwise a Gemini API key lists `models.list`.
     @MainActor
     private func fetchGeminiSubscriptionModels() async {
         let tok = (token(for: .gemini) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if tok.hasPrefix("codeassist_oauth:") || AIClient.loadGoogleCodeAssistCredentials(fallbackToken: tok) != nil {
+            await applyCodeAssistModels(to: .gemini, token: tok, providers: ["google"]) { $0.contains("gemini") || $0.contains("gemma") }
+            return
+        }
         if tok.hasPrefix("AIzaSy") {
             let outcome = await AIModelCatalog.fetchGeminiModels(apiKey: tok)
             applySubscriptionOutcome(outcome, to: .gemini, source: "Gemini models.list")
             return
         }
-        if tok.hasPrefix("codeassist_oauth:") {
-            applyAntigravityModels(to: .gemini) { $0.contains("gemini") || $0.contains("gemma") }
-            return
-        }
         SubscriptionProviderType.recordLiveModelFailure(for: .gemini, message: "this sign-in exposes no model list")
+    }
+
+    /// The Google account's live list (`fetchAvailableModels` / `retrieveUserQuota`), filtered to this subscription's
+    /// model family. Falls back to `agy models`, and only then to the OFFLINE built-in list.
+    @MainActor
+    private func applyCodeAssistModels(
+        to provider: SubscriptionProviderType,
+        token: String,
+        providers: Set<String>,
+        matching: @escaping (String) -> Bool
+    ) async {
+        do {
+            let all = try await AIClient.fetchCodeAssistAvailableModels(fallbackRefreshToken: token)
+            let mine = all.filter { m in
+                m.provider.isEmpty ? matching(m.id.lowercased()) : providers.contains(m.provider)
+            }
+            // The server lists retired ids as aliases of a current model (same display name): show each model once,
+            // preferring the id that matches its own name. The aliases stay servable (passthrough) for old selections.
+            var byName: [String: AIClient.CodeAssistAvailableModel] = [:]
+            var order: [String] = []
+            for m in mine {
+                let key = m.displayName.lowercased()
+                if let existing = byName[key] {
+                    let wanted = key.replacingOccurrences(of: " ", with: "-")
+                    if m.id.lowercased() == wanted && existing.id.lowercased() != wanted { byName[key] = m }
+                } else {
+                    byName[key] = m
+                    order.append(key)
+                }
+            }
+            let infos = order.compactMap { byName[$0] }.map { m -> SubscriptionModelInfo in
+                var badge = "LIVE"
+                if let left = m.remainingFraction, left < 0.999 { badge = "\(Int((left * 100).rounded()))% LEFT" }
+                var details = "\(provider.displayName) · \(m.id)"
+                if let max = m.maxTokens { details += " · \(max >= 1_000_000 ? "\(max / 1_000_000)M" : "\(max / 1000)K") context" }
+                return SubscriptionModelInfo(
+                    modelID: m.id,
+                    name: m.displayName,
+                    provider: provider,
+                    badge: badge,
+                    description: details,
+                    aiProviderID: provider.aiProviderID
+                )
+            }
+            guard !infos.isEmpty else {
+                SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "the Google account lists no \(provider.displayName) models")
+                return
+            }
+            Self.setLiveModels(for: provider, models: infos, source: SubscriptionProviderType.codeAssistLiveSource)
+        } catch {
+            // Second source: the Antigravity CLI's own listing, when it runs.
+            applyAntigravityModels(to: provider, matching: matching)
+            if !provider.hasLiveModelListFromThisSession {
+                SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "Google account model list: \(error.localizedDescription)")
+            }
+        }
     }
 
     @MainActor
