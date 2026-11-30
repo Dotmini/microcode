@@ -991,7 +991,7 @@ namespace MicroCode.Views
                             // text tool protocol only for backends without native tools (XML bridge, local LLMs): a native-tool
                             // model writing <tool_call> in prose is not executed
                             bool textProtocol = xml || string.Equals(ep.Provider, "local", StringComparison.OrdinalIgnoreCase);
-                            if (schemas != null && turn.Calls.Count == 0 && textProtocol) { turn.Calls = XmlCalls(turn.Text); turn.Xml = turn.Calls.Count > 0; }
+                            if (schemas != null && turn.Calls.Count == 0 && textProtocol) { turn.Calls = XmlCalls(turn.Text, schemas); turn.Xml = turn.Calls.Count > 0; }
                             return turn;
                         }
                     }
@@ -1196,7 +1196,7 @@ namespace MicroCode.Views
             if (turn.Thinking.Length > 0) Say(cb.OnThinking, turn.Thinking);
             if (turn.Text.Length > 0) Say(cb.OnText, turn.Text);
             bool textProtocol = xml || string.Equals(ep.Provider, "local", StringComparison.OrdinalIgnoreCase);
-            if (schemas != null && turn.Calls.Count == 0 && textProtocol) { turn.Calls = XmlCalls(turn.Text); turn.Xml = turn.Calls.Count > 0; }
+            if (schemas != null && turn.Calls.Count == 0 && textProtocol) { turn.Calls = XmlCalls(turn.Text, schemas); turn.Xml = turn.Calls.Count > 0; }
             return turn;
         }
 
@@ -1217,9 +1217,12 @@ namespace MicroCode.Views
             return sb.ToString();
         }
 
-        static List<Call> XmlCalls(string text)
+        /// <summary>Text tool-call dialects (TextBridge.ParseDialects) restricted to the tools offered in this run.</summary>
+        static List<Call> XmlCalls(string text, List<Dictionary<string, object>> schemas)
         {
-            return TextBridge.ParseCalls(text).Select(c => new Call { Id = c.Id, Name = c.Name, Args = ParseArgs(c.Arguments) }).ToList();
+            var names = new HashSet<string>(schemas.Select(s => (string)s["name"]));
+            Func<string, bool> known = n => { string c = Normalize(n); return names.Contains(c) || c.StartsWith("mcp__"); };
+            return TextBridge.ParseDialects(text, known).Select(c => new Call { Id = c.Id, Name = c.Name, Args = ParseArgs(c.Arguments) }).ToList();
         }
 
         // ── labels (ToolResultRow.summaryHeadline / rowStyle) ──────────────────
@@ -1677,7 +1680,7 @@ namespace MicroCode.Views
                     foreach (var k in new[] { "plan_markdown", "plan", "content" }) if (planMd.Trim().Length == 0) planMd = Arg(a, k);
                     if (planMd.Trim().Length == 0) return "Error: markdown content is required for create_plan";
                     string title = Arg(a, "title").Length > 0 ? Arg(a, "title") : "Implementation Plan";
-                    TaskFiles.Write(ws, "plan.md", planMd.TrimStart().StartsWith("#") ? planMd : "# " + title + "\n\n" + planMd);
+                    TaskFiles.Write(ws, "plan.md", planMd.TrimStart().StartsWith("# ") ? planMd : "# " + title + "\n\n" + planMd);
                     string todos = Arg(a, "todos");
                     if (!string.IsNullOrWhiteSpace(todos)) TaskFiles.Write(ws, "task.md", "# " + title + "\n" + AgentTaskFile.ManagedMarker + "\n\n" + todos);
                     AgentStore.Notify();

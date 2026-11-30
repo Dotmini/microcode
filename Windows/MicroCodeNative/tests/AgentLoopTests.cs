@@ -123,6 +123,15 @@ static class AgentLoopTests
         acc.Add(A("function", A("name", "file_read", "arguments", "{\"path\":\"b\"}")));
         calls = acc.Drain();
         Check(calls.Count == 2 && calls[1].Arguments == "{\"path\":\"b\"}", "Accumulator: without ids, a name after complete JSON arguments starts another call");
+        Func<string, bool> known = n => n == "file_read" || n == "shell";
+        var d1 = TextBridge.ParseDialects("<tool_call>\nfile_read\n{\"path\": \"a.txt\"}\n</tool_call>", known);
+        var d2 = TextBridge.ParseDialects("[TOOL_CALLS] [{\"name\": \"shell\", \"arguments\": {\"command\": \"dir\"}}]", known);
+        var d3 = TextBridge.ParseDialects("<invoke name=\"file_read\"><parameter name=\"path\">b.txt</parameter></invoke>", known);
+        var d4 = TextBridge.ParseDialects("✿FUNCTION✿: file_read\n✿ARGS✿: {\"path\": \"c.txt\"}", known);
+        var d5 = TextBridge.ParseDialects("<|python_tag|>{\"name\": \"file_read\", \"parameters\": {\"path\": \"d.txt\"}}", known);
+        var d6 = TextBridge.ParseDialects("<tool_call>{\"name\": \"rm_everything\", \"arguments\": {}}</tool_call>", known);
+        Check(d1.Count == 1 && d1[0].Arguments.Contains("a.txt") && d2.Count == 1 && d2[0].Name == "shell" && d3.Count == 1 && d3[0].Arguments.Contains("b.txt") && d4.Count == 1 && d5.Count == 1 && d5[0].Arguments.Contains("d.txt") && d6.Count == 0,
+            "Text bridge: GLM two-line, Mistral [TOOL_CALLS], DSML invoke, Qwen ✿FUNCTION✿ and Llama python_tag dialects parse; unknown tools are ignored");
         Check(ToolArgumentDiagnosis.TopLevelObjectCount("{\"a\":\"}\"}{\"b\":1}") == 2 && ToolArgumentDiagnosis.InvalidArgumentsMessage("x", "{\"a\":1}{\"b\":2}").Contains("several JSON objects")
             && ToolArgumentDiagnosis.InvalidArgumentsMessage("x", "{\"a\":").Contains("not valid JSON"), "Argument diagnosis: merged objects vs truncated JSON get different advice");
     }

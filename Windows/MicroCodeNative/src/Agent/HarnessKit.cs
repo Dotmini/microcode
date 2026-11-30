@@ -833,7 +833,146 @@ namespace MicroCode.Views
             return list;
         }
 
-        public static string StripCalls(string text) { return CallRe.Replace(text ?? "", "").Trim(); }
+        public static string StripCalls(string text)
+        {
+            string t = CallRe.Replace(text ?? "", "");
+            foreach (var re in DialectStrip) t = re.Replace(t, "");
+            return t.Trim();
+        }
+
+        static readonly Regex[] DialectStrip =
+        {
+            new Regex(@"<(?:tool_call|function_call|\|tool_call\|)>[\s\S]*?(?:</(?:tool_call|function_call|\|tool_call\|)>|$)"),
+            new Regex(@"<(?:[｜|]DSML[｜|])?invoke\s+name=""[^""]+""[^>]*>[\s\S]*?</(?:[｜|]DSML[｜|])?invoke>"),
+            new Regex(@"✿FUNCTION✿:[\s\S]*?✿ARGS✿:\s*\{[\s\S]*?\}(?=\s*(?:✿|$|\n\n))"),
+            new Regex(@"\[TOOL_CALLS\]\s*\[[\s\S]*?\]"),
+            new Regex(@"<\|python_tag\|>\s*\{[\s\S]*?\}")
+        };
+
+        static Dictionary<string, object> Obj(JavaScriptSerializer js, string json)
+        {
+            try { return js.DeserializeObject(json) as Dictionary<string, object>; }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+        }
+
+        static StreamedToolCall FromJson(JavaScriptSerializer js, Dictionary<string, object> o, Func<string, bool> known)
+        {
+            if (o == null) return null;
+            string name = (o.ContainsKey("name") ? o["name"] : o.ContainsKey("tool") ? o["tool"] : o.ContainsKey("function") ? o["function"] : null) as string;
+            if (string.IsNullOrEmpty(name) || !known(name)) return null;
+            object args = null;
+            foreach (var k in new[] { "arguments", "parameters", "args", "input", "params" }) if (args == null && o.ContainsKey(k)) args = o[k];
+            string argJson = args is string ? (string)args : js.Serialize(args as Dictionary<string, object> ?? new Dictionary<string, object>());
+            return new StreamedToolCall { Id = "tc_" + Guid.NewGuid().ToString("N").Substring(0, 8), Name = name, Arguments = argJson };
+        }
+
+        /// <summary>parseTextBasedToolCalls: the text tool-call dialects of models without native tools — &lt;tool_call&gt; JSON (closed,
+        /// unclosed, GLM two-line `name\n{…}`), a bare JSON call, DeepSeek DSML / &lt;invoke&gt;, Qwen ✿FUNCTION✿, Mistral [TOOL_CALLS],
+        /// Llama &lt;|python_tag|&gt; and fenced ```json calls. Only names <paramref name="known"/> accepts become calls.</summary>
+        public static List<StreamedToolCall> ParseDialects(string text, Func<string, bool> known)
+        {
+            var calls = new List<StreamedToolCall>();
+            if (string.IsNullOrEmpty(text)) return calls;
+            var js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            string norm = text.Replace("<|tool_call|>", "<tool_call>").Replace("</|tool_call|>", "</tool_call>");
+            if (norm.Contains("<tool_call>") || norm.Contains("<function_call>"))
+            {
+                foreach (Match m in Regex.Matches(norm, @"<(?:tool_call|function_call)>\s*([\s\S]*?)(?:</(?:tool_call|function_call)>|$)"))
+                {
+                    string inner = m.Groups[1].Value.Trim();
+                    if (inner.Length == 0) continue;
+                    int fb = inner.IndexOf('{'), lb = inner.LastIndexOf('}');
+                    if (fb > 0 && lb > fb && !inner.StartsWith("["))
+                    {
+                        string head = inner.Substring(0, fb).Trim();
+                        if (known(head))
+                        {
+                            var ad = Obj(js, inner.Substring(fb, lb - fb + 1));
+                            if (ad != null) { calls.Add(new StreamedToolCall { Id = "tc_" + Guid.NewGuid().ToString("N").Substring(0, 8), Name = head, Arguments = js.Serialize(ad) }); continue; }
+                        }
+                    }
+                    object parsed = null;
+                    string candidate = fb >= 0 && lb > fb ? inner.Substring(fb, lb - fb + 1) : inner;
+                    if (inner.StartsWith("[")) candidate = inner;
+                    try { parsed = js.DeserializeObject(candidate); } catch (ArgumentException) { } catch (InvalidOperationException) { }
+                    var one = FromJson(js, parsed as Dictionary<string, object>, known);
+                    if (one != null) calls.Add(one);
+                    else if (parsed is object[]) foreach (var x in (object[])parsed) { var c = FromJson(js, x as Dictionary<string, object>, known); if (c != null) calls.Add(c); }
+                }
+                if (calls.Count > 0) return calls;
+            }
+            string whole = text.Trim();
+            if (whole.StartsWith("{") && whole.EndsWith("}"))
+            {
+                var c = FromJson(js, Obj(js, whole), known);
+                if (c != null) { calls.Add(c); return calls; }
+            }
+            if (text.Contains("invoke") || text.Contains("DSML"))
+            {
+                foreach (Match m in Regex.Matches(text, @"<(?:[｜|]DSML[｜|])?invoke\s+name=""([^""]+)""[^>]*>([\s\S]*?)</(?:[｜|]DSML[｜|])?invoke>"))
+                {
+                    string name = m.Groups[1].Value.Trim();
+                    if (!known(name)) continue;
+                    var args = new Dictionary<string, object>();
+                    foreach (Match pm in Regex.Matches(m.Groups[2].Value, @"<(?:[｜|]DSML[｜|])?parameter\s+name=""([^""]+)""[^>]*>([\s\S]*?)</(?:[｜|]DSML[｜|])?parameter>"))
+                    {
+                        string v = pm.Groups[2].Value.Trim();
+                        object val = v;
+                        if ((v.StartsWith("{") && v.EndsWith("}")) || (v.StartsWith("[") && v.EndsWith("]"))) { try { val = js.DeserializeObject(v); } catch (ArgumentException) { } catch (InvalidOperationException) { } }
+                        else if (v.ToLowerInvariant() == "true") val = true;
+                        else if (v.ToLowerInvariant() == "false") val = false;
+                        args[pm.Groups[1].Value.Trim()] = val;
+                    }
+                    calls.Add(new StreamedToolCall { Id = "tc_" + Guid.NewGuid().ToString("N").Substring(0, 8), Name = name, Arguments = js.Serialize(args) });
+                }
+                if (calls.Count > 0) return calls;
+            }
+            if (text.Contains("✿FUNCTION✿"))
+            {
+                foreach (Match m in Regex.Matches(text, @"✿FUNCTION✿:\s*([a-zA-Z0-9_.:-]+)\s*✿ARGS✿:\s*(\{[\s\S]*?\})(?=\s*(?:✿|$|\n\n))"))
+                {
+                    var ad = Obj(js, m.Groups[2].Value.Trim());
+                    if (ad != null && known(m.Groups[1].Value.Trim())) calls.Add(new StreamedToolCall { Id = "tc_" + Guid.NewGuid().ToString("N").Substring(0, 8), Name = m.Groups[1].Value.Trim(), Arguments = js.Serialize(ad) });
+                }
+                if (calls.Count > 0) return calls;
+            }
+            if (text.Contains("[TOOL_CALLS]"))
+            {
+                foreach (Match m in Regex.Matches(text, @"\[TOOL_CALLS\]\s*(\[[\s\S]*?\])"))
+                {
+                    object arr = null;
+                    try { arr = js.DeserializeObject(m.Groups[1].Value); } catch (ArgumentException) { } catch (InvalidOperationException) { }
+                    var items = arr as object[];
+                    if (items == null) continue;
+                    foreach (var it in items)
+                    {
+                        var d = it as Dictionary<string, object>;
+                        if (d == null) continue;
+                        var fn = d.ContainsKey("function") ? d["function"] as Dictionary<string, object> : null;
+                        if (fn != null) { var flat = new Dictionary<string, object>(fn); d = flat; }
+                        var c = FromJson(js, d, known);
+                        if (c != null) calls.Add(c);
+                    }
+                }
+                if (calls.Count > 0) return calls;
+            }
+            if (text.Contains("<|python_tag|>"))
+            {
+                foreach (Match m in Regex.Matches(text, @"<\|python_tag\|>\s*(\{[\s\S]*?\})"))
+                {
+                    var c = FromJson(js, Obj(js, m.Groups[1].Value), known);
+                    if (c != null) calls.Add(c);
+                }
+                if (calls.Count > 0) return calls;
+            }
+            foreach (Match m in Regex.Matches(text, "```(?:tool_call|json)?\\s*(\\{[\\s\\S]*?\"name\"\\s*:\\s*\"([^\"]+)\"[\\s\\S]*?\\})\\s*```"))
+            {
+                var c = FromJson(js, Obj(js, m.Groups[1].Value), known);
+                if (c != null) calls.Add(c);
+            }
+            return calls;
+        }
     }
 
     // ── context budget + compaction (TokenOptimizer) ──────────────────────────
