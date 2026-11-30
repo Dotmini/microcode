@@ -38,6 +38,7 @@ static class ShellTests
             TestScience(root);
             TestVsix(root);
             TestEmbedded();
+            TestCloudGpu();
         }
         catch (Exception ex) { Check(false, "Unhandled exception: " + ex); }
         finally { try { Directory.Delete(root, true); } catch { } }
@@ -279,5 +280,14 @@ static class ShellTests
         Check(parts.Count == 4 && parts[0].Offset == 0x9000 && parts[1].Offset == 0xE000 && parts[2].Offset == 0x10000 && parts[2].Size == 0x100000 && parts[3].Offset == 0x110000 && parts[3].Size == 0x10000, "ESP-IDF partitions.csv with computed offsets (app 64 KB aligned)");
         Check(EmbeddedTools.ParseSize("0x6000") == 0x6000 && EmbeddedTools.ParseSize("4K") == 4096 && EmbeddedTools.FormatBytes(1536) == "1.5 KB", "Partition sizes and byte formatting");
         Check(EmbeddedTools.Boards.Count >= 5 && EmbeddedTools.FindBoard("uno").Fqbn == "arduino:avr:uno" && EmbeddedTools.FindBoard("nope").Id == "esp32" && EmbeddedTools.SketchTemplate(EmbeddedTools.FindBoard("uno")).Contains("LED_PIN = 13"), "Board catalog and sketch template");
+    }
+
+    static void TestCloudGpu()
+    {
+        Check(CloudGpuService.AutoStopReason(30000, 300, 0, 60) != null && CloudGpuService.AutoStopReason(29999, 300, 0, 60) == null, "Cloud GPU budget cap auto-stop at the cap");
+        Check(CloudGpuService.AutoStopReason(0, 0, 3600, 60) != null && CloudGpuService.AutoStopReason(0, 0, 3599, 60) == null && CloudGpuService.AutoStopReason(0, 0, 99999, 0) == null, "Cloud GPU idle auto-stop (off at 0)");
+        Check(CloudGpuService.IdleTimeoutMinutes == 60 && CloudGpuService.MaxSessionBudgetThb == 0, "Cloud GPU guardrail defaults match the Mac (no cap, 60 min idle)");
+        Check(CloudGpuService.TopUpPackages.Length == 4 && CloudGpuService.TopUpPackages[1][0] == "gpu_500", "Cloud GPU top-up packages");
+        Check(CloudGpuService.TopUpAsync(null, 50).Result.Item2 == "Minimum top-up is ฿100.", "Cloud GPU custom top-up minimum");
     }
 }

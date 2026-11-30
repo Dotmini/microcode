@@ -3223,7 +3223,7 @@ namespace MicroCode.Views
                     var dlg = new Microsoft.Win32.OpenFileDialog { Filter = "Sketches (*.ino;*.cpp;*.c;*.h;*.py)|*.ino;*.cpp;*.c;*.h;*.py|All files|*.*" };
                     if (dlg.ShowDialog() == true) { _sketchPath = dlg.FileName; _sketch.Box.Text = File.ReadAllText(dlg.FileName); RenderTool(); }
                 }),
-                StudioUi.PillButton("Save", "square.and.arrow.down", false, SaveSketch),
+                StudioUi.PillButton("Save", "square.and.arrow.down", false, () => SaveSketch()),
                 StudioUi.PillButton("Compile", "hammer.fill", false, () => { if (SaveSketch()) RunTool("compile"); }),
                 StudioUi.PillButton("Upload", "bolt.fill", true, () => { if (SaveSketch()) RunTool("flash"); }));
             var g = new Grid();
@@ -5491,6 +5491,45 @@ namespace MicroCode.Views
             return Tuple.Create((int)Defaults.Num("gpuWalletBalanceSatang", 0), "THB");
         }
 
+        // ── wallet top-up & cost guardrails (CloudGPUService.swift) ──
+        /// <summary>id, name, amount (THB), badge.</summary>
+        public static readonly string[][] TopUpPackages =
+        {
+            new[] { "gpu_150", "Starter", "150", "" }, new[] { "gpu_500", "Data Scientist", "500", "Popular" },
+            new[] { "gpu_1500", "AI Pro Researcher", "1500", "" }, new[] { "gpu_5000", "Enterprise Cluster", "5000", "Team" }
+        };
+        public static readonly int[] BudgetCaps = { 0, 100, 300, 500, 1000 };
+        public static readonly int[] IdleTimeouts = { 0, 15, 30, 60, 120 };
+        public static int MaxSessionBudgetThb { get { return (int)Defaults.Num("cloudGPU.maxSessionBudgetTHB", 0); } set { Defaults.Set("cloudGPU.maxSessionBudgetTHB", value); } }
+        public static int IdleTimeoutMinutes { get { return (int)Defaults.Num("cloudGPU.idleTimeoutMinutes", 60); } set { Defaults.Set("cloudGPU.idleTimeoutMinutes", value); } }
+
+        /// <summary>Why a running managed session must stop now (budget cap reached / idle timeout), or null.</summary>
+        public static string AutoStopReason(int costSatang, int capThb, int idleSeconds, int idleMinutes)
+        {
+            if (ExceedsBudget(costSatang, capThb)) return "Auto-stopped by Cost Guardrail (reached ฿" + capThb + " session budget cap).";
+            if (idleMinutes > 0 && idleSeconds >= idleMinutes * 60) return "Auto-stopped after " + idleMinutes + " min of inactivity.";
+            return null;
+        }
+
+        /// <summary>POST /wallet/topup with a package id or a custom baht amount (minimum ฿100); returns (checkout URL, error).</summary>
+        public static async Task<Tuple<string, string>> TopUpAsync(string packageId, int amountBaht)
+        {
+            if (packageId == null && amountBaht < 100) return Tuple.Create((string)null, "Minimum top-up is ฿100.");
+            try
+            {
+                var body = packageId != null ? new Dictionary<string, object> { { "packageId", packageId } } : new Dictionary<string, object> { { "amountBaht", amountBaht } };
+                var resp = await DotminiNet.Http.SendAsync(AuthReq(HttpMethod.Post, BaseUrl + "/wallet/topup", body));
+                string text = await resp.Content.ReadAsStringAsync();
+                var o = DJ.Obj(text);
+                string url = DJ.Str(o, "checkoutURL");
+                Uri u;
+                if (resp.IsSuccessStatusCode && url != null && Uri.TryCreate(url, UriKind.Absolute, out u) && u.Scheme == Uri.UriSchemeHttps) return Tuple.Create(url, (string)null);
+                if ((int)resp.StatusCode == 401) return Tuple.Create((string)null, "Sign in to MicroCode first (Settings → Account & License), then try again.");
+                return Tuple.Create((string)null, DJ.Str(o, "error") ?? ("Top-up unavailable (HTTP " + (int)resp.StatusCode + ")."));
+            }
+            catch (Exception ex) { return Tuple.Create((string)null, "Can't reach the Cloud GPU service: " + ex.Message); }
+        }
+
         public static async Task<Tuple<CloudGpuSession, string>> StartSessionAsync(string gpuId)
         {
             try
@@ -5671,7 +5710,10 @@ namespace MicroCode.Views
         List<ByoGpuInstance> _byoInstances = new List<ByoGpuInstance>();
         readonly Border _header = new Border(), _body = new Border();
         readonly TextBlock _walletLbl;
-        TextBox _byoKeyBox, _gitUrlBox, _gitOutBox, _sshHostBox, _sshUserBox, _sshPortBox, _sshOutBox;
+        TextBox _byoKeyBox, _gitUrlBox, _gitOutBox, _sshHostBox, _sshUserBox, _sshPortBox, _sshOutBox, _topUpBox;
+        DateTime _sessionStart;
+        string _gpuMessage = "", _topUpMsg = "";
+        System.Windows.Threading.DispatcherTimer _meter;
 
         public CloudGpuHubView() : this(AppState.Shared) { }
         public CloudGpuHubView(AppState app)
@@ -5724,13 +5766,103 @@ namespace MicroCode.Views
             else RenderSshCustomTab();
         }
 
+        /// <summary>Per-second session meter: running cost from the per-minute price, budget cap and idle (no input) auto-stop.</summary>
+        void StartMeter()
+        {
+            if (_meter == null)
+            {
+                _meter = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+                _meter.Tick += async delegate
+                {
+                    if (_session == null) { _meter.Stop(); return; }
+                    int elapsed = (int)(DateTime.Now - _sessionStart).TotalSeconds;
+                    int cost = CloudGpuService.EstimateCostSatang(elapsed, _session.PricePerMinute);
+                    string reason = CloudGpuService.AutoStopReason(cost, CloudGpuService.MaxSessionBudgetThb, Native.IdleSeconds, CloudGpuService.IdleTimeoutMinutes);
+                    if (reason != null)
+                    {
+                        _meter.Stop();
+                        var s = _session;
+                        bool ok = await CloudGpuService.StopSessionAsync(s.SessionId);
+                        _gpuMessage = ok ? reason : "GPU stop is not confirmed — retry Stop Session; charges may continue.";
+                        if (ok) _session = null;
+                        RefreshCloud();
+                    }
+                    if (_tab == 0) RenderDotminiTab();
+                };
+            }
+            Unloaded -= StopMeterOnUnload; Unloaded += StopMeterOnUnload;
+            _meter.Start();
+        }
+
+        void StopMeterOnUnload(object s, RoutedEventArgs e) { if (_meter != null && _session == null) _meter.Stop(); }
+
+        UIElement GuardrailsCard()
+        {
+            var t = Theme.Current;
+            var cap = V.Button(V.Box(V.H(5, V.T("Budget Cap: " + (CloudGpuService.MaxSessionBudgetThb == 0 ? "No Cap" : "฿" + CloudGpuService.MaxSessionBudgetThb.ToString("N0", CultureInfo.InvariantCulture)), 11, FontWeights.Medium, t.Primary), Sym.Icon("chevron.down", 8, t.Secondary)), V.P(8, 4), t.ControlBackground, 5, t.Separator, 1), null);
+            cap.MenuItems = () => CloudGpuService.BudgetCaps.Select(c => new MenuItemSpec { Title = c == 0 ? "No Cap" : "฿" + c.ToString("N0", CultureInfo.InvariantCulture), Checked = c == CloudGpuService.MaxSessionBudgetThb, Action = () => { CloudGpuService.MaxSessionBudgetThb = c; RenderDotminiTab(); } }).ToList();
+            var idle = V.Button(V.Box(V.H(5, V.T("Idle Stop: " + (CloudGpuService.IdleTimeoutMinutes == 0 ? "Off" : CloudGpuService.IdleTimeoutMinutes + " min"), 11, FontWeights.Medium, t.Primary), Sym.Icon("chevron.down", 8, t.Secondary)), V.P(8, 4), t.ControlBackground, 5, t.Separator, 1), null);
+            idle.MenuItems = () => CloudGpuService.IdleTimeouts.Select(m => new MenuItemSpec { Title = m == 0 ? "Off" : m + " min", Checked = m == CloudGpuService.IdleTimeoutMinutes, Action = () => { CloudGpuService.IdleTimeoutMinutes = m; RenderDotminiTab(); } }).ToList();
+            var card = V.Box(V.H(12, Sym.Icon("shield.lefthalf.filled", 14, t.SysGreen),
+                V.Flex(V.VLead(2, V.T("Cost Guardrails & Auto-Stop", 11.5, FontWeights.SemiBold, t.Primary), V.Wrap(V.T("Automatically terminates managed GPU sessions when the budget cap or idle timeout (no keyboard / mouse input) is reached.", 10.5, FontWeights.Normal, t.Secondary), TextAlignment.Left))),
+                cap, idle), V.P(10), t.P(0.03), 8, t.P(0.08), 1);
+            card.Margin = new Thickness(0, 0, 0, 12);
+            return card;
+        }
+
+        UIElement TopUpCard()
+        {
+            var t = Theme.Current;
+            Action<string, int> topUp = async (pkg, amount) =>
+            {
+                _topUpMsg = "Opening checkout…"; RenderDotminiTab();
+                var r = await CloudGpuService.TopUpAsync(pkg, amount);
+                if (r.Item1 != null)
+                {
+                    try { Process.Start(new ProcessStartInfo(r.Item1) { UseShellExecute = true }); _topUpMsg = "Opened secure checkout in your browser…"; }
+                    catch (Exception ex) { _topUpMsg = "Could not open the browser: " + ex.Message; }
+                }
+                else _topUpMsg = r.Item2 ?? "Top-up failed.";
+                RenderDotminiTab();
+            };
+            var pkgs = new System.Windows.Controls.Primitives.UniformGrid { Rows = 1 };
+            foreach (var p in CloudGpuService.TopUpPackages)
+            {
+                var pk = p;
+                var inner = V.VLead(3, V.H(5, V.T(p[1], 11, FontWeights.SemiBold, t.Primary), p[3].Length > 0 ? V.Box(V.T(p[3], 8.5, FontWeights.Bold, t.Accent), V.P(5, 1), t.A(0.12), 6) : null), V.T("฿" + int.Parse(p[2]).ToString("N0", CultureInfo.InvariantCulture), 15, FontWeights.Bold, t.Primary));
+                var b = V.Button(V.Box(inner, V.P(10, 8), t.P(0.04), 8, t.P(0.08), 1), () => topUp(pk[0], 0));
+                b.Margin = new Thickness(0, 0, 8, 0);
+                pkgs.Children.Add(b);
+            }
+            string prev = _topUpBox != null ? _topUpBox.Text : "";
+            var amountField = StudioUi.InputBox("Amount (e.g. 500)", prev, 120, out _topUpBox);
+            var col = V.VLead(8, V.T("Top up GPU wallet", 12, FontWeights.SemiBold, t.Primary), V.Self(pkgs, Cross.Stretch),
+                V.T("Custom Top-up (minimum ฿100)", 10.5, FontWeights.Medium, t.Secondary),
+                V.H(8, V.T("฿", 12, FontWeights.SemiBold, t.Secondary), amountField, StudioUi.PillButton("Top Up", "creditcard", true, () =>
+                {
+                    int amt;
+                    if (!int.TryParse(_topUpBox.Text.Trim(), out amt) || amt < 100) { _topUpMsg = "Minimum top-up is ฿100."; RenderDotminiTab(); return; }
+                    topUp(null, amt);
+                })));
+            col.Align = Cross.Stretch;
+            if (_topUpMsg.Length > 0) col.Children.Add(V.T(_topUpMsg, 10.5, FontWeights.Medium, _topUpMsg.StartsWith("Opened") ? t.SysGreen : t.SysOrange));
+            var card = V.Box(col, V.P(12), t.P(0.03), 8, t.P(0.08), 1);
+            card.Margin = new Thickness(0, 12, 0, 0);
+            return card;
+        }
+
         void RenderDotminiTab()
         {
             var t = Theme.Current;
             var col = new StackPanel { Margin = V.P(14) };
+            col.Children.Add(GuardrailsCard());
+            if (_gpuMessage.Length > 0) col.Children.Add(V.Box(V.T(_gpuMessage, 11, FontWeights.Medium, t.SysOrange), V.P(0, 0, 0, 10), null, 0));
 
             if (_session != null)
             {
+                int elapsed = (int)(DateTime.Now - _sessionStart).TotalSeconds;
+                int cost = CloudGpuService.EstimateCostSatang(elapsed, _session.PricePerMinute);
+                col.Children.Add(V.Box(V.T(string.Format(CultureInfo.InvariantCulture, "Running {0}:{1:00}:{2:00} · {3} so far", elapsed / 3600, elapsed / 60 % 60, elapsed % 60, CloudGpuService.FormatMoney(cost, _currency)), 11.5, FontWeights.SemiBold, t.SysGreen), V.P(0, 0, 0, 6), null, 0));
                 var sessCard = V.Box(
                     V.H(8,
                         V.Dot(10, t.SysGreen),
@@ -5766,6 +5898,9 @@ namespace MicroCode.Views
                             if (started.Item1 != null)
                             {
                                 _session = started.Item1;
+                                if (_session.PricePerMinute <= 0) _session.PricePerMinute = gpu.PricePerMinute;
+                                _sessionStart = DateTime.Now; _gpuMessage = "";
+                                StartMeter();
                                 RenderDotminiTab();
                             }
                             else
@@ -5777,6 +5912,7 @@ namespace MicroCode.Views
                 card.Margin = new Thickness(0, 0, 0, 8);
                 col.Children.Add(card);
             }
+            col.Children.Add(TopUpCard());
             _body.Child = StudioUi.Scroller(col);
         }
 

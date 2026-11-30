@@ -105,6 +105,25 @@ namespace MicroCode.Core
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine("backdrop: " + ex.Message); return false; }
         }
 
+        // ---- user idle time (Cloud GPU idle auto-stop) ----
+        [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public int cbSize; public uint dwTime; }
+        [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+
+        /// <summary>Seconds since the last keyboard or mouse input on this PC (0 when unknown).</summary>
+        public static int IdleSeconds
+        {
+            get
+            {
+                try
+                {
+                    var li = new LASTINPUTINFO { cbSize = Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+                    if (!GetLastInputInfo(ref li)) return 0;
+                    return (int)(unchecked((uint)Environment.TickCount - li.dwTime) / 1000);
+                }
+                catch { return 0; }
+            }
+        }
+
         // ---- IFileOpenDialog folder picker ----
         [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class FileOpenDialogRCW { }
 
