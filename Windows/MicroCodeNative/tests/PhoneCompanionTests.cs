@@ -60,6 +60,7 @@ static class PhoneCompanionTests
         try
         {
             Defaults.UseDir(dataDir);
+            TaskFiles.HomeOverride = Path.Combine(tmp, "home", ".microcode"); // the bridge token file stays out of the real profile
             DotminiNet.EnableTls();
 
             // 1. TLS configuration (TLS 1.2 = 3072, TLS 1.3 = 12288)
@@ -240,15 +241,15 @@ static class PhoneCompanionTests
             string authUrl = DotminiAuth.MakeOAuthUrl("google");
             var aq = Qs(new Uri(authUrl).Query);
             string redirectTo = G(aq, "redirect_to") ?? "";
-            string st = G(Qs(new Uri(redirectTo).Query), "state") ?? "";
-            Check(authUrl.Contains("/auth/v1/authorize?") && G(aq, "provider") == "google" && G(aq, "code_challenge_method") == "s256" && (G(aq, "code_challenge") ?? "").Length == 43 && redirectTo.StartsWith("microcode://auth/callback?state=") && st.Length == 64 && DotminiAuth.HasPendingOAuth, "Google OAuth: authorize URL carries an S256 challenge and a random state in the callback");
+            string oauthState = G(Qs(new Uri(redirectTo).Query), "state") ?? "";
+            Check(authUrl.Contains("/auth/v1/authorize?") && G(aq, "provider") == "google" && G(aq, "code_challenge_method") == "s256" && (G(aq, "code_challenge") ?? "").Length == 43 && redirectTo.StartsWith("microcode://auth/callback?state=") && oauthState.Length == 64 && DotminiAuth.HasPendingOAuth, "Google OAuth: authorize URL carries an S256 challenge and a random state in the callback");
             Check(DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + new string('a', 64) + "&code=evil") == null && DotminiAuth.HasPendingOAuth, "Google OAuth: a callback with a forged state is ignored (the real attempt stays pending)");
             Check(DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?code=evil") == null, "Google OAuth: a callback without state is ignored");
-            Check(DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + st + "&state=" + st + "&code=x") == null, "Google OAuth: a repeated state is refused");
-            Check(DotminiAuth.ConsumeOAuthCallback("microcode://evil/callback?state=" + st + "&code=x") == null && DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + st + "&code=x#frag") == null, "Google OAuth: only microcode://auth/callback without a fragment is accepted");
-            var cv = DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + st + "&code=good-code");
+            Check(DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + oauthState + "&state=" + oauthState + "&code=x") == null, "Google OAuth: a repeated state is refused");
+            Check(DotminiAuth.ConsumeOAuthCallback("microcode://evil/callback?state=" + oauthState + "&code=x") == null && DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + oauthState + "&code=x#frag") == null, "Google OAuth: only microcode://auth/callback without a fragment is accepted");
+            var cv = DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + oauthState + "&code=good-code");
             Check(cv != null && cv.Item1 == "good-code" && LocalServerTrust.PkceChallenge(cv.Item2) == G(aq, "code_challenge"), "Google OAuth: our callback yields the code and the verifier that matches the challenge");
-            Check(DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + st + "&code=good-code") == null && !DotminiAuth.HasPendingOAuth, "Google OAuth: an attempt is one-shot (a replayed callback is refused)");
+            Check(DotminiAuth.ConsumeOAuthCallback("microcode://auth/callback?state=" + oauthState + "&code=good-code") == null && !DotminiAuth.HasPendingOAuth, "Google OAuth: an attempt is one-shot (a replayed callback is refused)");
             bool forgedSignIn = DotminiAuth.HandleDeepLink("microcode://auth/callback?state=nope&code=evil").Result;
             Check(!forgedSignIn && DotminiAuth.Session == null, "Google OAuth: a forged code link through HandleDeepLink never signs in");
 

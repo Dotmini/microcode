@@ -97,6 +97,8 @@ static class CollabTests
     static bool Until(Func<bool> cond, int ms = 6000) { var end = DateTime.UtcNow.AddMilliseconds(ms); while (DateTime.UtcNow < end) { try { if (cond()) return true; } catch (IOException) { } Thread.Sleep(50); } return cond(); }
     static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     static readonly HttpClient Http = new HttpClient();
+    // no cookie jar: the shared client keeps the portal's mc_collab_code cookie, which is a valid credential by itself
+    static readonly HttpClient NoCookies = new HttpClient(new HttpClientHandler { UseCookies = false });
     static bool PortOpen(int port) { try { using (var c = new TcpClient()) { c.Connect("127.0.0.1", port); return true; } } catch (SocketException) { return false; } }
     static string Esc(string t) { return t == null ? "null" : t.Replace("\n", "\\n"); }
     static string ReadText(string p) { try { return File.ReadAllText(p).Replace("\r\n", "\n"); } catch (IOException) { return null; } }
@@ -128,7 +130,7 @@ static class CollabTests
         var req = new HttpRequestMessage(m, url);
         if (body != null) req.Content = new StringContent(body, Encoding.UTF8, "application/json");
         for (int i = 0; i + 1 < headers.Length; i += 2) req.Headers.TryAddWithoutValidation(headers[i], headers[i + 1]);
-        using (var r = Http.SendAsync(req).Result) return (int)r.StatusCode;
+        using (var r = NoCookies.SendAsync(req).Result) return (int)r.StatusCode;
     }
 
     static string RawUpgrade(int port, string code)

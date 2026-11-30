@@ -409,7 +409,7 @@ namespace MicroCode.Views
             {
                 // GoTrue authorization-code flow: only the matching in-memory PKCE attempt can consume it (never falls through
                 // to the token hand-off below, so a forged ?code= link cannot sign anyone in)
-                if (qp.ContainsKey("code") || qp.ContainsKey("state")) return await HandleOAuthCallback(rawUri.Trim());
+                if (qp.ContainsKey("code")) return await HandleOAuthCallback(rawUri.Trim());
                 string token; qp.TryGetValue("token", out token);
                 if (string.IsNullOrEmpty(token)) qp.TryGetValue("access_token", out token);
                 if (!string.IsNullOrEmpty(token))

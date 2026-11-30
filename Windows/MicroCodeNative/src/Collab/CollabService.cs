@@ -525,6 +525,7 @@ namespace MicroCode.Views
             string full = FullPathOf(rel);
             if (full == null) return;
             _lastSynced[rel] = content;
+            _liveAtSync[rel] = content;
             _applyingRemote = true;
             try { _ide.ApplyRemoteContent(full, content); }
             finally { _applyingRemote = false; }
@@ -536,6 +537,16 @@ namespace MicroCode.Views
         // push computed from text that does not have the remote op yet would otherwise undo it.
 
         readonly Dictionary<string, int> _editorPending = new Dictionary<string, int>(StringComparer.Ordinal);
+        /// <summary>The editor's text when the room last heard from it (a local notify, a remote patch, a full reload). Only text
+        /// that changed since then is "unsent keystrokes": an editor snapshot older than the last notify (the agent wrote the
+        /// file, the buffer has not caught up) must never be flushed back over newer room text.</summary>
+        readonly Dictionary<string, string> _liveAtSync = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        bool HasUnsentKeystrokes(string rel, string live)
+        {
+            string seen;
+            return live != null && !(_liveAtSync.TryGetValue(rel, out seen) && seen == live);
+        }
 
         int EditorPending(string rel) { int n; return _editorPending.TryGetValue(rel, out n) ? n : 0; }
 
@@ -570,6 +581,7 @@ namespace MicroCode.Views
             {
                 int n = EditorPending(rel) - 1;
                 if (n <= 0) _editorPending.Remove(rel); else _editorPending[rel] = n;
+                if (editorText != null) _liveAtSync[rel] = editorText.Replace("\r\n", "\n");
                 if (n <= 0 && editorText != null && Session != null)
                 {
                     string known;
@@ -588,9 +600,9 @@ namespace MicroCode.Views
         {
             if (Session == null || !Session.IsHostingLocally || EditorPending(rel) > 0) return;
             string live = EditorLiveText(rel);
-            if (live == null || live == HostOTDocument(rel).Content) return;
+            if (!HasUnsentKeystrokes(rel, live) || live == HostOTDocument(rel).Content) return;
             HostCommitContent(rel, live, LocalUserId, LocalDisplayName, LocalColor, false, false, false, false);
-            _lastSynced[rel] = live;
+            _lastSynced[rel] = live; _liveAtSync[rel] = live;
         }
 
         /// <summary>peer side of the same: unsent keystrokes become a local op before a remote op is applied.</summary>
@@ -601,7 +613,7 @@ namespace MicroCode.Views
             PeerOTFileState st;
             string known = _peerOT.TryGetValue(rel, out st) ? st.Shadow : null;
             if (known == null) _contents.TryGetValue(rel, out known);
-            if (live != null && known != null && live != known) { _lastSynced[rel] = live; PeerSubmitLocalContent(rel, live); }
+            if (HasUnsentKeystrokes(rel, live) && known != null && live != known) { _lastSynced[rel] = live; _liveAtSync[rel] = live; PeerSubmitLocalContent(rel, live); }
         }
 
         void RecordActivity(string actor, string color, string action, string target)
@@ -755,7 +767,7 @@ namespace MicroCode.Views
                 if (!Server.Start(CollabServer.FirstPort, CollabServer.LastPort, OnlineMode ? IPAddress.Loopback : IPAddress.Any)) { Status = CollabStatus.Error; StatusError = "No free port in 8490-8515"; Fire(); return null; }
                 Session = new CollabSession { Id = code, ShareCode = code, ProjectId = wsName, WorkspaceName = wsName, WorkspaceLang = DetectWorkspaceLang(ws), HostUserId = LocalUserId, HostDisplayName = LocalDisplayName, IsHostingLocally = true, RemoteEndpoint = "http://" + SelectedLanAddress + ":" + Server.Port };
                 _participants = new List<CollabParticipant>();
-                _otDocs.Clear(); _peerOT.Clear(); _peerResyncQueue.Clear(); _lastEditActivityAt.Clear(); _editorPending.Clear(); _hostSupportsOT = false;
+                _otDocs.Clear(); _peerOT.Clear(); _peerResyncQueue.Clear(); _lastEditActivityAt.Clear(); _editorPending.Clear(); _liveAtSync.Clear(); _hostSupportsOT = false;
                 UpsertSelf(); EnsureAITeammate();
                 _chat.Clear(); _activity.Clear();
                 Status = CollabStatus.Connected; StatusError = null; IsWebSocketRealtimeActive = true;
@@ -2753,7 +2765,7 @@ namespace MicroCode.Views
             {
                 Session = null; _participants = new List<CollabParticipant>(); _sharedFiles = new List<CollabSharedFile>(); _sharedDirs = new List<string>();
                 _contents.Clear(); _revisions.Clear(); _snapshots.Clear(); _peerBaseRevisions.Clear(); _lastSynced.Clear(); _diskMod.Clear();
-                _otDocs.Clear(); _peerOT.Clear(); _peerResyncQueue.Clear(); _lastEditActivityAt.Clear(); _editorPending.Clear(); _hostSupportsOT = false; _joiningCode = null;
+                _otDocs.Clear(); _peerOT.Clear(); _peerResyncQueue.Clear(); _lastEditActivityAt.Clear(); _editorPending.Clear(); _liveAtSync.Clear(); _hostSupportsOT = false; _joiningCode = null;
                 FollowingUserId = null; _localCursor = null; _localMouse = null; SharedRoot = null; _syncFailures = 0; _pendingDisk.Clear(); ResetAITeammate();
                 Status = CollabStatus.Disconnected; IsWebSocketRealtimeActive = false;
             }
@@ -2777,6 +2789,7 @@ namespace MicroCode.Views
                 // a remote op is still being patched into this editor: this text predates it and would undo it. The patch's
                 // callback (EditorApplied) re-sends the editor text afterwards.
                 if (EditorPending(rel) > 0) return;
+                _liveAtSync[rel] = EditorLiveText(rel);
                 string last;
                 if (_lastSynced.TryGetValue(rel, out last) && last == content) return;
                 _lastSynced[rel] = content;
