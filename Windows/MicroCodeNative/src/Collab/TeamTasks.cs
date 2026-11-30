@@ -238,6 +238,10 @@ namespace MicroCode.Views
         List<TeamTask> _tasks = new List<TeamTask>();
         FileSystemWatcher _watcher;
         DateTime _persistedAt = DateTime.MinValue;
+        // bumped by every in-memory change: a reload that read the file before a newer change must not overwrite it
+        long _version;
+        // the document this board last wrote: reading it back (our own save echoing through the watcher) changes nothing
+        string _lastDoc;
 
         public string SelectedTaskID;
         public string WorkspacePath { get; private set; }
@@ -283,15 +287,22 @@ namespace MicroCode.Views
                 return;
             }
             string err = null; List<TeamTask> list = null;
+            long seen; lock (_lock) seen = _version;
             lock (_fileLock)
             {
-                try { list = TeamTaskJson.ParseDocument(File.ReadAllText(path), out err); }
+                string text = null;
+                try { text = File.ReadAllText(path); }
+                catch (IOException ex) { err = ex.Message; }
+                catch (UnauthorizedAccessException ex) { err = ex.Message; }
+                if (text != null && !changed && text == _lastDoc) return; // our own save, already in memory
+                try { if (text != null) list = TeamTaskJson.ParseDocument(text, out err); }
                 catch (IOException ex) { err = ex.Message; }
                 catch (UnauthorizedAccessException ex) { err = ex.Message; }
             }
             lock (_lock)
             {
                 if (list == null) LastError = "Unable to read shared tasks: " + err;
+                else if (!changed && _version != seen) { /* a newer in-memory change raced this read and is being saved; keep it */ }
                 else
                 {
                     _tasks = list.OrderByDescending(t => t.UpdatedAt).ToList();
@@ -346,7 +357,7 @@ namespace MicroCode.Views
             if (title.Length == 0) return null;
             string actor = Actor;
             var t = new TeamTask { Title = title, Objective = (objective ?? "").Trim(), Scope = (scope ?? "").Trim(), Status = TeamTaskStatus.Planned, Owner = actor, Followers = new List<string> { actor }, SourceChatID = sourceChatID, UpdatedBy = actor };
-            lock (_lock) { _tasks.Insert(0, t); SelectedTaskID = t.Id; }
+            lock (_lock) { _tasks.Insert(0, t); SelectedTaskID = t.Id; _version++; }
             Persist(true);
             Notify(TeamTaskEvent.Created, t.Clone());
             return t.Clone();
@@ -409,6 +420,7 @@ namespace MicroCode.Views
             lock (_lock)
             {
                 _tasks.RemoveAll(t => t.Id == taskID);
+                _version++;
                 if (SelectedTaskID == taskID) SelectedTaskID = _tasks.Count > 0 ? _tasks[0].Id : null;
             }
             Persist(true);
@@ -443,6 +455,7 @@ namespace MicroCode.Views
             {
                 if (TeamTaskJson.SameTasks(sorted, _tasks)) return;
                 _tasks = sorted;
+                _version++;
                 if (SelectedTaskID == null || !_tasks.Any(t => t.Id == SelectedTaskID)) SelectedTaskID = _tasks.Count > 0 ? _tasks[0].Id : null;
             }
             Persist(false);
@@ -459,6 +472,7 @@ namespace MicroCode.Views
                 t.UpdatedAt = DateTime.UtcNow;
                 t.UpdatedBy = Actor;
                 _tasks = _tasks.OrderByDescending(x => x.UpdatedAt).ToList();
+                _version++;
                 changed = t.Clone();
             }
             Persist(true);
@@ -494,6 +508,7 @@ namespace MicroCode.Views
                             File.WriteAllText(tmp, doc, new UTF8Encoding(false));
                             if (File.Exists(path)) File.Replace(tmp, path, null, true); else File.Move(tmp, path);
                             _persistedAt = DateTime.UtcNow;
+                            _lastDoc = doc;
                             LastError = null;
                             break;
                         }
