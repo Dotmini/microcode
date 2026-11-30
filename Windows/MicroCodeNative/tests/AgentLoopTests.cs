@@ -58,6 +58,7 @@ static class AgentLoopTests
             FollowUpTests();
             ParamTests();
             RulesTests(root);
+            SkillTests();
             LoopTests(root);
         }
         catch (Exception ex) { Check(false, "unexpected exception: " + ex); }
@@ -288,6 +289,39 @@ static class AgentLoopTests
         Check(section.Contains("Project memory rule") && !section.Contains("Agent directive"), "Rules: agent.md is not injected twice (it has its own prompt section)");
     }
 
+    static SkillRouteRecord Sk(string id, string desc, SkillCatalogTier tier) { return new SkillRouteRecord { Id = id, Name = id, Description = desc, Tier = tier }; }
+
+    static void SkillTests()
+    {
+        var terms = SkillText.Terms("ช่วยทดสอบเว็บ with Playwright tests");
+        Check(terms.Contains("test") && terms.Contains("web") && terms.Contains("playwright") && !terms.Contains("with"), "Skills: Thai words map to English terms, English words are stemmed, stopwords dropped (" + string.Join(",", terms) + ")");
+        var records = new List<SkillRouteRecord>
+        {
+            Sk("webapp-testing", "Test local web applications with Playwright: screenshots, browser logs, UI checks.", SkillCatalogTier.Builtin),
+            Sk("pdf", "Read, create and merge PDF documents.", SkillCatalogTier.User),
+            Sk("dart-add-unit-test", "Add a unit test to a Dart package.", SkillCatalogTier.Ecosystem),
+            Sk("frontend-design", "Design distinctive frontend interfaces.", SkillCatalogTier.Builtin),
+            Sk("mcp-builder", "Build MCP servers.", SkillCatalogTier.Builtin)
+        };
+        var idx = new SkillSearchIndex(records);
+        var hits = idx.Search("ทดสอบเว็บด้วย playwright", null, null, 8);
+        Check(hits.Count >= 1 && hits[0].Id == "webapp-testing", "Skills: BM25 match ranks the Playwright testing skill first for a Thai query");
+        Check(!idx.Search("add a unit test", null, null, 8).Any(h => h.Id == "dart-add-unit-test") && idx.Search("add a unit test", null, new HashSet<string> { "pubspec.yaml" }, 8).Any(h => h.Id == "dart-add-unit-test"),
+            "Skills: platform families (dart) are searchable only when the platform is in play");
+        Check(!idx.Search("connect to github", null, null, 8).Any(h => h.Id == "mcp-builder"), "Skills: mcp-builder is not suggested for connecting to an existing server");
+        List<SkillRouteRecord> listed, hidden;
+        SkillCatalog.Build(records, null, 8000, out listed, out hidden);
+        Check(listed.Select(r => r.Id).Take(3).SequenceEqual(new[] { "frontend-design", "mcp-builder", "webapp-testing" }) && hidden.Count == 0 && SkillCatalog.Render(listed, hidden).Contains("<available_skills>"),
+            "Skills: the catalog has a stable order (tier, then id) inside <available_skills>");
+        SkillCatalog.Build(records, null, 120, out listed, out hidden);
+        Check(hidden.Count > 0 && SkillCatalog.Render(listed, hidden).Contains("more installed skills are not listed"), "Skills: overflow beyond the character budget is summarised, not listed");
+        Check(SkillCatalog.ExplicitIds("/pdf merge these", records.Select(r => r.Id), 3).SequenceEqual(new[] { "pdf" }) && SkillCatalog.ExplicitIds("use $frontend-design and $pdf.", records.Select(r => r.Id), 3).Count == 2,
+            "Skills: /skill-id at the start and $skill-id anywhere invoke a skill");
+        string problem;
+        Check(SkillCatalog.Resolve("webapp", records, out problem) == "webapp-testing" && SkillCatalog.Resolve("$pdf", records, out problem) == "pdf" && SkillCatalog.Resolve("", records, out problem) == null && problem == "empty"
+            && SkillCatalog.Resolve("anthropic-skills:pdf", records, out problem) == "pdf", "Skills: lookup is exact id → exact name → unique prefix (never the first partial match)");
+    }
+
     // ── the real loop against a scripted provider ───────────────────────────
     class Reply { public int Status = 200; public string ContentType = "application/json", Body = "", Extra = ""; }
 
@@ -367,8 +401,13 @@ static class AgentLoopTests
             Check(bodies.Count == 3 && (DateTime.UtcNow - t0).TotalSeconds >= 0.9, "Loop: a 503 with Retry-After is retried after the provider's delay (" + bodies.Count + " calls)");
             Check(res.Steps.Count == 2 && res.Steps.All(s => s.Ok) && bodies.Count == 3 && bodies[2].Contains("alpha") && bodies[2].Contains("beta") && bodies[2].Contains("call_a") && bodies[2].Contains("call_b"),
                 "Loop: two streamed calls on one index (distinct ids) both run and both results reach the model");
-            Check(bodies[1].Contains("<turn_context>") && bodies[1].Contains("CTX workspace") && !bodies[1].Contains("\"content\":\"SYS\\u003c!-- microcode:dynamic-context") && res.Text == "Read both files.",
-                "Loop: the per-turn context travels in <turn_context> on the user message");
+            var sent = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(bodies.Count > 1 ? bodies[1] : "{}") as Dictionary<string, object>;
+            var sentMsgs = sent != null && sent.ContainsKey("messages") ? ((object[])sent["messages"]).Cast<Dictionary<string, object>>().ToList() : new List<Dictionary<string, object>>();
+            string sysSent = sentMsgs.Count > 0 ? sentMsgs[0]["content"] as string : null;
+            var firstUser = sentMsgs.FirstOrDefault(x => (string)x["role"] == "user");
+            string userSent = firstUser != null ? firstUser["content"] as string ?? "" : "";
+            Check(sysSent == "SYS" && userSent.StartsWith("<turn_context>") && userSent.Contains("CTX workspace") && userSent.EndsWith("read a and b") && res.Text == "Read both files.",
+                "Loop: the per-turn context travels in <turn_context> on the user message; the system prompt is the stable prefix");
         }
 
         // 2. finish_reason "length": the harness asks the model to continue, at most twice, and joins the text

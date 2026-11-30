@@ -402,7 +402,14 @@ namespace MicroCode.Views
                 AIException fail = null;
                 try { turn = await StreamTurn(ep, system, msgs, schemas, xml, sessionId, cb, ct); }
                 catch (AIException ex) { fail = ex; }
-                catch (HttpRequestException ex) { ct.ThrowIfCancellationRequested(); fail = new AIException(0, "Network connection error while contacting the AI provider (" + (ex.InnerException ?? ex).Message + ").", "ai"); }
+                catch (HttpRequestException ex)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    // a refused / unresolvable host is not a dropped connection: it gets the generic retries only (Mac: "Could not connect")
+                    var we = ex.InnerException as System.Net.WebException;
+                    bool noRoute = we != null && (we.Status == System.Net.WebExceptionStatus.ConnectFailure || we.Status == System.Net.WebExceptionStatus.NameResolutionFailure);
+                    fail = new AIException(0, (noRoute ? "Could not connect to the AI provider (" : "Network connection error while contacting the AI provider (") + (ex.InnerException ?? ex).Message + ").", "ai");
+                }
                 catch (IOException ex) { ct.ThrowIfCancellationRequested(); fail = new AIException(0, "Network connection lost while streaming (" + ex.Message + ").", "ai"); }
                 catch (OperationCanceledException) { ct.ThrowIfCancellationRequested(); fail = new AIException(0, "The request timed out.", "ai"); }
                 if (fail != null)

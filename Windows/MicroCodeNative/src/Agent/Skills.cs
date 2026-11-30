@@ -18,6 +18,10 @@ namespace MicroCode.Views
     {
         public string Name, Description, Path, Source;
         public SkillTier Tier;
+        /// <summary>Catalog id: slug of `name`, else the folder name; a project skill gets a `project-` prefix instead of shadowing.</summary>
+        public string Id;
+        public SkillCatalogTier CatalogTier = SkillCatalogTier.User;
+        public SkillRouteRecord Record { get { return new SkillRouteRecord { Id = Id ?? Name, Name = Name, Description = Description, Enabled = Enabled, Tier = CatalogTier }; } }
         public bool Enabled { get { return Defaults.Bool("skill_enabled_" + Path.ToLowerInvariant(), true); } set { Defaults.Set("skill_enabled_" + Path.ToLowerInvariant(), value); } }
         public string Dir { get { return System.IO.Path.GetDirectoryName(Path); } }
     }
@@ -28,39 +32,89 @@ namespace MicroCode.Views
 
         public static string UserSkillsDir { get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".microcode", "skills"); } }
 
+        /// <summary>The discovery roots of the spec (§3.7): user + ecosystem folders, plugin caches, bundled skills, the managed
+        /// workspace state folder, the workspace's own folders, and `\.agents\skills` on other fixed drives.</summary>
         public static IEnumerable<Tuple<string, string, SkillTier>> Roots()
         {
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            string ws = AppState.Shared.WorkspaceFolder;
+            string ws = AppState.Shared != null ? AppState.Shared.WorkspaceFolder : null;
             if (ws != null)
             {
                 yield return Tuple.Create(System.IO.Path.Combine(ws, ".microcode", "skills"), "Project", SkillTier.Project);
                 yield return Tuple.Create(System.IO.Path.Combine(ws, ".agents", "skills"), "Project", SkillTier.Project);
+                yield return Tuple.Create(System.IO.Path.Combine(ws, ".skills"), "Project", SkillTier.Project);
+                yield return Tuple.Create(System.IO.Path.Combine(ws, "skills"), "Project", SkillTier.Project);
+                yield return Tuple.Create(System.IO.Path.Combine(TaskFiles.StateDir(ws), "skills"), "Project", SkillTier.Project);
             }
             yield return Tuple.Create(UserSkillsDir, "MicroCode", SkillTier.User);
             yield return Tuple.Create(System.IO.Path.Combine(home, ".agents", "skills"), "Antigravity", SkillTier.External);
-            yield return Tuple.Create(System.IO.Path.Combine(home, ".codex", "skills"), "Codex", SkillTier.External);
             yield return Tuple.Create(System.IO.Path.Combine(home, ".claude", "skills"), "Claude", SkillTier.External);
+            yield return Tuple.Create(System.IO.Path.Combine(home, ".claude", "plugins"), "Claude plugins", SkillTier.External);
+            yield return Tuple.Create(System.IO.Path.Combine(home, ".codex", "skills"), "Codex", SkillTier.External);
+            yield return Tuple.Create(System.IO.Path.Combine(home, ".codex", "plugins", "cache"), "Codex plugins", SkillTier.External);
+            yield return Tuple.Create(System.IO.Path.Combine(home, ".gemini", "config", "skills"), "Gemini", SkillTier.External);
+            yield return Tuple.Create(System.IO.Path.Combine(home, ".gemini", "config", "plugins"), "Gemini plugins", SkillTier.External);
+            yield return Tuple.Create(System.IO.Path.Combine(home, ".gemini", "antigravity", "builtin", "skills"), "Antigravity", SkillTier.External);
+            string exeDir = AppDomain.CurrentDomain.BaseDirectory ?? "";
+            yield return Tuple.Create(System.IO.Path.Combine(exeDir, "BuiltinSkills"), "Built-in", SkillTier.Builtin);
+            string homeDrive = System.IO.Path.GetPathRoot(home) ?? "";
+            DriveInfo[] drives = new DriveInfo[0];
+            try { drives = DriveInfo.GetDrives(); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            foreach (var d in drives)
+            {
+                bool usable;
+                try { usable = d.DriveType == DriveType.Fixed && d.IsReady && !string.Equals(d.Name, homeDrive, StringComparison.OrdinalIgnoreCase); }
+                catch (IOException) { usable = false; }
+                if (usable) yield return Tuple.Create(System.IO.Path.Combine(d.Name, ".agents", "skills"), "Antigravity (" + d.Name.TrimEnd('\\') + ")", SkillTier.External);
+            }
+        }
+
+        static string Slug(string s) { return Regex.Replace((s ?? "").Trim().ToLowerInvariant(), @"[^a-z0-9._:-]+", "-").Trim('-'); }
+
+        /// <summary>SkillCatalogTier.classify: built-in, user (project skills and the user roots), plugin cache, ecosystem.</summary>
+        public static SkillCatalogTier Classify(string path, SkillTier tier, string home)
+        {
+            if (tier == SkillTier.Builtin) return SkillCatalogTier.Builtin;
+            if (tier == SkillTier.Project) return SkillCatalogTier.User;
+            string p = (path ?? "").Replace('/', '\\');
+            if (p.IndexOf(@"\plugins\", StringComparison.OrdinalIgnoreCase) >= 0) return SkillCatalogTier.PluginCache;
+            foreach (var r in new[] { @".microcode\", @".agents\skills\", @".claude\skills\", @".codex\skills\" })
+                if (p.StartsWith(System.IO.Path.Combine(home, r), StringComparison.OrdinalIgnoreCase)) return SkillCatalogTier.User;
+            return SkillCatalogTier.Ecosystem;
         }
 
         public static void Rescan()
         {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             var list = new List<Skill>();
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var root in Roots())
             {
                 if (!Directory.Exists(root.Item1)) continue;
                 try
                 {
-                    foreach (var f in Directory.GetFiles(root.Item1, "SKILL.md", SearchOption.AllDirectories).Concat(Directory.GetFiles(root.Item1, "*.md", SearchOption.TopDirectoryOnly)).Distinct())
+                    // SKILL.md folders everywhere; loose *.md files only in the MicroCode folder (Import… copies them there)
+                    var files = Directory.GetFiles(root.Item1, "SKILL.md", SearchOption.AllDirectories).AsEnumerable();
+                    if (string.Equals(root.Item1, UserSkillsDir, StringComparison.OrdinalIgnoreCase)) files = files.Concat(Directory.GetFiles(root.Item1, "*.md", SearchOption.TopDirectoryOnly));
+                    foreach (var f in files.Distinct(StringComparer.OrdinalIgnoreCase))
                     {
                         if (list.Any(s => string.Equals(s.Path, f, StringComparison.OrdinalIgnoreCase))) continue;
                         var sk = Parse(f);
                         sk.Source = root.Item2;
                         sk.Tier = root.Item3;
+                        sk.CatalogTier = Classify(f, root.Item3, home);
+                        string id = Slug(sk.Name);
+                        if (id.Length == 0) id = Slug(System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(f)));
+                        // `microcode-` is reserved for built-ins; a project skill never shadows another skill's id
+                        if (sk.Tier == SkillTier.Project && (ids.Contains(id) || id.StartsWith("microcode-"))) id = "project-" + id;
+                        if (ids.Contains(id)) continue;
+                        ids.Add(id);
+                        sk.Id = id;
                         list.Add(sk);
                     }
                 }
-                catch { }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
             Skills = list.OrderBy(s => s.Tier).ThenBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
         }
@@ -120,33 +174,23 @@ namespace MicroCode.Views
             return tokens.ToList();
         }
 
+        /// <summary>skill_engine match: BM25 over id / name / description with platform gating (SkillSearchIndex).</summary>
         public static List<Skill> Route(string query, string ws, int maxCount)
         {
             if (SkillStore.Skills.Count == 0) SkillStore.Rescan();
             var enabled = SkillStore.Skills.Where(s => s.Enabled).ToList();
-            if (enabled.Count == 0) return enabled;
-            if (string.IsNullOrWhiteSpace(query)) return enabled.Take(maxCount).ToList();
-
-            var qTokens = Tokenize(query);
-            var explicitRefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (Match m in Regex.Matches(query, @"\$([a-zA-Z0-9_-]+)")) explicitRefs.Add(m.Groups[1].Value);
-
-            var scored = new List<Tuple<int, Skill>>();
-            foreach (var s in enabled)
-            {
-                int score = s.Tier == SkillTier.Project ? 12 : s.Tier == SkillTier.User ? 6 : 2;
-                if (explicitRefs.Contains(s.Name)) score += 200;
-                string nLower = (s.Name ?? "").ToLowerInvariant();
-                string dLower = (s.Description ?? "").ToLowerInvariant();
-                foreach (var tk in qTokens)
+            if (enabled.Count == 0 || string.IsNullOrWhiteSpace(query)) return new List<Skill>();
+            var markers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var exts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (ws != null) foreach (var m in SkillSearchIndex.MarkerFiles) if (File.Exists(Path.Combine(ws, m))) markers.Add(m);
+            if (AppState.Shared != null)
+                foreach (var f in AppState.Shared.OpenFiles)
                 {
-                    if (nLower.Contains(tk)) score += 18;
-                    else if (dLower.Contains(tk)) score += 5;
+                    string e = Path.GetExtension(f.Path ?? f.Name ?? "").TrimStart('.');
+                    if (e.Length > 0) exts.Add(e.ToLowerInvariant());
                 }
-                if (ws != null && s.Path != null && s.Path.StartsWith(ws, StringComparison.OrdinalIgnoreCase)) score += 8;
-                scored.Add(Tuple.Create(score, s));
-            }
-            return scored.OrderByDescending(x => x.Item1).ThenBy(x => x.Item2.Name, StringComparer.OrdinalIgnoreCase).Take(maxCount).Select(x => x.Item2).ToList();
+            var hits = new SkillSearchIndex(enabled.Select(s => s.Record)).Search(query, exts, markers, maxCount);
+            return hits.Select(h => enabled.First(s => (s.Id ?? s.Name) == h.Id)).ToList();
         }
     }
 
@@ -160,9 +204,9 @@ namespace MicroCode.Views
             {
                 var hits = SkillRouter.Route(queryOrScript ?? skillName ?? "", ws, 10);
                 if (hits.Count == 0) return "No enabled skills matched.";
-                return string.Join("\n", hits.Select(s => "- " + s.Name + " (" + s.Tier + "): " + (s.Description ?? "")));
+                return string.Join("\n", hits.Select(s => "- " + (s.Id ?? s.Name) + " (" + s.Tier + "): " + SkillCatalog.ShortDescription(s.Description)));
             }
-            if (act == "read") return AgentContext.ReadSkill(skillName ?? "");
+            if (act == "read") return AgentContext.ReadSkill(string.IsNullOrEmpty(skillName) ? queryOrScript ?? "" : skillName);
             if (act == "run_script") return RunScript(skillName, queryOrScript, ws);
             if (act == "crystallize") return Crystallize(skillName, queryOrScript, instructions, ws);
             return "Unknown skill_engine action '" + action + "'. Use match, read, run_script, or crystallize.";
@@ -170,8 +214,7 @@ namespace MicroCode.Views
 
         public static string RunScript(string skillName, string scriptRel, string ws)
         {
-            if (SkillStore.Skills.Count == 0) SkillStore.Rescan();
-            var s = SkillStore.Skills.FirstOrDefault(x => x.Enabled && string.Equals(x.Name, skillName, StringComparison.OrdinalIgnoreCase));
+            var s = AgentContext.Find(skillName);
             if (s == null) return "Error: skill '" + skillName + "' not found.";
             string scriptsDir = Path.GetFullPath(Path.Combine(s.Dir, "scripts"));
             string target = Path.GetFullPath(Path.Combine(scriptsDir, (scriptRel ?? "").Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar)));
@@ -245,34 +288,66 @@ namespace MicroCode.Views
                 catch (UnauthorizedAccessException) { }
                 sb.Append(RulesEngine.PromptSection(ws, 800));
             }
-            if (SkillStore.Skills.Count == 0) SkillStore.Rescan();
-            var active = SkillRouter.Route(userPrompt, ws, 60);
-            if (active.Count > 0)
-            {
-                sb.Append("\n\nAvailable skills (call read_skill with the exact name before doing a task a skill covers):");
-                int budget = 4200;
-                foreach (var s in active)
-                {
-                    string d = (s.Description ?? "").Replace("\n", " ");
-                    if (d.Length > 160) d = d.Substring(0, 160) + "…";
-                    string line = "\n- " + s.Name + " [" + s.Tier + "]: " + d;
-                    if (budget - line.Length < 0) break;
-                    budget -= line.Length;
-                    sb.Append(line);
-                }
-            }
+            sb.Append(SkillsSection(userPrompt));
             McpManager.EnsureSynced(ws);
             sb.Append(McpManager.PromptSummary());
             return sb.ToString();
         }
 
-        public static string ReadSkill(string name)
+        /// <summary>Progressive disclosure: the stable catalog (tier, then id, ≤ 8,000 chars) plus the full body of skills the user
+        /// invoked with `/skill-id` at the start or `$skill-id` anywhere (max 3, ≤ 16,000 chars each, with their scripts).</summary>
+        public static string SkillsSection(string userPrompt)
         {
             if (SkillStore.Skills.Count == 0) SkillStore.Rescan();
-            var s = SkillStore.Skills.FirstOrDefault(x => x.Enabled && string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
-            if (s == null) return "Error: no active skill named '" + name + "'.";
+            var enabled = SkillStore.Skills.Where(s => s.Enabled).ToList();
+            var sb = new StringBuilder();
+            var invoked = SkillCatalog.ExplicitIds(userPrompt ?? "", enabled.Select(s => s.Id ?? s.Name), 3);
+            List<SkillRouteRecord> listed, hidden;
+            SkillCatalog.Build(enabled.Select(s => s.Record), new HashSet<string>(invoked), SkillCatalog.DefaultBudgetChars, out listed, out hidden);
+            sb.Append(SkillCatalog.Render(listed, hidden));
+            foreach (var id in invoked)
+            {
+                var s = enabled.First(x => (x.Id ?? x.Name) == id);
+                string body;
+                try { body = File.ReadAllText(s.Path); } catch (IOException) { continue; } catch (UnauthorizedAccessException) { continue; }
+                if (body.Length > 16000) body = body.Substring(0, 16000) + "\n[truncated]";
+                sb.Append("\n\n## Skill invoked by the user: " + id + "\n" + body.Trim() + "\n");
+                string scripts = System.IO.Path.Combine(s.Dir, "scripts");
+                if (Directory.Exists(scripts))
+                {
+                    var names = Directory.GetFiles(scripts, "*", SearchOption.AllDirectories).Take(30).Select(f => f.Substring(scripts.Length).TrimStart('\\', '/').Replace('\\', '/')).ToList();
+                    if (names.Count > 0) sb.Append("Scripts (skill_engine run_script): " + string.Join(", ", names) + "\n");
+                }
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>SkillLookup.resolve over the installed skills (exact id → exact name → unique prefix); null when nothing matches.</summary>
+        public static Skill Find(string query)
+        {
+            string problem;
+            return Find(query, out problem);
+        }
+
+        static Skill Find(string query, out string problem)
+        {
+            if (SkillStore.Skills.Count == 0) SkillStore.Rescan();
+            string id = SkillCatalog.Resolve(query, SkillStore.Skills.Select(s => s.Record).ToList(), out problem);
+            return id == null ? null : SkillStore.Skills.FirstOrDefault(s => (s.Id ?? s.Name) == id);
+        }
+
+        public static string ReadSkill(string name)
+        {
+            string problem;
+            var s = Find(name, out problem);
+            if (s == null)
+            {
+                if (problem != null && problem.StartsWith("disabled:")) return "Error: skill '" + problem.Substring(9) + "' is disabled in Settings → Skills.";
+                if (problem != null && problem.StartsWith("ambiguous:")) return "Error: '" + name + "' matches several skills: " + problem.Substring(10) + ". Use the exact id.";
+                return "Error: no active skill named '" + name + "'.";
+            }
             string body = File.ReadAllText(s.Path);
-            return body.Length > 60000 ? body.Substring(0, 60000) + "\n[truncated]" : body;
+            return body.Length > 20000 ? body.Substring(0, 20000) + "\n[truncated]" : body;
         }
     }
 }
