@@ -36,6 +36,7 @@ static class ShellTests
             TestPlayground();
             TestSsh();
             TestScience(root);
+            TestVsix(root);
         }
         catch (Exception ex) { Check(false, "Unhandled exception: " + ex); }
         finally { try { Directory.Delete(root, true); } catch { } }
@@ -225,5 +226,39 @@ static class ShellTests
         File.WriteAllText(Path.Combine(ws, "paper.tex"), "\\documentclass{article}");
         var idx = ProteinStructureParser.IndexArtifacts(ws, 1000);
         Check(idx["Structures"].Count == 1 && idx["Sequences"].Count == 1 && idx["Papers"].Count == 1 && idx["Results"].Count == 0, "Science project index skips node_modules");
+    }
+
+    static void TestVsix(string root)
+    {
+        string src = Path.Combine(root, "vsix-src");
+        Directory.CreateDirectory(Path.Combine(src, "extension"));
+        File.WriteAllText(Path.Combine(src, "extension", "package.json"), "{\"name\":\"hello-ext\",\"publisher\":\"acme\",\"displayName\":\"Hello Ext\",\"version\":\"1.2.3\",\"contributes\":{\"commands\":[{\"command\":\"a\"},{\"command\":\"b\"}],\"languages\":[{\"id\":\"x\"}]}}");
+        File.WriteAllText(Path.Combine(src, "extension", "README.md"), "# Hello Ext\n");
+        string vsix = Path.Combine(root, "hello.vsix");
+        var asm = System.Reflection.Assembly.Load("System.IO.Compression.FileSystem, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089");
+        asm.GetType("System.IO.Compression.ZipFile").GetMethod("CreateFromDirectory", new[] { typeof(string), typeof(string) }).Invoke(null, new object[] { src, vsix });
+        var ext = OpenVsxService.InstallFromVsix(vsix);
+        Check(ext.Id == "acme.hello-ext" && ext.Version == "1.2.3" && Directory.Exists(ext.InstallPath) && ext.InstallPath.StartsWith(OpenVsxService.ExtensionsDir), "Install .VSIX unpacks into the extensions folder as publisher.name");
+        Check(OpenVsxService.ListInstalled().Any(x => x.Id == "acme.hello-ext" && x.DisplayName == "Hello Ext"), "Installed list shows the VSIX extension");
+        string readme = OpenVsxService.FindReadme(ext.InstallPath);
+        Check(readme != null && File.ReadAllText(readme).StartsWith("# Hello Ext"), "README pane finds extension/README.md");
+        var contrib = OpenVsxService.Contributions(File.ReadAllText(Path.Combine(ext.InstallPath, "extension", "package.json")));
+        Check(contrib.SequenceEqual(new[] { "commands (2)", "languages (1)" }), "Contributions summary from package.json");
+        bool threw = false;
+        string bad = Path.Combine(root, "bad.vsix");
+        string badSrc = Path.Combine(root, "bad-src");
+        Directory.CreateDirectory(badSrc);
+        File.WriteAllText(Path.Combine(badSrc, "x.txt"), "x");
+        asm.GetType("System.IO.Compression.ZipFile").GetMethod("CreateFromDirectory", new[] { typeof(string), typeof(string) }).Invoke(null, new object[] { badSrc, bad });
+        try { OpenVsxService.InstallFromVsix(bad); } catch (InvalidOperationException) { threw = true; }
+        Check(threw, "Install .VSIX rejects a package without extension/package.json");
+        Check(DbConnectionStore.DefaultName("SQLite", @"C:\data\app.db") == "app.db" && DbConnectionStore.DefaultName("PostgreSQL", "postgres://u@db.example.com/x") == "PostgreSQL · db.example.com", "DB connection default names");
+        DbConnectionStore.Upsert(null, "SQLite", @"C:\data\app.db");
+        DbConnectionStore.Upsert("Prod", "PostgreSQL", "-h db.example.com -d app");
+        DbConnectionStore.Upsert(null, "SQLite", @"C:\data\app.db");
+        var conns = DbConnectionStore.Load();
+        Check(conns.Count == 2 && conns[0].Engine == "SQLite" && conns.Any(c => c.Name == "Prod"), "DB connections list: same engine + connection is one entry, most recent first");
+        DbConnectionStore.Remove(conns[0].Id);
+        Check(DbConnectionStore.Load().Count == 1, "DB connections list: forget removes an entry");
     }
 }

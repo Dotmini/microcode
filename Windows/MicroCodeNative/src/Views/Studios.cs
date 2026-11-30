@@ -3300,6 +3300,75 @@ namespace MicroCode.Views
             }
         }
 
+        /// <summary>Install .VSIX: unpacks a local package, names it publisher.name from extension/package.json and mounts it
+        /// in the extensions folder (replacing an older copy).</summary>
+        public static VsxExtension InstallFromVsix(string vsixPath)
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), "mc_vsix_unpack_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            try
+            {
+                UnpackVsix(vsixPath, tmp);
+                string pkg = Path.Combine(tmp, "extension", "package.json");
+                if (!File.Exists(pkg)) throw new InvalidOperationException("Not a VS Code extension package: extension/package.json is missing.");
+                var o = DJ.Obj(File.ReadAllText(pkg, Encoding.UTF8));
+                if (o == null) throw new InvalidOperationException("extension/package.json is not valid JSON.");
+                var ext = new VsxExtension
+                {
+                    Namespace = DJ.Str(o, "publisher") ?? "local",
+                    Name = DJ.Str(o, "name") ?? Path.GetFileNameWithoutExtension(vsixPath),
+                    Version = DJ.Str(o, "version") ?? "",
+                    Description = DJ.Str(o, "description") ?? ""
+                };
+                ext.DisplayName = DJ.Str(o, "displayName") ?? ext.Name;
+                string safeId = Regex.Replace(ext.Id, @"[^A-Za-z0-9._-]", "_");
+                string target = Path.Combine(ExtensionsDir, safeId);
+                Directory.CreateDirectory(ExtensionsDir);
+                if (Directory.Exists(target)) Directory.Delete(target, true);
+                try { Directory.Move(tmp, target); }
+                catch (IOException) { UnpackVsix(vsixPath, target); } // the temp folder is on another volume
+                var meta = new Dictionary<string, object>
+                {
+                    { "id", ext.Id }, { "namespace", ext.Namespace }, { "name", ext.Name }, { "displayName", ext.DisplayName },
+                    { "version", ext.Version }, { "description", ext.Description }, { "source", Path.GetFileName(vsixPath) }
+                };
+                File.WriteAllText(Path.Combine(target, "microcode-vsix.json"), DJ.Ser(meta), Encoding.UTF8);
+                ext.InstallPath = target;
+                ext.Enabled = true;
+                return ext;
+            }
+            finally { try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { } }
+        }
+
+        /// <summary>README.md (any case) of an installed extension, or null.</summary>
+        public static string FindReadme(string installPath)
+        {
+            foreach (var dir in new[] { Path.Combine(installPath ?? "", "extension"), installPath ?? "" })
+            {
+                if (!Directory.Exists(dir)) continue;
+                var f = Directory.GetFiles(dir).FirstOrDefault(x => Path.GetFileName(x).StartsWith("readme", StringComparison.OrdinalIgnoreCase) && (x.EndsWith(".md", StringComparison.OrdinalIgnoreCase) || Path.GetExtension(x).Length == 0));
+                if (f != null) return f;
+            }
+            return null;
+        }
+
+        /// <summary>The Contributions tab: what package.json "contributes" (commands, languages, themes, …) with counts.</summary>
+        public static List<string> Contributions(string packageJson)
+        {
+            var list = new List<string>();
+            var o = DJ.Obj(packageJson ?? "");
+            if (o == null) return list;
+            object c;
+            if (!o.TryGetValue("contributes", out c)) return list;
+            var d = c as Dictionary<string, object>;
+            if (d == null) return list;
+            foreach (var kv in d.OrderBy(k => k.Key))
+            {
+                int n = kv.Value is object[] ? ((object[])kv.Value).Length : kv.Value is Dictionary<string, object> ? ((Dictionary<string, object>)kv.Value).Count : 1;
+                list.Add(kv.Key + " (" + n + ")");
+            }
+            return list;
+        }
+
         public static List<VsxExtension> ListInstalled()
         {
             var list = new List<VsxExtension>();
@@ -3366,9 +3435,10 @@ namespace MicroCode.Views
     public class ExtensionStudioView : Grid
     {
         readonly AppState _app;
-        int _tab;
+        int _tab, _detailTab;
+        string _selectedId;
         List<VsxExtension> _results = new List<VsxExtension>();
-        readonly Border _header = new Border();
+        readonly Border _header = new Border(), _detail = new Border();
         readonly StackPanel _listPanel = new StackPanel();
         TextBox _searchBox;
         readonly TextBlock _statusLbl;
@@ -3392,22 +3462,99 @@ namespace MicroCode.Views
             Children.Add(bar);
 
             var sc = StudioUi.Scroller(V.Box(_listPanel, V.P(12), Brushes.Transparent, 0));
-            Grid.SetRow(sc, 2);
-            Children.Add(sc);
+            var split = new Grid();
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 300 });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            split.Children.Add(sc);
+            Grid.SetColumn(_detail, 1);
+            split.Children.Add(_detail);
+            Grid.SetRow(split, 2);
+            Children.Add(split);
+
+            // drop a .vsix anywhere on the studio to install it
+            AllowDrop = true;
+            Drop += (s, e) =>
+            {
+                if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+                foreach (var f in (string[])e.Data.GetData(DataFormats.FileDrop))
+                    if (f.EndsWith(".vsix", StringComparison.OrdinalIgnoreCase)) InstallVsix(f);
+            };
 
             BuildHeader();
             RenderList();
         }
 
+        void PickVsix()
+        {
+            var dlg = new Microsoft.Win32.OpenFileDialog { Title = "Install from VSIX", Filter = "VS Code extension (*.vsix)|*.vsix" };
+            if (dlg.ShowDialog() == true) InstallVsix(dlg.FileName);
+        }
+
+        void InstallVsix(string path)
+        {
+            _statusLbl.Text = "Installing " + Path.GetFileName(path) + "...";
+            Task.Run(() => OpenVsxService.InstallFromVsix(path)).ContinueWith(tk => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (tk.IsFaulted) { _statusLbl.Text = "Install failed: " + tk.Exception.GetBaseException().Message; return; }
+                _statusLbl.Text = "Installed " + tk.Result.Id;
+                _tab = 1; _selectedId = tk.Result.Id; _detailTab = 0;
+                BuildHeader(); RenderList();
+            })));
+        }
+
+        void RenderDetail(VsxExtension ext)
+        {
+            var t = Theme.Current;
+            if (ext == null) { _detail.Child = null; return; }
+            string pkgPath = Path.Combine(Path.Combine(ext.InstallPath ?? "", "extension"), "package.json");
+            string readme = OpenVsxService.FindReadme(ext.InstallPath);
+            var head = V.VLead(4,
+                V.Self(V.H(8, Sym.Icon("puzzlepiece.extension.fill", 16, t.Accent), V.T(ext.DisplayName, 13.5, FontWeights.SemiBold, t.Primary), V.Sp(),
+                    V.Button(Sym.Icon("xmark", 10, t.Secondary), () => { _selectedId = null; RenderList(); })), Cross.Stretch),
+                V.Mono(ext.Id + (string.IsNullOrEmpty(ext.Version) ? "" : " · v" + ext.Version), 10.5, FontWeights.Normal, t.Secondary),
+                StudioUi.TabBar(new[] { "README" + (readme != null ? " ✓" : ""), "Details", "Contributions" }, _detailTab, i => { _detailTab = i; RenderDetail(ext); }));
+            head.Align = Cross.Stretch;
+            UIElement body;
+            if (_detailTab == 0)
+            {
+                string md = null;
+                try { if (readme != null) md = File.ReadAllText(readme, Encoding.UTF8); } catch (IOException) { }
+                body = md != null ? MarkdownView.Render(md, 13, Path.GetDirectoryName(readme)) : (UIElement)V.T("This extension has no README.", 11.5, FontWeights.Normal, t.Secondary);
+            }
+            else if (_detailTab == 1)
+            {
+                Func<string, string, UIElement> row = (l, v) => { var lab = V.T(l, 11.5, FontWeights.Medium, t.Secondary); lab.Width = 90; return V.H(8, lab, V.Wrap(V.T(v ?? "", 11.5, FontWeights.Normal, t.Primary), TextAlignment.Left)); };
+                body = V.VLead(10, row("Identifier:", ext.Id), row("Publisher:", ext.Namespace), row("Version:", ext.Version), row("Description:", ext.Description), row("Location:", ext.InstallPath),
+                    File.Exists(pkgPath) ? StudioUi.PillButton("Open package.json", "doc.text", false, () => (_app ?? AppState.Shared).OpenFile(pkgPath)) : null);
+            }
+            else
+            {
+                List<string> contrib = new List<string>();
+                try { if (File.Exists(pkgPath)) contrib = OpenVsxService.Contributions(File.ReadAllText(pkgPath, Encoding.UTF8)); } catch (IOException) { }
+                var col = V.VLead(6);
+                if (contrib.Count == 0) col.Children.Add(V.T("No contributions declared.", 11.5, FontWeights.Normal, t.Secondary));
+                foreach (var c in contrib) col.Children.Add(V.H(6, Sym.Icon("square.stack.3d.up", 10, t.Accent), V.Mono(c, 11.5, FontWeights.Normal, t.Primary)));
+                body = col;
+            }
+            var all = V.VLead(12, V.Self(head, Cross.Stretch), V.Self(body, Cross.Stretch));
+            all.Align = Cross.Stretch;
+            _detail.Child = new Border
+            {
+                Width = 420, BorderBrush = t.Separator, BorderThickness = new Thickness(1, 0, 0, 0), Background = t.PanelBackground,
+                Child = StudioUi.Scroller(V.Box(all, V.P(14), null, 0))
+            };
+        }
+
         void BuildHeader()
         {
             _header.Child = StudioUi.Header("puzzlepiece.extension", "Extension Studio", "Open VSX Marketplace & Local VSIX Manager",
-                StudioUi.TabBar(new[] { "Marketplace", "Installed" }, _tab, delegate(int idx)
+                StudioUi.TabBar(new[] { "Open VSX Marketplace", "Installed (" + OpenVsxService.ListInstalled().Count + ")" }, _tab, delegate(int idx)
                 {
                     _tab = idx;
                     BuildHeader();
                     RenderList();
-                }));
+                }),
+                StudioUi.PillButton("Install .VSIX", "square.and.arrow.down", false, PickVsix));
         }
 
         async void DoSearch()
@@ -3433,6 +3580,7 @@ namespace MicroCode.Views
             var t = Theme.Current;
             _listPanel.Children.Clear();
             var items = _tab == 0 ? _results : OpenVsxService.ListInstalled();
+            RenderDetail(_tab == 1 && _selectedId != null ? items.FirstOrDefault(x => x.Id == _selectedId) : null);
             if (items.Count == 0)
             {
                 _listPanel.Children.Add(V.T(_tab == 0 ? "Search Open VSX above to browse extensions." : "No VSIX extensions installed in " + OpenVsxService.ExtensionsDir,
@@ -3471,9 +3619,17 @@ namespace MicroCode.Views
                         OpenVsxService.SetEnabled(ext.Id, !ext.Enabled);
                         RenderList();
                     }));
+                    rightBtns.Children.Add(StudioUi.PillButton("README", "doc.richtext", ext.Id == _selectedId, delegate
+                    {
+                        _selectedId = _selectedId == ext.Id ? null : ext.Id; _detailTab = 0;
+                        RenderList();
+                    }));
                     rightBtns.Children.Add(StudioUi.PillButton("Remove", "trash", false, delegate
                     {
+                        if (MessageBox.Show(Window.GetWindow(this), "Uninstall " + ext.DisplayName + "? Its folder is deleted.", "Extension Studio", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
                         OpenVsxService.RemoveInstalled(ext.Id);
+                        if (_selectedId == ext.Id) _selectedId = null;
+                        BuildHeader();
                         RenderList();
                     }));
                 }
@@ -3600,11 +3756,72 @@ namespace MicroCode.Views
         }
     }
 
+    public class DbSavedConnection
+    {
+        public string Id = Guid.NewGuid().ToString("N").Substring(0, 8), Name = "", Engine = "SQLite", Connection = "";
+        public DateTime LastUsed = DateTime.Now;
+    }
+
+    /// <summary>DatabaseStudioView's Connections sidebar ("Recent"): saved engine + connection string pairs, newest first.</summary>
+    public static class DbConnectionStore
+    {
+        const string Key = "db_saved_connections_v1";
+
+        public static List<DbSavedConnection> Load()
+        {
+            var list = new List<DbSavedConnection>();
+            var arr = DJ.S.DeserializeObject(Defaults.Str(Key, "[]")) as object[];
+            if (arr == null) return list;
+            foreach (var o in arr)
+            {
+                var d = o as Dictionary<string, object>;
+                if (d == null) continue;
+                DateTime used;
+                DateTime.TryParse(DJ.Str(d, "lastUsed") ?? "", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out used);
+                list.Add(new DbSavedConnection { Id = DJ.Str(d, "id") ?? Guid.NewGuid().ToString("N").Substring(0, 8), Name = DJ.Str(d, "name") ?? "", Engine = DJ.Str(d, "engine") ?? "SQLite", Connection = DJ.Str(d, "connection") ?? "", LastUsed = used });
+            }
+            return list.OrderByDescending(c => c.LastUsed).ToList();
+        }
+
+        public static void Save(List<DbSavedConnection> list)
+        {
+            Defaults.Set(Key, DJ.Ser(list.Select(c => new Dictionary<string, object> { { "id", c.Id }, { "name", c.Name }, { "engine", c.Engine }, { "connection", c.Connection }, { "lastUsed", c.LastUsed.ToString("o", CultureInfo.InvariantCulture) } }).ToList()));
+            Defaults.Flush();
+        }
+
+        /// <summary>Adds or refreshes the entry for engine + connection (same pair = same entry) and returns it.</summary>
+        public static DbSavedConnection Upsert(string name, string engine, string connection)
+        {
+            var list = Load();
+            var c = list.FirstOrDefault(x => x.Engine == engine && x.Connection == connection);
+            if (c == null) { c = new DbSavedConnection { Engine = engine, Connection = connection }; list.Add(c); }
+            if (!string.IsNullOrWhiteSpace(name)) c.Name = name.Trim();
+            if (c.Name.Length == 0) c.Name = DefaultName(engine, connection);
+            c.LastUsed = DateTime.Now;
+            Save(list);
+            return c;
+        }
+
+        public static void Remove(string id) { Save(Load().Where(c => c.Id != id).ToList()); }
+
+        public static string DefaultName(string engine, string connection)
+        {
+            string conn = (connection ?? "").Trim();
+            if (engine == "SQLite" && conn.Length > 0) return Path.GetFileName(conn.Replace("sqlite:", ""));
+            var m = Regex.Match(conn, @"(?:@|host=|Server=|-h\s*)([A-Za-z0-9._-]+)", RegexOptions.IgnoreCase);
+            return engine + (m.Success ? " · " + m.Groups[1].Value : "");
+        }
+
+        public static string Icon(string engine) { return engine == "SQLite" ? "cylinder.split.1x2" : "server.rack"; }
+    }
+
     public class DatabaseStudioView : Grid
     {
         readonly AppState _app;
         string _engine = "SQLite";
         TextBox _connBox, _sqlBox;
+        TextBlock _engLbl;
+        readonly StackPanel _connList = new StackPanel();
         readonly StackPanel _tablesPanel = new StackPanel();
         readonly Border _resultHost = new Border();
         readonly TextBlock _statusLbl;
@@ -3624,6 +3841,7 @@ namespace MicroCode.Views
             Children.Add(StudioUi.Header("cylinder.fill", "Database Studio", "SQLite, PostgreSQL (psql), MySQL (mysql) & SQL Server (sqlcmd)", _statusLbl));
 
             var engLbl = V.T(_engine, 11.5, FontWeights.SemiBold, t.Primary);
+            _engLbl = engLbl;
             var engBtn = V.Button(V.Box(V.H(5, engLbl, Sym.Icon("chevron.down", 9, t.Secondary)),
                 V.P(10, 5), t.ControlBackground, 5, t.Separator, 1), null);
             engBtn.MenuItems = delegate
@@ -3648,7 +3866,17 @@ namespace MicroCode.Views
             Grid.SetRow(split, 2);
             Children.Add(split);
 
-            split.Children.Add(StudioUi.Scroller(V.Box(_tablesPanel, V.P(10), t.PanelBackground, 0)));
+            var leftCol = V.VLead(6,
+                V.Self(V.H(6, Sym.Icon("server.rack", 11, t.Secondary), V.T("Connections", 11.5, FontWeights.SemiBold, t.Primary), V.Sp(),
+                    V.Tip(StudioUi.PillButton("Save", "plus", false, SaveConnection), "Save the current engine + connection")), Cross.Stretch),
+                V.T("RECENT", 9.5, FontWeights.Bold, t.Secondary),
+                V.Self(_connList, Cross.Stretch),
+                new Border { Height = 6 },
+                V.T("TABLES", 9.5, FontWeights.Bold, t.Secondary),
+                V.Self(_tablesPanel, Cross.Stretch));
+            leftCol.Align = Cross.Stretch;
+            split.Children.Add(StudioUi.Scroller(V.Box(leftCol, V.P(10), t.PanelBackground, 0)));
+            RenderConnections();
             var sep = V.Line(t.Separator, false);
             Grid.SetColumn(sep, 1);
             split.Children.Add(sep);
@@ -3677,6 +3905,39 @@ namespace MicroCode.Views
             split.Children.Add(right);
         }
 
+        void SaveConnection()
+        {
+            if (string.IsNullOrWhiteSpace(_connBox.Text)) return;
+            string name = Prompt.Ask("Save Connection", "Name:", DbConnectionStore.DefaultName(_engine, _connBox.Text));
+            if (name == null) return;
+            DbConnectionStore.Upsert(name, _engine, _connBox.Text.Trim());
+            RenderConnections();
+        }
+
+        void RenderConnections()
+        {
+            var t = Theme.Current;
+            _connList.Children.Clear();
+            var list = DbConnectionStore.Load();
+            if (list.Count == 0) _connList.Children.Add(V.Wrap(V.T("No saved connections yet. Load tables or run a query to remember one.", 10.5, FontWeights.Normal, t.Secondary), TextAlignment.Left));
+            foreach (var c in list)
+            {
+                var conn = c;
+                bool active = c.Engine == _engine && c.Connection == _connBox.Text.Trim();
+                var del = V.Button(Sym.Icon("xmark", 9, t.Secondary), () => { DbConnectionStore.Remove(conn.Id); RenderConnections(); });
+                del.ToolTip = "Forget connection";
+                var row = V.Button(V.Box(V.H(6, Sym.Icon(DbConnectionStore.Icon(c.Engine), 11, active ? t.Accent : t.Secondary),
+                    V.Flex(V.VLead(1, V.T(c.Name, 11.5, FontWeights.Medium, t.Primary), V.T(c.Engine, 9.5, FontWeights.Normal, t.Secondary))), del), V.P(8, 5), active ? t.A(0.12) : Brushes.Transparent, 5), () =>
+                {
+                    _engine = conn.Engine; _engLbl.Text = conn.Engine; _connBox.Text = conn.Connection;
+                    LoadTables();
+                });
+                row.ToolTip = c.Connection;
+                row.Margin = new Thickness(0, 0, 0, 3);
+                _connList.Children.Add(row);
+            }
+        }
+
         void LoadTables()
         {
             string eng = _engine, conn = _connBox.Text;
@@ -3695,6 +3956,7 @@ namespace MicroCode.Views
                         return;
                     }
                     _statusLbl.Text = r.Rows.Count + " table(s)";
+                    if (!string.IsNullOrWhiteSpace(conn)) { DbConnectionStore.Upsert(null, eng, conn.Trim()); RenderConnections(); }
                     for (int i = 0; i < r.Rows.Count; i++)
                     {
                         if (r.Rows[i].Count == 0) continue;
