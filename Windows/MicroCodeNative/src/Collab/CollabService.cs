@@ -264,6 +264,14 @@ namespace MicroCode.Views
         readonly object _taskPushGate = new object();
         string _queuedTaskJson, _queuedTaskEndpoint;
         bool _taskPushing;
+        // peer: sequence of our own board pushes; host: the last push it applied from each peer. Every board the host sends
+        // carries that map ("taskSeqs"), so a peer ignores a board that left the host before its latest push landed — an echo
+        // of an older push would otherwise undo a newer local edit, and the next push would carry the undo back (Mac hosts
+        // send no map and keep the old behaviour).
+        // a push sequence is "ms since 2026" or one more than the last, so a restarted peer never reuses an old number
+        long _taskSeq, _queuedTaskSeq;
+        readonly Dictionary<string, long> _peerTaskSeqs = new Dictionary<string, long>();
+        static long L(Dictionary<string, object> d, string k) { object v; if (d == null || !d.TryGetValue(k, out v) || v == null || v is string || v is bool) return -1; try { return Convert.ToInt64(v, CultureInfo.InvariantCulture); } catch (OverflowException) { return -1; } catch (InvalidCastException) { return -1; } catch (FormatException) { return -1; } }
 
         string SelectedTaskTitle { get { var t = Tasks.SelectedTask; return t != null ? t.Title : null; } }
 
@@ -277,7 +285,7 @@ namespace MicroCode.Views
             string json = TeamTaskJson.ArrayJson(tasks);
             if (s.IsHostingLocally)
             {
-                Server.Broadcast(Json(new Dictionary<string, object> { { "type", "teamTasks" }, { "teamTasksJSON", json } }), null);
+                Server.Broadcast(Json(new Dictionary<string, object> { { "type", "teamTasks" }, { "teamTasksJSON", json }, { "taskSeqs", PeerTaskSeqs() } }), null);
                 return;
             }
             _tasksPushedAt = DateTime.UtcNow;
@@ -285,6 +293,8 @@ namespace MicroCode.Views
             lock (_taskPushGate)
             {
                 _queuedTaskJson = json;
+                _taskSeq = Math.Max(_taskSeq + 1, (long)(DateTime.UtcNow - new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds);
+                _queuedTaskSeq = _taskSeq;
                 _queuedTaskEndpoint = s.RemoteEndpoint;
                 if (!_taskPushing) { _taskPushing = true; startLoop = true; }
             }
@@ -293,17 +303,18 @@ namespace MicroCode.Views
             {
                 while (true)
                 {
-                    string nextJson, ep;
+                    string nextJson, ep; long seq;
                     lock (_taskPushGate)
                     {
                         nextJson = _queuedTaskJson;
+                        seq = _queuedTaskSeq;
                         ep = _queuedTaskEndpoint;
                         _queuedTaskJson = null;
                         if (nextJson == null || string.IsNullOrEmpty(ep)) { _taskPushing = false; break; }
                     }
                     try
                     {
-                        var body = new Dictionary<string, object> { { "userId", LocalUserId }, { "displayName", LocalDisplayName }, { "role", LocalRole }, { "color", LocalColor }, { "teamTasksJSON", nextJson } };
+                        var body = new Dictionary<string, object> { { "userId", LocalUserId }, { "displayName", LocalDisplayName }, { "role", LocalRole }, { "color", LocalColor }, { "teamTasksJSON", nextJson }, { "taskSeq", seq } };
                         using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
                         using (var resp = await RoomPost(ep + "/api/collab/sync", new StringContent(Json(body), Encoding.UTF8, "application/json"), cts.Token))
                             Trace("tasks pushed " + (int)resp.StatusCode);
@@ -330,9 +341,18 @@ namespace MicroCode.Views
             return false;
         }
 
-        void ApplyRoomTasks(string json, bool authoritative)
+        Dictionary<string, object> PeerTaskSeqs() { lock (_peerTaskSeqs) return _peerTaskSeqs.ToDictionary(kv => kv.Key, kv => (object)kv.Value); }
+
+        void ApplyRoomTasks(string json, bool authoritative, Dictionary<string, object> taskSeqs)
         {
             if (json == null) return;
+            if (taskSeqs != null)
+            {
+                long mine; lock (_taskPushGate) mine = _taskSeq;
+                long seen = L(taskSeqs, LocalUserId ?? "");
+                // no entry for us (a new or restarted host): nothing to compare, apply as before
+                if (seen >= 0 && seen < mine) { Trace("tasks: board from before our push " + mine + " ignored (host has " + seen + ")"); return; }
+            }
             var list = TeamTaskJson.ParseArray(json);
             if (list == null) { Trace("tasks: invalid list ignored"); return; }
             // a poll answer that left the host before our own push landed must not undo it (the WS echo is authoritative)
@@ -1445,7 +1465,7 @@ namespace MicroCode.Views
                 { "chatMessages", _chat.Skip(Math.Max(0, _chat.Count - 50)).Select(m => new Dictionary<string, object> { { "id", m.Id }, { "userId", m.UserId }, { "displayName", m.DisplayName }, { "userColor", m.UserColor }, { "message", m.Message }, { "timestamp", Iso(m.Timestamp) } }).ToList() },
                 { "activityLog", _activity.Skip(Math.Max(0, _activity.Count - 30)).Select(a => new Dictionary<string, object> { { "id", a.Id }, { "actorName", a.ActorName }, { "actorColor", a.ActorColor }, { "action", a.Action }, { "target", a.Target }, { "timestamp", Iso(a.Timestamp) } }).ToList() },
                 // the whole board as a JSON string (Codable [TeamTask], ISO-8601 dates), like the Mac host
-                { "teamTasksJSON", TeamTaskJson.ArrayJson(Tasks.Tasks) }
+                { "teamTasksJSON", TeamTaskJson.ArrayJson(Tasks.Tasks) }, { "taskSeqs", PeerTaskSeqs() }
             };
             if (assignedColor != null) payload["assignedColor"] = assignedColor;
             return Json(payload);
@@ -1683,7 +1703,10 @@ namespace MicroCode.Views
             if (tasksJson != null)
             {
                 var list = TeamTaskJson.ParseArray(tasksJson);
-                if (list != null) { Tasks.ApplyRemoteTasks(list); BroadcastTeamTasksIfActive(Tasks.Tasks); }
+                long seq = L(body, "taskSeq");
+                bool fresh = true;
+                if (seq >= 0) lock (_peerTaskSeqs) { long last; if (_peerTaskSeqs.TryGetValue(uid, out last) && seq <= last) fresh = false; else _peerTaskSeqs[uid] = seq; }
+                if (list != null && fresh) { Tasks.ApplyRemoteTasks(list); BroadcastTeamTasksIfActive(Tasks.Tasks); }
             }
             var edits = Arr(body, "fileEdits");
             if (edits != null)
@@ -2155,7 +2178,7 @@ namespace MicroCode.Views
             if (Session == null) return;
             if (S(json, "workspaceName") != null) Session.WorkspaceName = S(json, "workspaceName");
             if (S(json, "workspaceLang") != null) Session.WorkspaceLang = S(json, "workspaceLang");
-            ApplyRoomTasks(S(json, "teamTasksJSON"), false);
+            ApplyRoomTasks(S(json, "teamTasksJSON"), false, Obj(json, "taskSeqs"));
             var parr = Arr(json, "participants");
             if (parr != null) ApplyParticipantsArray(parr);
             bool treeChanged = false;
@@ -2378,7 +2401,7 @@ namespace MicroCode.Views
                         break;
                     }
                     case "fsEvent": ApplyFileSystemEvent(msg, false, null); break;
-                    case "teamTasks": ApplyRoomTasks(S(msg, "teamTasksJSON"), true); break;
+                    case "teamTasks": ApplyRoomTasks(S(msg, "teamTasksJSON"), true, Obj(msg, "taskSeqs")); break;
                     case "chat":
                     {
                         string t = S(msg, "message");
