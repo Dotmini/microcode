@@ -104,6 +104,13 @@ namespace MicroCode.Views
         }
 
         static readonly AsyncLocal<ToolExtension> Extension = new AsyncLocal<ToolExtension>();
+        /// <summary>Restricts one run to the tools <c>allow</c> accepts (Inline Edit: silent-approval tools only) and caps its model calls.</summary>
+        static readonly AsyncLocal<Tuple<Func<string, bool>, int>> Scope = new AsyncLocal<Tuple<Func<string, bool>, int>>();
+        public static async Task<AgentResult> RunScoped(Func<string, bool> allow, int maxSteps, List<ChatMessage> history, string system, string sessionId, AgentCallbacks cb, CancellationToken ct)
+        {
+            Scope.Value = Tuple.Create(allow, maxSteps);
+            return await Run(history, system, true, true, sessionId, cb, ct);
+        }
 
         /// <summary>Runs an agent turn with <paramref name="ext"/>'s tools added to the standard workspace tools.</summary>
         public static async Task<AgentResult> RunWithTools(ToolExtension ext, List<ChatMessage> history, string system, bool readOnly, string sessionId, AgentCallbacks cb, CancellationToken ct)
@@ -378,11 +385,15 @@ namespace MicroCode.Views
                     list.Add(McpManager.OrchestratorSchema());
                     list.AddRange(McpManager.SchemasFor(McpManager.EagerToolNames(objective, 12)));
                 }
+                // Inline Edit (RunScoped) only sees the tools its scope allows
+                var scoped = Scope.Value;
+                if (scoped != null) list = list.Where(sch => scoped.Item1((string)sch["name"])).ToList();
                 // read-only runs only see what PlanModePolicy lets through (every call is gated again before it runs)
                 return readOnly ? list.Where(s => VisibleWhileLocked((string)s["name"])).ToList() : list;
             };
             var schemas = tools ? buildSchemas() : null;
             int maxIter = IterationCap((int)Defaults.Num("agentMaxIterations", 0), ApprovalMode() == "yolo");
+            if (Scope.Value != null && Scope.Value.Item2 > 0) maxIter = Scope.Value.Item2;
             bool refreshed = false, preFinishChecked = false, claimChecked = false, continuing = false;
             int recoveries = 0, overflowRecoveries = 0, continuations = 0;
             var tried = new HashSet<string> { ep.Provider + "/" + ep.Model };
@@ -623,6 +634,7 @@ namespace MicroCode.Views
                     steps[i] = step;
                     string destructive = name == "shell" ? ShellPolicy.DestructiveReason(Arg(a, "command")) : null;
                     if (a.Count == 1 && a.ContainsKey("_raw")) { results[i] = "Error: " + ToolArgumentDiagnosis.InvalidArgumentsMessage(name, Arg(a, "_raw")); step.Ok = false; step.Approval = "blocked"; }
+                    else if (Scope.Value != null && !Scope.Value.Item1(name)) { results[i] = "Error: " + name + " is not available here; only read-only workspace tools can be used."; step.Ok = false; step.Approval = "blocked"; }
                     else if (readOnly && !PlanModePolicy.IsAllowedWhileLocked(name, a)) { results[i] = "Error: " + PlanModePolicy.LockedMessage(name); step.Ok = false; step.Approval = "blocked"; }
                     else if (destructive != null) { results[i] = "Error: " + destructive; step.Ok = false; step.Approval = "blocked"; }
                     else if (!await Approve(step, a, cb, ct)) { results[i] = "User denied this tool call."; step.Ok = false; }

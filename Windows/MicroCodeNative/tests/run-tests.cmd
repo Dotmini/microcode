@@ -15,6 +15,7 @@ rem   HarnessParityTests  ConPTY + ANSI stripper, LSP JSON-RPC stdio, SubAgentHa
 rem   ReleaseTests        version stamping, update feed + SHA-256 checksums, crash reports with redaction, UI Automation names
 rem   SubscriptionTests   Web Subscription (Code Assist, Codex, Claude OAuth), Enterprise gateway, live model lists, Credential Manager
 rem   AgentLoopTests      agent loop parity: retry/Retry-After, failover, continuation, compaction, stall guard, plan-mode gate, parallel tools, turn_context
+rem   TranscriptTests     Inline Edit patch engine (Ctrl+K), diff hunks, stream throttle, autoscroll, concurrent chats, PROBLEMS / ANALYSIS
 setlocal
 set FW=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319
 set WPF=%FW%\WPF
@@ -55,6 +56,8 @@ if errorlevel 1 set FAILED=1
 call :suite SubscriptionTests
 if errorlevel 1 set FAILED=1
 call :suite AgentLoopTests
+if errorlevel 1 set FAILED=1
+call :suite TranscriptTests
 if errorlevel 1 set FAILED=1
 exit /b %FAILED%
 

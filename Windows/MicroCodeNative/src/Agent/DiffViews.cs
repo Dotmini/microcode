@@ -73,6 +73,12 @@ namespace MicroCode.Views
             return res;
         }
 
+        /// <summary>The edit script as (kind, oldIndex, newIndex): 0 keep, 1 delete old[oldIndex], 2 insert new[newIndex] (for DiffHunks).</summary>
+        public static List<Tuple<int, int, int>> Operations(string[] a, string[] b)
+        {
+            return Ops(a, b).Select(o => Tuple.Create(o.Type, o.A, o.B)).ToList();
+        }
+
         static List<Op> Ops(string[] a, string[] b)
         {
             int pre = 0;
@@ -210,6 +216,13 @@ namespace MicroCode.Views
         /// Show/Hide Diff, status chip, and Revert / Restore.</summary>
         public static FrameworkElement Card(string path, string before, string after, string description, bool reverted, bool startOpen, Action open, Action revert)
         {
+            return Card(path, before, after, description, reverted, startOpen, open, revert, null);
+        }
+
+        /// <param name="applyHunks">P4 hunk review: receives the file rebuilt from the accepted hunks, the accepted count and the hunk
+        /// count; returns false when it could not be written. Null hides "Review Hunks".</param>
+        public static FrameworkElement Card(string path, string before, string after, string description, bool reverted, bool startOpen, Action open, Action revert, Func<string, int, int, bool> applyHunks)
+        {
             var t = Theme.Current;
             var diff = Differ.Compute(before ?? "", after ?? "", 3);
             string name = Path.GetFileName(path);
@@ -231,12 +244,28 @@ namespace MicroCode.Views
             var toggleLabel = V.T(show ? "Hide Diff" : "Show Diff", 10, FontWeights.Medium, t.Secondary);
             var toggleChev = Sym.Icon(show ? "chevron.up" : "chevron.down", 8, t.Secondary, FontWeights.SemiBold);
             var toggle = V.Button(V.Box(V.H(3, toggleLabel, toggleChev), V.P(6, 3), t.P(0.05), 4), null);
-            Action renderBody = () => { body.Child = show ? Section(diff) : null; toggleLabel.Text = show ? "Hide Diff" : "Show Diff"; toggleChev.Glyph.Text = Sym.GlyphText(show ? "chevron.up" : "chevron.down"); };
+            bool reviewing = false;
+            Action renderBody = null;
+            renderBody = () =>
+            {
+                if (reviewing) body.Child = HunkReview(before ?? "", after ?? "", applyHunks, () => { reviewing = false; renderBody(); });
+                else body.Child = show ? Section(diff) : null;
+                toggleLabel.Text = show ? "Hide Diff" : "Show Diff"; toggleChev.Glyph.Text = Sym.GlyphText(show ? "chevron.up" : "chevron.down");
+                toggle.Visibility = reviewing ? Visibility.Collapsed : Visibility.Visible;
+            };
             toggle.Click += () => { show = !show; renderBody(); };
+            Btn review = null;
+            if (applyHunks != null && (diff.Added > 0 || diff.Removed > 0))
+            {
+                review = small("rectangle.split.3x1", "Review Hunks", null);
+                review.Click += () => { reviewing = !reviewing; renderBody(); };
+                review.ToolTip = "Accept or reject each change of " + name + " separately";
+            }
             UIElement status = reverted
                 ? (UIElement)V.Box(V.T("Reverted", 9.5, FontWeights.Medium, t.S(0.75)), V.P(6, 2), t.P(0.04), 4)
                 : V.Box(V.H(3, Sym.Icon("checkmark", 8, t.Secondary, FontWeights.SemiBold), V.T("Applied", 9.5, FontWeights.Medium, t.Secondary)), V.P(6, 2), t.P(0.045), 4);
             var head = V.H(8, title, V.Sp(), split, toggle, status);
+            if (review != null) head.Children.Insert(head.Children.IndexOf(split), review);
             if (revert != null)
             {
                 var rv = small(reverted ? "arrow.uturn.forward" : "arrow.uturn.backward", reverted ? "Restore" : "Revert", revert);
@@ -248,6 +277,72 @@ namespace MicroCode.Views
             var card = new Border { Child = col, CornerRadius = new CornerRadius(8), BorderBrush = reverted ? t.P(0.05) : t.P(0.09), BorderThickness = new Thickness(1), Background = t.IsDark ? t.PanelBackground : t.P(0.02), ClipToBounds = true, Opacity = reverted ? 0.75 : 1 };
             renderBody();
             return card;
+        }
+
+        /// <summary>P4 hunk-level review (InlineDiffView + changeCardActions in hunk mode): every hunk with Accept / Reject, the
+        /// "N✓ M✗ K pending" tally, Apply All / Apply N Hunks (rebuilds the file from the accepted hunks) and Simple View.</summary>
+        public static FrameworkElement HunkReview(string before, string after, Func<string, int, int, bool> apply, Action close)
+        {
+            var t = Theme.Current;
+            var hunks = DiffHunks.Compute(before, after);
+            var list = new StackPanel();
+            var footer = new Border { Padding = new Thickness(10, 8, 10, 8), Background = t.P(0.02), BorderBrush = t.P(0.06), BorderThickness = new Thickness(0, 1, 0, 0) };
+            Action renderFooter = null;
+            Action renderList = null;
+            renderList = () =>
+            {
+                list.Children.Clear();
+                if (hunks.Count == 0) list.Children.Add(new TextBlock { Text = "No textual changes.", Margin = new Thickness(12, 4, 0, 4), FontSize = 11, Foreground = t.Secondary });
+                for (int i = 0; i < hunks.Count; i++)
+                {
+                    var h = hunks[i];
+                    Func<string, string, HunkStatus, Btn> choice = (icon, label, st) =>
+                    {
+                        bool on = h.Status == st;
+                        Color c = st == HunkStatus.Accepted ? Green : Red;
+                        var b = V.Button(V.Box(V.H(3, Sym.Icon(icon, 8.5, on ? Theme.B(c) : t.Secondary, FontWeights.Bold), V.T(label, 10, FontWeights.Medium, on ? Theme.B(c) : t.Secondary)), V.P(7, 2.5), on ? Theme.B(Theme.WithAlpha(c, 0.14)) : t.P(0.05), 4), null);
+                        b.Click += () => { h.Status = h.Status == st ? HunkStatus.Pending : st; renderList(); renderFooter(); };
+                        return b;
+                    };
+                    string range = "@@ -" + (h.OldStart + 1) + "," + (h.OldEnd - h.OldStart) + " +" + (h.NewStart + 1) + "," + (h.NewEnd - h.NewStart) + " @@";
+                    var head = V.H(6, V.Mono(range, 10.5, FontWeights.Medium, Theme.B(Theme.WithAlpha(Cyan, 0.9))), V.Sp(), choice("checkmark", "Accept", HunkStatus.Accepted), choice("xmark", "Reject", HunkStatus.Rejected));
+                    list.Children.Add(new Border { Child = head, Padding = new Thickness(10, 4, 8, 4), Background = Theme.B(Theme.WithAlpha(Cyan, t.IsDark ? 0.09 : 0.07)), Opacity = h.Status == HunkStatus.Rejected ? 0.7 : 1 });
+                    var inner = Differ.Compute(string.Join("\n", h.OldLines.Select(x => x.TrimEnd('\r'))), string.Join("\n", h.NewLines.Select(x => x.TrimEnd('\r'))), -1);
+                    var rows = new StackPanel { Opacity = h.Status == HunkStatus.Rejected ? 0.55 : 1 };
+                    foreach (var l in inner.Lines)
+                        rows.Children.Add(Row(new DiffLine { Kind = l.Kind, Text = l.Text, OldNo = l.OldNo > 0 ? l.OldNo + h.OldStart : 0, NewNo = l.NewNo > 0 ? l.NewNo + h.NewStart : 0 }));
+                    list.Children.Add(rows);
+                }
+            };
+            renderFooter = () =>
+            {
+                int accepted = hunks.Count(x => x.Status == HunkStatus.Accepted), rejected = hunks.Count(x => x.Status == HunkStatus.Rejected), total = hunks.Count;
+                int pending = total - accepted - rejected;
+                var tally = V.H(4);
+                if (accepted > 0) tally.Children.Add(V.Mono(accepted + "✓", 10, FontWeights.SemiBold, t.Primary));
+                if (rejected > 0) tally.Children.Add(V.Mono(rejected + "✗", 10, FontWeights.SemiBold, t.Secondary));
+                if (pending > 0) tally.Children.Add(V.Mono(pending + " pending", 10, FontWeights.Normal, t.Secondary));
+                var row = V.H(8, tally, V.Sp());
+                if (apply != null && total > 0 && (accepted > 0 || pending == 0))
+                {
+                    var applyBtn = V.Button(V.Box(V.H(4, Sym.Icon("checkmark", 9.5, t.Primary, FontWeights.Bold), V.T(accepted == total ? "Apply All" : "Apply " + accepted + " Hunks", 10.5, FontWeights.Medium, t.Primary)), V.P(10, 5), t.P(0.1), 5, t.P(0.14), 0.5), () =>
+                    {
+                        if (apply(DiffHunks.Reconstruct(before, hunks), accepted, total) && close != null) close();
+                    });
+                    applyBtn.ToolTip = accepted == total ? "Keep every change" : "Keep the accepted hunks and restore the original lines of the others";
+                    row.Children.Add(applyBtn);
+                }
+                row.Children.Add(V.Button(V.Box(V.T("Simple View", 10, FontWeights.Medium, t.Secondary), V.P(8, 4), t.P(0.05), 4), close));
+                footer.Child = row;
+            };
+            renderList();
+            renderFooter();
+            var scroller = new ScrollViewer { Content = list, MaxHeight = 400, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Background = t.EditorBackground };
+            var wrap = new StackPanel();
+            wrap.Children.Add(new Border { Height = 1, Background = t.P(0.08) });
+            wrap.Children.Add(scroller);
+            wrap.Children.Add(footer);
+            return wrap;
         }
 
         /// <summary>Side-by-side diff window (Split Diff).</summary>
