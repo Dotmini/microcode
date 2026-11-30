@@ -28,7 +28,7 @@ namespace MicroCode
             catch (Exception ex)
             {
                 CrashReporter.ReportException(ex, "startup", Arg(args, "--snapshot") == null);
-                if (Arg(args, "--snapshot") == null && !args.Contains("--pns-daemon")) MessageBox.Show(ex.ToString(), "MicroCode failed to start", MessageBoxButton.OK, MessageBoxImage.Error);
+                if (Arg(args, "--snapshot") == null && !args.Contains("--pns-daemon") && !args.Contains("--acp-server")) MessageBox.Show(ex.ToString(), "MicroCode failed to start", MessageBoxButton.OK, MessageBoxImage.Error);
                 return 2;
             }
         }
@@ -62,7 +62,7 @@ namespace MicroCode
             app.DispatcherUnhandledException += (s, e) =>
             {
                 CrashReporter.ReportException(e.Exception, "ui", false);
-                if (!PnsOrchestrator.IsDaemonProcess) MessageBox.Show(e.Exception.Message, "MicroCode", MessageBoxButton.OK, MessageBoxImage.Error);
+                if (!PnsOrchestrator.IsDaemonProcess && !AcpServerService.IsServing) MessageBox.Show(e.Exception.Message, "MicroCode", MessageBoxButton.OK, MessageBoxImage.Error);
                 e.Handled = true;
             };
             // Test hooks — only with an isolated data folder (--snapshot / --data-dir), never against the user's real settings:
@@ -86,6 +86,8 @@ namespace MicroCode
                 if (!int.TryParse(Arg(args, "--pns-port") ?? "", out pnsPort) || pnsPort <= 0) pnsPort = PnsOrchestrator.DefaultDaemonPort;
                 return PnsDaemon.RunHeadless(app, pnsPort);
             }
+            // --acp-server [--workspace <dir>]: MicroCode as an ACP v1 agent on stdio (Zed, JetBrains, Neovim, VS Code); no window
+            if (args.Contains("--acp-server")) return AcpServerService.RunHeadless(app, Arg(args, "--workspace"));
             // A real run (not a snapshot / isolated test run) owns the microcode:// links: become the instance that receives links
             // (named mutex + a random per-user pipe), or hand this launch's link to the one already running and exit.
             SingleInstance instance = null;

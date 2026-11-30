@@ -182,6 +182,7 @@ namespace MicroCode.Views
                     new Dictionary<string, object> { { "action", P("string", "list|kill|kill_all") }, { "id", P("string", "Target conversationId for kill") } }, "action"),
                 Tool("send_message", "Send a follow-up message or prompt to a running/idle sub-agent.",
                     new Dictionary<string, object> { { "recipient", P("string", "Sub-agent conversationId") }, { "message", P("string", "Message text") } }, "recipient", "message"),
+                SubAgentHarness.SwarmOrchestratorSchema(),
                 Tool("editor_control", "Open a file or switch IDE mode (code|agent|notebook|playground|science|remote|embedded|api|browser).",
                     new Dictionary<string, object> { { "action", P("string", "open_file|switch_mode|list_open") }, { "path", P("string", "File path for open_file") }, { "mode", P("string", "Mode name for switch_mode") } }, "action"),
                 Tool("api_studio", "Execute an HTTP request for API testing.",
@@ -758,6 +759,7 @@ namespace MicroCode.Views
                 case "file_write": case "replace_in_file": case "multi_replace_in_file": case "patch_file": case "apply_patch":
                 case "rename_file": case "create_directory": case "web_fetch": case "invoke_subagent": case "define_subagent": case "api_studio": case "database_studio": case "editor_control": return "moderate";
                 case "mcp_orchestrator": return Regex.IsMatch(s.Target ?? "", "^(authenticate|restart)", RegexOptions.IgnoreCase) ? "dangerous" : "safe";
+                case "swarm_orchestrator": return Regex.IsMatch(s.Target ?? "", "^(parallel_swarm|swarm|adversarial_review|red_team)", RegexOptions.IgnoreCase) ? "moderate" : "safe";
                 default:
                     // external MCP tools: read-style names (PlanModePolicy) run in Smart mode, anything else asks
                     if ((s.Name ?? "").StartsWith("mcp__")) return PlanModePolicy.IsReadStyleMcpToolName(PlanModePolicy.McpLeaf(s.Name)) ? "safe" : "moderate";
@@ -1260,6 +1262,7 @@ namespace MicroCode.Views
                 case "rename_file": return Arg(a, "old_path") + " → " + Arg(a, "new_path");
                 case "apply_patch": { var files = PatchTargets(Arg(a, "patch")); return files.Count == 0 ? "patch" : string.Join(", ", files); }
                 case "mcp_orchestrator": return (Arg(a, "action") + " " + (Arg(a, "server_name").Length > 0 ? Arg(a, "server_name") : Arg(a, "query"))).Trim();
+                case "swarm_orchestrator": return Arg(a, "action");
                 default:
                 {
                     if (name.StartsWith("mcp__")) return name.Substring(5).Replace("__", " · ");
@@ -1795,6 +1798,8 @@ namespace MicroCode.Views
                 }
                 case "manage_subagents":
                     return SubAgentHarness.ManageSubagents(Arg(a, "action"), Arg(a, "id"));
+                case "swarm_orchestrator":
+                    return SubAgentHarness.SwarmOrchestrator(a, Resolve("."));
                 case "send_message":
                     return SubAgentHarness.SendMessage(Arg(a, "recipient"), Arg(a, "message")) ? "Delivered message to " + Arg(a, "recipient") : "Subagent not found: " + Arg(a, "recipient");
                 case "editor_control":

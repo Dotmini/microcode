@@ -796,12 +796,7 @@ namespace MicroCode.Views
                     Disabled = !agent.Available,
                     Action = () =>
                     {
-                        // BuildModelMenu is static: act on the agent view that is on screen
-                        var view = AgentStore.CurrentView;
-                        if (view == null || view._input == null) return;
-                        view._input.Text = "/acp " + agent.Id + " ";
-                        view._input.CaretIndex = view._input.Text.Length;
-                        view._input.Focus();
+                        AcpChatWindow.Open(agent.Id, null);
                     }
                 });
             }
@@ -1421,20 +1416,13 @@ namespace MicroCode.Views
                 }
                 case "acp":
                 {
-                    if (arg.Length == 0) { ClearComposer(); LocalReply("/acp", "Usage: `/acp <claude|codex|gemini|goose|opencode|aider> <prompt>`\nAvailable: " + string.Join(", ", AcpHostService.ListAvailable().Select(a => a.Id))); return true; }
+                    // `/acp` opens the ACP agent chat; `/acp <agent> [prompt]` connects that agent there (and sends the prompt)
                     int sp = arg.IndexOf(' ');
-                    if (sp <= 0) { ClearComposer(); LocalReply("/acp " + arg, "Usage: `/acp " + arg + " <prompt>`"); return true; }
-                    string aid = arg.Substring(0, sp).Trim(), promptA = arg.Substring(sp + 1).Trim();
+                    string aid = arg.Length == 0 ? null : (sp > 0 ? arg.Substring(0, sp) : arg).Trim();
+                    string promptA = sp > 0 ? arg.Substring(sp + 1).Trim() : null;
                     ClearComposer();
-                    string wsA = _app.WorkspaceFolder;
-                    LocalReply("/acp " + aid + " " + promptA, "Running external ACP harness `" + aid + "`…");
-                    Task.Run(() => AcpHostService.RunPrompt(aid, promptA, wsA, 120000)).ContinueWith(tk => Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        var r = tk.Status == TaskStatus.RanToCompletion ? tk.Result : null;
-                        string outTxt = r == null ? "ACP execution failed." : (r.Success ? r.Output : "Exit " + r.ExitCode + "\n" + r.Error + "\n" + r.Output);
-                        var act = AgentStore.Active;
-                        if (act != null && act.Messages.Count > 0) { act.Messages[act.Messages.Count - 1].Content = "### ACP Harness (`" + aid + "`)\n\n" + outTxt; AgentStore.Save(); AgentStore.Notify(); }
-                    })));
+                    if (aid != null && AcpAgentKinds.Find(aid) == null) { LocalReply("/acp " + arg, "Unknown agent `" + aid + "`. Available: " + string.Join(", ", AcpHostService.ListAvailable().Select(a => a.Id))); return true; }
+                    AcpChatWindow.Open(aid, promptA);
                     return true;
                 }
                 case "squad":
