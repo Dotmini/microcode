@@ -1,6 +1,8 @@
 // AI mode & provider configuration (SettingsView "AI & Agent"): Dotmini Cloud / Web Subscription / Direct API Key (BYOK) /
-// Enterprise / Local LLM. Keys are encrypted per Windows user with DPAPI. AIEndpoint resolves the mode into one concrete
-// request target (format, base URL, model, credential) used by chat, the agent tool loop, inline edit and Cell Mode AI.
+// Enterprise / Local LLM. BYOK keys live in Windows Credential Manager (byok.<PROVIDER>_API_KEY; keys saved by earlier builds
+// as DPAPI blobs in settings.json are moved there on first read). AIEndpoint resolves the mode into one concrete request
+// target (format, base URL, model, credential) used by chat, the agent tool loop, inline edit and Cell Mode AI.
+// Subscription and Enterprise targets come from Subscription.cs / Enterprise.cs; their credentials never mix with BYOK.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -66,6 +68,13 @@ namespace MicroCode.Views
         {
             if (id == "local") return Local;
             if (id == "omni") return Cloud;
+            if (id != null && id.StartsWith("sub:"))
+            {
+                var sp = Subscription.Info(id.Substring(4));
+                var first = ModelCatalog.Models(id).FirstOrDefault();
+                return new ProviderInfo(id, sp.Name, sp.BaseUrl, first != null ? first.Id : "", "");
+            }
+            if (id == "enterprise") return new ProviderInfo("enterprise", Enterprise.Label, Enterprise.CustomGatewayUrl, Enterprise.Model, "");
             return Catalog.FirstOrDefault(c => c.Id == id) ?? Catalog[0];
         }
 
@@ -74,19 +83,21 @@ namespace MicroCode.Views
         {
             get
             {
-                switch (Mode) { case "local": return "local"; case "cloud": return "omni"; default: return SelectedProvider; }
+                switch (Mode) { case "local": return "local"; case "cloud": return "omni"; case "subscription": return "sub:" + Subscription.Active; case "enterprise": return "enterprise"; default: return SelectedProvider; }
             }
             set { SelectedProvider = value; }
         }
 
         public static string ProviderName { get { return Info(Provider).Name; } }
         /// <summary>Wire format of the current target: Dotmini Cloud is OpenAI-compatible for every upstream model.</summary>
-        public static bool IsAnthropic { get { return Mode != "cloud" && Mode != "local" && Provider == "anthropic"; } }
-        public static bool IsGemini { get { return Mode != "cloud" && Mode != "local" && Provider == "gemini"; } }
+        public static bool IsAnthropic { get { return Mode == "direct" && Provider == "anthropic"; } }
+        public static bool IsGemini { get { return Mode == "direct" && Provider == "gemini"; } }
 
         public static string ModelFor(string id)
         {
             if (id == "omni") { var m = Defaults.Str("ai_model_omni", null); return string.IsNullOrWhiteSpace(m) ? DotminiCloud.DefaultModelId : m; }
+            if (id != null && id.StartsWith("sub:")) return Subscription.ModelFor(id.Substring(4));
+            if (id == "enterprise") return Enterprise.Model;
             return Defaults.Str("ai_model_" + id, Info(id).DefaultModel);
         }
         public static void SetModelFor(string id, string model) { Defaults.Set("ai_model_" + id, model); }
@@ -135,13 +146,28 @@ namespace MicroCode.Views
             return v.Length == 0 ? null : v;
         }
 
-        public static string KeyFor(string id) { return CleanKey(Dpapi.Unprotect(Defaults.Str("ai_key_" + id, null))); }
+        /// <summary>Credential Manager account of a BYOK key (spec section 5.2 name).</summary>
+        public static string KeyAccount(string id) { return "byok." + (id ?? "").ToUpperInvariant() + "_API_KEY"; }
+
+        public static string KeyFor(string id)
+        {
+            if (string.IsNullOrEmpty(id) || id.StartsWith("sub:") || id == "enterprise" || id == "omni") return null;
+            string v = CleanKey(CredentialStore.Read(KeyAccount(id)));
+            if (v != null) return v;
+            // one-time move of a key an earlier build kept DPAPI-encrypted in settings.json
+            string legacy = CleanKey(Dpapi.Unprotect(Defaults.Str("ai_key_" + id, null)));
+            if (legacy != null && CredentialStore.Write(KeyAccount(id), legacy)) Defaults.Remove("ai_key_" + id);
+            return legacy;
+        }
 
         public static void SetKeyFor(string id, string value)
         {
             value = CleanKey(value);
-            if (string.IsNullOrEmpty(value)) { Defaults.Remove("ai_key_" + id); return; }
-            Defaults.Set("ai_key_" + id, Dpapi.Protect(value));
+            if (string.IsNullOrEmpty(value)) { CredentialStore.Delete(KeyAccount(id)); Defaults.Remove("ai_key_" + id); ModelCatalog.Clear(id); return; }
+            if (CredentialStore.Write(KeyAccount(id), value)) Defaults.Remove("ai_key_" + id);
+            else Defaults.Set("ai_key_" + id, Dpapi.Protect(value)); // Credential Manager unavailable (no logon session): keep the DPAPI copy
+            ModelCatalog.Clear(id);
+            ModelCatalog.Refresh(id, true);
         }
 
         public static string Key { get { return KeyFor(Provider); } set { SetKeyFor(Provider, value); } }
@@ -153,7 +179,8 @@ namespace MicroCode.Views
                 string m = Mode;
                 if (m == "local") return true;
                 if (m == "cloud") return DotminiCloud.HasCredential;
-                if (m == "subscription" || m == "enterprise") return false;
+                if (m == "subscription") return Subscription.IsConnected(Subscription.Active);
+                if (m == "enterprise") return Enterprise.IsConfigured;
                 if (Provider == "custom" || HasCustomUrl(Provider)) return true;
                 return !string.IsNullOrEmpty(Key);
             }
@@ -164,7 +191,7 @@ namespace MicroCode.Views
         {
             get
             {
-                switch (Mode) { case "local": return "Local LLM"; case "cloud": return "Dotmini Cloud"; case "subscription": return "Subscription"; case "enterprise": return "Enterprise"; default: return "BYOK"; }
+                switch (Mode) { case "local": return "Local LLM"; case "cloud": return "Dotmini Cloud"; case "subscription": return Subscription.Info(Subscription.Active).Short; case "enterprise": return "Enterprise"; default: return "BYOK"; }
             }
         }
 
@@ -175,6 +202,12 @@ namespace MicroCode.Views
             {
                 string id = Model;
                 if (string.IsNullOrEmpty(id)) return "Custom model";
+                string p = Provider;
+                if (p.StartsWith("sub:") || p == "enterprise" || Mode == "direct")
+                {
+                    var lm = ModelCatalog.Find(p, id);
+                    if (lm != null && !string.IsNullOrEmpty(lm.Name)) return lm.Name;
+                }
                 var cm = DotminiCloud.Find(id); // the gateway catalog carries canonical names ("Claude Sonnet 5.5")
                 return cm != null ? cm.Name : FormatModelName(id);
             }
@@ -236,11 +269,19 @@ namespace MicroCode.Views
     {
         public string Provider, Format, BaseUrl, Model, Key;
         public bool IsCloud;
+        /// <summary>Subscription target (SubProvider = chatgpt / claude / gemini / ...): its own credential, never BYOK.</summary>
+        public bool IsSubscription, IsEnterprise;
+        public string SubProvider;
+        /// <summary>Anthropic OAuth token (claude setup-token): Bearer + the oauth beta header instead of x-api-key.</summary>
+        public bool OAuthBearer;
+        public Dictionary<string, string> ExtraHeaders;
 
         /// <summary>Resolves mode → endpoint. Throws a friendly AIException when nothing usable is connected.</summary>
         public static async Task<AIEndpoint> Resolve(bool forceRefresh)
         {
             string mode = AIConfig.Mode;
+            if (mode == "cloud" && (Enterprise.CustomGatewayReady || (Enterprise.Mode == Enterprise.DotminiEnterprise && Enterprise.DotminiUrl.Length > 0)))
+                return await Enterprise.Resolve(forceRefresh);
             if (mode == "cloud")
             {
                 DotminiCloud.EnsureFresh();
@@ -252,10 +293,10 @@ namespace MicroCode.Views
             }
             if (mode == "local")
                 return new AIEndpoint { Provider = "local", Format = "openai", BaseUrl = AIConfig.BaseUrlFor("local").TrimEnd('/'), Model = AIConfig.ModelFor("local"), Key = AIConfig.KeyFor("local") };
-            if (mode == "subscription")
-                throw new AIException(0, "No subscription session found. Web Subscription sign-in is not available on Windows yet — choose Dotmini Cloud, Direct API Key or Local LLM in Settings → AI & Agent.", "ai");
-            if (mode == "enterprise")
-                throw new AIException(0, "No Enterprise gateway is configured. Use Direct API Key → Custom (OpenAI-compatible) with your gateway's Base URL in Settings → AI & Agent.", "ai");
+            if (mode == "subscription") return await Subscription.Resolve(forceRefresh);
+            if (mode == "enterprise") return await Enterprise.Resolve(forceRefresh);
+            // like the Mac, a Custom Enterprise Gateway carries every non-subscription, non-local request
+            if (Enterprise.CustomGatewayReady) return await Enterprise.Resolve(forceRefresh);
             string p = AIConfig.SelectedProvider;
             string key = AIConfig.KeyFor(p);
             bool custom = p == "custom" || AIConfig.HasCustomUrl(p);
@@ -273,18 +314,36 @@ namespace MicroCode.Views
 
         public void Authorize(HttpRequestMessage req, string feature)
         {
-            if (IsCloud) { DotminiCloud.ApplyHeaders(req, Key, feature); return; }
+            if (IsCloud) { DotminiCloud.ApplyHeaders(req, Key, feature); Enterprise.ApplyHeaders(req); return; }
+            if (ExtraHeaders != null) foreach (var kv in ExtraHeaders) req.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
             if (Format == "anthropic")
             {
-                req.Headers.TryAddWithoutValidation("x-api-key", Key ?? "");
+                if (OAuthBearer)
+                {
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Key ?? "");
+                    req.Headers.TryAddWithoutValidation("anthropic-beta", "oauth-2025-04-20");
+                }
+                else req.Headers.TryAddWithoutValidation("x-api-key", Key ?? "");
                 req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+                if (!IsSubscription) Enterprise.ApplyHeaders(req);
                 return;
             }
             if (!string.IsNullOrEmpty(Key)) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Key);
             if (BaseUrl.Contains("openrouter.ai")) { req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://dotmini.net"); req.Headers.TryAddWithoutValidation("X-Title", "MicroCode IDE"); }
+            // enterprise governance headers never ride on a subscription request (kept isolated, like the Mac)
+            if (!IsSubscription) Enterprise.ApplyHeaders(req);
         }
 
-        public string ProviderLabel { get { return IsCloud ? "Dotmini Cloud" : AIConfig.Info(Provider).Name; } }
+        public string ProviderLabel
+        {
+            get
+            {
+                if (IsCloud) return "Dotmini Cloud";
+                if (IsSubscription) return Subscription.Info(SubProvider).Short + " subscription";
+                if (IsEnterprise) return Enterprise.Label;
+                return AIConfig.Info(Provider).Name;
+            }
+        }
     }
 
     /// <summary>An AI request failure with the HTTP status and the provider's own message.</summary>
@@ -315,6 +374,8 @@ namespace MicroCode.Views
                     break;
                 case 401: case 403:
                     if (cloud) { msg = "Dotmini Cloud session or Platform key is invalid/expired (" + code + "). Sign in again in Settings → Account & License."; fix = "account"; }
+                    else if (ep != null && ep.IsSubscription) msg = who + " rejected the sign-in (HTTP " + code + ")" + (has ? " — " + detail : "") + ". Reconnect it in Settings → AI & Agent → Web Subscription.";
+                    else if (ep != null && ep.IsEnterprise) msg = who + " rejected the key (HTTP " + code + ")" + (has ? " — " + detail : "") + ". Check the gateway key in Settings → AI & Agent → Enterprise.";
                     else msg = who + " rejected the API key (HTTP " + code + ")" + (has ? " — " + detail : "") + ". Paste a valid key for " + who + " in Settings → AI & Agent → Direct API Key.";
                     break;
                 case 404:

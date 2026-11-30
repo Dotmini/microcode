@@ -27,7 +27,7 @@ namespace MicroCode.Views
         public static void Show(AppState app, int tab) { new SettingsSheet(app, tab).ShowDialog(); }
     }
 
-    public class SettingsSheet : Window
+    public partial class SettingsSheet : Window
     {
         static readonly object[,] Items = {
             {0, "General", "gearshape"}, {1, "Editor", "text.cursor"}, {2, "AI & Agent", "cpu"},
@@ -496,11 +496,8 @@ namespace MicroCode.Views
             if (mode == "direct") root.Children.Add(DirectPanel());
             else if (mode == "local") root.Children.Add(LocalPanel());
             else if (mode == "cloud") root.Children.Add(CloudPanel());
-            else if (mode == "subscription") root.Children.Add(Panel("Web Subscription", "ChatGPT Plus/Team · Claude Pro · Gemini · Zhipu GLM",
-                "Direct subscription login runs through the provider's own web sign-in. On Windows this flow is not available yet — use Direct API Key or Local LLM.",
-                V.H(8, LinkBtn("ChatGPT", "https://chatgpt.com"), LinkBtn("Claude", "https://claude.ai"), LinkBtn("Gemini", "https://gemini.google.com"), LinkBtn("Zhipu GLM", "https://chatglm.cn"))));
-            else root.Children.Add(Panel("Enterprise Connect Hub", "Azure OpenAI · AWS Bedrock · Vertex AI · On-prem gateways",
-                "Point MicroCode at your organisation's OpenAI-compatible gateway. Choose Direct API Key → Custom (OpenAI-compatible) and set its Base URL.", null));
+            else if (mode == "subscription") root.Children.Add(SubscriptionPanel());
+            else root.Children.Add(EnterprisePanel());
             return root;
         }
 
@@ -520,7 +517,7 @@ namespace MicroCode.Views
             string pid = Get("ai_provider", AIConfig.SelectedProvider);
             var info = AIConfig.Info(pid);
             string model = Get("ai_model_" + pid, AIConfig.ModelFor(pid));
-            var models = new List<string>(_fetched != null ? _fetched : info.Models.Where(m => m.Length > 0));
+            var models = new List<string>(_fetched != null ? _fetched : ModelCatalog.Ids(pid));
             if (model.Length > 0 && !models.Contains(model)) models.Insert(0, model);
             var s = V.VLead(12); s.Align = Cross.Stretch;
             s.Children.Add(V.H(8, Sym.Icon("key", 12, t.Primary, FontWeights.SemiBold), V.T("Bring Your Own Key (BYOK) & Custom Base URL", 13, FontWeights.SemiBold, t.Primary),
@@ -580,9 +577,11 @@ namespace MicroCode.Views
                     string lastErr = null;
                     try
                     {
-                        var req = new HttpRequestMessage(HttpMethod.Get, pid == "gemini" ? url + "?key=" + Uri.EscapeDataString(key ?? "") : url);
-                        if (anthropic) { req.Headers.Add("x-api-key", key ?? ""); req.Headers.Add("anthropic-version", "2023-06-01"); }
-                        else if (!string.IsNullOrEmpty(key) && pid != "gemini") req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+                        // the key always travels in a header, never in the URL
+                        var req = new HttpRequestMessage(HttpMethod.Get, url);
+                        if (anthropic) { foreach (var kv in ModelCatalog.AnthropicHeaders(key ?? "", AIConfig.HasCustomUrl(pid))) req.Headers.TryAddWithoutValidation(kv.Key, kv.Value); }
+                        else if (pid == "gemini") req.Headers.TryAddWithoutValidation("x-goog-api-key", key ?? "");
+                        else if (!string.IsNullOrEmpty(key)) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
                         var resp = await http.SendAsync(req);
                         string body = await resp.Content.ReadAsStringAsync();
                         if (!resp.IsSuccessStatusCode) throw AIException.FromHttp((int)resp.StatusCode, body, null);
