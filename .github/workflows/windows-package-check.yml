@@ -1,0 +1,42 @@
+name: Windows package check (temporary)
+on:
+  push:
+    branches: ["claude/windows-parity-release"]
+  workflow_dispatch:
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      MICROCODE_VERSION: 2.5.99-check
+      MICROCODE_BUILD: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: cmd
+        working-directory: Windows/MicroCodeNative
+        run: call build.cmd out-ci
+      - name: Release tests
+        shell: cmd
+        working-directory: Windows/MicroCodeNative
+        run: |
+          set FW=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319
+          set WPF=%FW%\WPF
+          "%FW%\csc.exe" /nologo /target:exe /platform:anycpu /utf8output /codepage:65001 /out:out-ci\ReleaseTests.exe /r:out-ci\MicroCode.exe /r:"%WPF%\PresentationFramework.dll" /r:"%WPF%\PresentationCore.dll" /r:"%WPF%\WindowsBase.dll" /r:"%FW%\System.Xaml.dll" /r:System.dll /r:System.Core.dll /r:System.Net.Http.dll /r:System.Web.Extensions.dll tests\ReleaseTests.cs
+          if errorlevel 1 exit /b 1
+          out-ci\ReleaseTests.exe
+      - name: Package
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: ./Windows/MicroCodeNative/installer/package.ps1 -Version $env:MICROCODE_VERSION -BuildDir out-ci -DistDir dist -SmokeTest
+      - name: Checksums verify (sha256sum)
+        shell: bash
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS-windows.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-check
+          path: dist/*
+          retention-days: 3

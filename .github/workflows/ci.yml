@@ -673,6 +673,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Version
+        shell: pwsh
+        # v* tags stamp the tag version into MicroCode.exe (About, updater); other builds are dev-<run>
+        run: |
+          $ref = "${{ github.ref_name }}"
+          $ver = if ("${{ github.ref_type }}" -eq 'tag' -and $ref -like 'v*') { $ref.Substring(1) } else { "dev-${{ github.run_number }}" }
+          "MICROCODE_VERSION=$ver" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "MICROCODE_BUILD=${{ github.run_number }}" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "MICROCODE_COMMIT=$('${{ github.sha }}'.Substring(0, 7))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Write-Host "MicroCode for Windows $ver"
+
       - name: Build MicroCode.exe
         shell: cmd
         working-directory: Windows/MicroCodeNative
@@ -685,24 +696,21 @@ jobs:
         continue-on-error: true
         run: call tests\run-tests.cmd
 
-      - name: Package
+      - name: Package (sign if configured, installer, zip, checksums, install smoke test)
         shell: pwsh
-        run: |
-          $ref = "${{ github.ref_name }}"
-          $ver = if ($ref -like 'v*') { $ref.Substring(1) } else { "dev-${{ github.run_number }}" }
-          $dir = "Windows/MicroCodeNative/out-ci"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $files = @("$dir/MicroCode.exe", "$dir/MicroCode.exe.config", "$dir/MicroCode.ico") | Where-Object { Test-Path $_ }
-          $zip = "dist/Dotmini_MicroCode_Windows_x64.zip"
-          Compress-Archive -Path $files -DestinationPath $zip -Force
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  Dotmini_MicroCode_Windows_x64.zip" | Out-File -Encoding ascii dist/SHA256SUMS-windows.txt
-          Get-Content dist/SHA256SUMS-windows.txt
+        env:
+          # Code signing runs only when both secrets exist; otherwise package.ps1 skips it (see Windows/MicroCodeNative/README.md).
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: ./Windows/MicroCodeNative/installer/package.ps1 -Version $env:MICROCODE_VERSION -BuildDir out-ci -DistDir dist -SmokeTest
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: dist/*
+          path: |
+            dist/Dotmini_MicroCode_Windows_x64_Setup.exe
+            dist/Dotmini_MicroCode_Windows_x64.zip
+            dist/SHA256SUMS-windows.txt
           retention-days: 30
 
   windows-release:
@@ -717,6 +725,10 @@ jobs:
           name: windows-x64
           path: windows-assets
 
+      - name: Verify Windows checksums
+        working-directory: windows-assets
+        run: sha256sum -c SHA256SUMS-windows.txt
+
       - name: Upload to release and update notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -727,7 +739,8 @@ jobs:
             cat body.md
             echo ""
             echo "### 🪟 Windows (native)"
-            echo "\`Dotmini_MicroCode_Windows_x64.zip\` — MicroCode.exe (WPF, .NET Framework 4.8; Windows 10/11, no installer or SDK needed). Checksum: \`SHA256SUMS-windows.txt\`."
+            echo "\`Dotmini_MicroCode_Windows_x64_Setup.exe\` — per-user installer (no admin): Start menu + desktop shortcuts, \`microcode://\` links, \`.mic\` notebooks; upgrades in place and updates itself from this page (Help ▸ Check for Updates)."
+            echo "\`Dotmini_MicroCode_Windows_x64.zip\` — portable MicroCode.exe (WPF, .NET Framework 4.8; Windows 10/11, no SDK needed). Checksums: \`SHA256SUMS-windows.txt\`."
           } > body-new.md
           gh release edit "${{ github.ref_name }}" --repo ${{ github.repository }} --notes-file body-new.md
 
