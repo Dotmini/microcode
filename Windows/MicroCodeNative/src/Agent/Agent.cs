@@ -1684,6 +1684,7 @@ namespace MicroCode.Views
                 if (onReply != null) { try { onReply(reply); } catch (Exception cbEx) { System.Diagnostics.Debug.WriteLine("agent reply observer: " + cbEx); } }
                 bool continueQueue = task.Status == TaskStatus.RanToCompletion || run.ProcessQueueAfterStop;
                 run.ProcessQueueAfterStop = false;
+                if (!AgentStore.Sessions.Contains(s)) { run.SendAfterStop = null; run.Queue.Clear(); return; } // the chat was deleted meanwhile
                 if (run.SendAfterStop != null) { var q = run.SendAfterStop; run.SendAfterStop = null; Start(s, q.Text, q.Files, null, q.OnReply); }
                 else if (run.Queue.Count > 0 && continueQueue) { var q = run.Queue[0]; run.Queue.RemoveAt(0); RenderQueue(); Start(s, q.Text, q.Files, null, q.OnReply); }
                 else if (run.Queue.Count > 0)

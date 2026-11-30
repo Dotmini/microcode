@@ -120,10 +120,17 @@ namespace MicroCode.Views
                 Child = V.Vs(8, V.Sp(), Sym.Icon("checkmark.seal.fill", 22, t.Op(t.SysGreen, 0.75)), V.T("No problems detected in workspace", 12, FontWeights.Medium, t.Secondary), V.Sp());
                 return;
             }
-            // a ListBox virtualizes the rows (LazyVStack)
-            var list = new ListBox { BorderThickness = new Thickness(0), Background = Brushes.Transparent, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-            ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
+            // ScrollView + LazyVStack: an ItemsControl on a virtualizing panel lays out only the visible rows
+            var list = new ItemsControl { Focusable = false };
+            var sv = new FrameworkElementFactory(typeof(ScrollViewer));
+            sv.SetValue(ScrollViewer.CanContentScrollProperty, true);
+            sv.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Disabled);
+            sv.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Auto);
+            sv.AppendChild(new FrameworkElementFactory(typeof(ItemsPresenter)));
+            list.Template = new ControlTemplate(typeof(ItemsControl)) { VisualTree = sv };
+            list.ItemsPanel = new ItemsPanelTemplate(new FrameworkElementFactory(typeof(VirtualizingStackPanel)));
             VirtualizingPanel.SetIsVirtualizing(list, true);
+            VirtualizingPanel.SetScrollUnit(list, ScrollUnit.Pixel);
             foreach (var p in items)
             {
                 var item = p;
@@ -135,7 +142,7 @@ namespace MicroCode.Views
                 b.ToolTip = p.FilePath + (p.Source.Length > 0 ? "  (" + p.Source + (p.Code.Length > 0 ? " " + p.Code : "") + ")" : "");
                 b.OnState = x => ((Border)x.Child).Background = x.IsHover ? t.P(0.05) : Brushes.Transparent;
                 var cell = new Border { Child = b, BorderBrush = t.P(0.06), BorderThickness = new Thickness(0, 0, 0, 1) };
-                list.Items.Add(new ListBoxItem { Content = cell, Padding = new Thickness(0), Focusable = false, Background = Brushes.Transparent, BorderThickness = new Thickness(0) });
+                list.Items.Add(cell);
             }
             Child = list;
         }
