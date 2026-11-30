@@ -12,6 +12,7 @@ rem   CollabOTTests       ot1 real-time OT protocol (UTF-16 transforms, fuzz con
 rem   StudioModesTests    Science, RemoteX/SSH, Scenario, Embedded/Serial, OpenVSX, Database/SQLite, Container, CI/CD, CloudGPU
 rem   ClaimCheckTests     P1 claim-vs-evidence check on the final answer (mirror of the macOS AgentClaimCheck)
 rem   HarnessParityTests  ConPTY + ANSI stripper, LSP JSON-RPC stdio, SubAgentHarness, ACP, Memory, RepoMap, ARX, Evidence, ComputerUse
+rem   TranscriptTests     Inline Edit patch engine (Ctrl+K), diff hunks, stream throttle, autoscroll, concurrent chats, PROBLEMS / ANALYSIS
 setlocal
 set FW=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319
 set WPF=%FW%\WPF
@@ -46,6 +47,8 @@ if errorlevel 1 set FAILED=1
 call :suite HarnessParityTests
 if errorlevel 1 set FAILED=1
 call :suite ClaimCheckTests
+if errorlevel 1 set FAILED=1
+call :suite TranscriptTests
 if errorlevel 1 set FAILED=1
 exit /b %FAILED%
 

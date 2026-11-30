@@ -434,6 +434,18 @@ namespace MicroCode.Views
             {
                 _diagnostics[key] = list;
             }
+            LspManager.RaiseDiagnosticsChanged();
+        }
+
+        /// <summary>Every diagnostic this server published (PROBLEMS tab).</summary>
+        public List<LspDiagnostic> AllDiagnostics()
+        {
+            lock (_diagGate) return _diagnostics.Values.SelectMany(v => v).ToList();
+        }
+
+        public void ClearDiagnostics()
+        {
+            lock (_diagGate) _diagnostics.Clear();
         }
 
         static string MapSeverity(int s)
@@ -1074,6 +1086,32 @@ namespace MicroCode.Views
         {
             var srv = ResolveForPath(path, false);
             return srv != null ? srv.GetDiagnostics(path) : new List<LspDiagnostic>();
+        }
+
+        /// <summary>Raised (on the server's reader thread) whenever a server publishes diagnostics.</summary>
+        public static event Action DiagnosticsChanged;
+        internal static void RaiseDiagnosticsChanged()
+        {
+            var h = DiagnosticsChanged;
+            if (h == null) return;
+            try { h(); } catch (Exception ex) { System.Diagnostics.Debug.WriteLine("lsp diagnostics observer: " + ex.Message); }
+        }
+
+        /// <summary>lspManager.fileDiagnostics across every running server.</summary>
+        public List<LspDiagnostic> AllDiagnostics()
+        {
+            List<LspServerProcess> servers;
+            lock (_gate) servers = new List<LspServerProcess>(_servers.Values);
+            return servers.SelectMany(s => s.AllDiagnostics()).ToList();
+        }
+
+        /// <summary>PROBLEMS ▸ Clear (lspManager.fileDiagnostics.removeAll()).</summary>
+        public void ClearDiagnostics()
+        {
+            List<LspServerProcess> servers;
+            lock (_gate) servers = new List<LspServerProcess>(_servers.Values);
+            foreach (var s in servers) s.ClearDiagnostics();
+            RaiseDiagnosticsChanged();
         }
 
         public string StatusSummary()

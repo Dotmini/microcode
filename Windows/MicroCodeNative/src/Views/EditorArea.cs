@@ -22,7 +22,7 @@ namespace MicroCode.Views
         readonly Dictionary<Guid, CodeEditorView> _editors = new Dictionary<Guid, CodeEditorView>();
         readonly Dictionary<Guid, bool> _mdRendered = new Dictionary<Guid, bool>();
         DebugArea _debug;
-        bool _inlineEdit;
+        readonly Dictionary<Guid, InlineEditBar> _inline = new Dictionary<Guid, InlineEditBar>();
 
         public EditorArea(AppState app)
         {
@@ -223,7 +223,9 @@ namespace MicroCode.Views
             var header = V.H(6);
             AddCrumbs(header, file);
             header.Children.Add(V.Sp());
-            var inline = V.Button(V.Box(V.H(4, Sym.Icon("wand.and.stars", 9.5, _inlineEdit ? t.Accent : t.Secondary, FontWeights.SemiBold), V.T("Inline Edit (Ctrl+K)", 10, FontWeights.Medium, _inlineEdit ? t.Accent : t.Secondary)), V.P(8, 3), _inlineEdit ? t.A(0.14) : t.P(0.05), 4), () => { _inlineEdit = !_inlineEdit; Render(); });
+            var bar = file.ReadOnly ? null : InlineBar(file);
+            bool inlineOn = bar != null && bar.Open;
+            var inline = V.Button(V.Box(V.H(4, Sym.Icon("wand.and.stars", 9.5, inlineOn ? t.Accent : t.Secondary, FontWeights.SemiBold), V.T("Inline Edit (Ctrl+K)", 10, FontWeights.Medium, inlineOn ? t.Accent : t.Secondary)), V.P(8, 3), inlineOn ? t.A(0.14) : t.P(0.05), 4), () => { if (bar != null) bar.Toggle(); });
             if (!file.ReadOnly) header.Children.Add(inline);
             bool md = IsMarkdown(file);
             bool csv = !md && IsTable(file);
@@ -250,16 +252,11 @@ namespace MicroCode.Views
             var headerBox = V.Size(V.Box(header, V.P(12, 0), t.IsDark ? Theme.B(Theme.Rgb(25, 25, 25)) : t.Op(t.WindowBackground, 0.5), 0), double.NaN, 28);
             var hdr = V.Vs(0, V.Self(headerBox, Cross.Stretch), V.Self(V.Line(t.Separator, true), Cross.Stretch));
             hdr.Align = Cross.Stretch;
-            if (_inlineEdit)
+            // Inline Ctrl+K prompt & review bar (stays while an applied edit awaits Accept / Reject)
+            if (bar != null && bar.ShouldShow)
             {
-                TextBox prompt;
-                var pf = Styles.Field("Describe how to edit " + file.Name + " (e.g., refactor function, add error handling)...", 11.5, t.Primary, t.Secondary, out prompt);
-                var gen = V.Button(V.Box(V.T("Generate", 10.5, FontWeights.SemiBold, Brushes.White), V.P(10, 4), t.Accent, 5), () => InlineGenerate(file, prompt.Text));
-                var closeBar = V.Button(Sym.Icon("xmark", 9.5, t.Secondary, FontWeights.SemiBold), () => { _inlineEdit = false; Render(); });
-                prompt.KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Enter) InlineGenerate(file, prompt.Text); if (e.Key == Key.Escape) { _inlineEdit = false; Render(); } };
-                hdr.Children.Add(V.Self(V.Box(V.H(8, Sym.Icon("wand.and.stars", 11, t.Accent, FontWeights.SemiBold), V.Flex(pf), gen, closeBar), V.P(12, 7), t.A(0.06), 0), Cross.Stretch));
-                hdr.Children.Add(V.Self(V.Line(t.Separator, true), Cross.Stretch));
-                Dispatcher.BeginInvoke(new Action(() => prompt.Focus()), System.Windows.Threading.DispatcherPriority.Input);
+                if (bar.Parent is Panel) ((Panel)bar.Parent).Children.Remove(bar);
+                hdr.Children.Add(V.Self(bar, Cross.Stretch));
             }
             Grid.SetRow(hdr, 0);
             stack.Children.Add(hdr);
@@ -287,29 +284,33 @@ namespace MicroCode.Views
                     bool typing = false;
                     ed.TextEdited += _ => typing = true;
                     ed.CaretMoved += () => { CollabHooks.Caret(f, edRef, typing); typing = false; };
+                    ed.Box.PreviewKeyDown += (s, e) => { if (e.Key == Key.K && Keyboard.Modifiers == ModifierKeys.Control && !f.ReadOnly) { InlineBar(f).Toggle(); e.Handled = true; } };
                     _editors[file.Id] = ed;
                 }
                 else if (ed.Text != file.Content) ed.ReplaceText(file.Content); // cached editor, buffer changed meanwhile
                 if (ed.Parent is Panel) ((Panel)ed.Parent).Children.Remove(ed);
                 if (ed.Parent is Decorator) ((Decorator)ed.Parent).Child = null;
                 body = ed;
-                Dispatcher.BeginInvoke(new Action(() => { if (!_inlineEdit) ed.Focus2(); }), System.Windows.Threading.DispatcherPriority.Input);
+                if (bar != null) bar.HookEditor(ed);
+                Dispatcher.BeginInvoke(new Action(() => { if (bar == null || !bar.Open) ed.Focus2(); }), System.Windows.Threading.DispatcherPriority.Input);
             }
             Grid.SetRow((UIElement)body, 2);
             stack.Children.Add(body);
             return stack;
         }
 
-        void InlineGenerate(CodeFile file, string prompt)
+        /// <summary>The Ctrl+K bar of an open file (kept per file so a pending review survives re-renders).</summary>
+        InlineEditBar InlineBar(CodeFile file)
         {
-            if (string.IsNullOrWhiteSpace(prompt)) return;
-            AIClient.InlineEdit(file, prompt, (newText, error) =>
+            InlineEditBar bar;
+            if (!_inline.TryGetValue(file.Id, out bar))
             {
-                if (error != null) { MessageBox.Show(error, "MicroCode"); return; }
-                CodeEditorView ed;
-                if (_editors.TryGetValue(file.Id, out ed)) { ed.Box.SelectAll(); ed.Box.SelectedText = newText; }
-                _inlineEdit = false; Render();
-            });
+                var id = file.Id;
+                bar = new InlineEditBar(_app, file, () => { CodeEditorView e; return _editors.TryGetValue(id, out e) ? e : null; });
+                bar.LayoutChanged += Render;
+                _inline[file.Id] = bar;
+            }
+            return bar;
         }
 
         void RenderConsole()
@@ -330,6 +331,8 @@ namespace MicroCode.Views
         readonly Border _toolbar = new Border(), _stage = new Border();
         TextBox _output;
         TerminalView _terminal;
+        ProblemsView _problems;
+        AnalysisView _analysis;
 
         public DebugArea(AppState app)
         {
@@ -354,6 +357,19 @@ namespace MicroCode.Views
             var div = V.Line(t.Separator, true); SetRow(div, 2); Children.Add(div);
             SetRow(_stage, 3); Children.Add(_stage);
             app.Changed += w => { if (w == "consoleOutput" && _output != null) { _output.Text = Out(); _output.ScrollToEnd(); _output.Foreground = OutColor(); } };
+            // PROBLEMS follows new build output and LSP diagnostics (published on the language server's reader thread)
+            bool problemsQueued = false;
+            Action refreshProblems = () =>
+            {
+                if (problemsQueued) return;
+                problemsQueued = true;
+                Dispatcher.BeginInvoke(new Action(() => { problemsQueued = false; if (IsLoaded) Render(); }), System.Windows.Threading.DispatcherPriority.Background);
+            };
+            app.Changed += w => { if (w == "consoleOutput" && _app.SelectedConsoleTab == 2) refreshProblems(); };
+            Action lspChanged = () => Dispatcher.BeginInvoke(refreshProblems);
+            LspManager.DiagnosticsChanged += lspChanged;
+            Unloaded += delegate { LspManager.DiagnosticsChanged -= lspChanged; };
+            Loaded += delegate { LspManager.DiagnosticsChanged -= lspChanged; LspManager.DiagnosticsChanged += lspChanged; };
         }
 
         string Out() { return string.IsNullOrEmpty(_app.ConsoleOutput) ? "No output yet. Run code with Ctrl+R" : _app.ConsoleOutput; }
@@ -368,7 +384,11 @@ namespace MicroCode.Views
             {
                 int idx = i;
                 bool sel = _app.SelectedConsoleTab == i;
-                var b = V.Button(V.Box(V.T(names[i], 10, FontWeights.SemiBold, sel ? t.Primary : t.Secondary), V.P(12, 6), sel ? t.A(0.15) : Brushes.Transparent, 0), () => { _app.SelectedConsoleTab = idx; Render(); });
+                // ConsoleTabButton: PROBLEMS carries a red count badge
+                int badge = i == 2 ? ProblemStore.All(_app).Count : 0;
+                var label = V.H(5, V.T(names[i], 10, FontWeights.SemiBold, sel ? t.Primary : t.Secondary));
+                if (badge > 0) label.Children.Add(V.Box(V.Mono(badge.ToString(), 9, FontWeights.Bold, Brushes.White), V.P(5, 1), t.Op(t.SysRed, 0.85), 7));
+                var b = V.Button(V.Box(label, V.P(12, 6), sel ? t.A(0.15) : Brushes.Transparent, 0), () => { _app.SelectedConsoleTab = idx; Render(); });
                 tabs.Children.Add(b);
             }
             var actions = V.H(6);
@@ -382,6 +402,7 @@ namespace MicroCode.Views
             actions.Children.Add(V.Tip(V.Button(Sym.Icon("trash", 11, t.Secondary), () =>
             {
                 if (_app.SelectedConsoleTab == 1 && _terminal != null) _terminal.Clear();
+                else if (_app.SelectedConsoleTab == 2) { ProblemStore.Clear(_app); Render(); }
                 else { _app.ConsoleOutput = ""; _app.Notify("consoleOutput"); }
             }), _app.SelectedConsoleTab == 1 ? "Clear Terminal (Ctrl+K)" : "Clear"));
             actions.Children.Add(V.Tip(V.Button(Sym.Icon(_max ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", 10, t.Secondary), () => { _max = !_max; Render(); }), _max ? "Restore Panel Size" : "Maximize Panel"));
@@ -408,10 +429,12 @@ namespace MicroCode.Views
                     _stage.Child = _terminal;
                     break;
                 case 2:
-                    _stage.Child = V.Vs(8, V.Sp(), Sym.Icon("checkmark.seal.fill", 22, t.Op(t.SysGreen, 0.75)), V.T("No problems detected in workspace", 12, FontWeights.Medium, t.Secondary), V.Sp());
+                    if (_problems == null) _problems = new ProblemsView(_app); else _problems.Render();
+                    _stage.Child = _problems;
                     break;
                 default:
-                    _stage.Child = V.Vs(8, V.Sp(), Sym.Icon("chart.bar.xaxis", 22, t.Secondary), V.T("Static analysis runs when a project is indexed", 12, FontWeights.Medium, t.Secondary), V.Sp());
+                    if (_analysis == null) _analysis = new AnalysisView(_app);
+                    _stage.Child = _analysis;
                     break;
             }
         }

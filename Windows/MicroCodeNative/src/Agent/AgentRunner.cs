@@ -102,6 +102,13 @@ namespace MicroCode.Views
         }
 
         static readonly AsyncLocal<ToolExtension> Extension = new AsyncLocal<ToolExtension>();
+        /// <summary>Restricts one run to the tools <c>allow</c> accepts (Inline Edit: silent-approval tools only) and caps its model calls.</summary>
+        static readonly AsyncLocal<Tuple<Func<string, bool>, int>> Scope = new AsyncLocal<Tuple<Func<string, bool>, int>>();
+        public static async Task<AgentResult> RunScoped(Func<string, bool> allow, int maxSteps, List<ChatMessage> history, string system, string sessionId, AgentCallbacks cb, CancellationToken ct)
+        {
+            Scope.Value = Tuple.Create(allow, maxSteps);
+            return await Run(history, system, true, true, sessionId, cb, ct);
+        }
 
         /// <summary>Runs an agent turn with <paramref name="ext"/>'s tools added to the standard workspace tools.</summary>
         public static async Task<AgentResult> RunWithTools(ToolExtension ext, List<ChatMessage> history, string system, bool readOnly, string sessionId, AgentCallbacks cb, CancellationToken ct)
@@ -291,10 +298,12 @@ namespace MicroCode.Views
                     var mcpTools = McpManager.SchemasFor(McpManager.EagerToolNames(objective, 12));
                     list.AddRange(readOnly ? mcpTools.Where(s => McpManager.LooksReadOnlyTool((string)s["name"])) : mcpTools);
                 }
-                return list;
+                var scoped = Scope.Value;
+                return scoped != null ? list.Where(sch => scoped.Item1((string)sch["name"])).ToList() : list;
             };
             var schemas = tools ? buildSchemas() : null;
             int maxIter = (int)Defaults.Num("agentMaxIterations", 0); if (maxIter <= 0) maxIter = 500;
+            if (Scope.Value != null && Scope.Value.Item2 > 0) maxIter = Scope.Value.Item2;
             bool refreshed = false, preFinishChecked = false, claimChecked = false;
             for (int iter = 0; iter < maxIter; iter++)
             {
@@ -395,7 +404,8 @@ namespace MicroCode.Views
                     var step = new ToolStep { Name = name, Target = extTarget ?? Target(name, call.Args), Path = Arg(call.Args, "path"), At = res.Text.Length };
                     string result;
                     bool mutatesOutside = (name.StartsWith("mcp__") && !McpManager.LooksReadOnlyTool(name)) || (name == "mcp_orchestrator" && Regex.IsMatch(Arg(call.Args, "action"), "^(connect|configure|restart|synthesize|create)$", RegexOptions.IgnoreCase));
-                    if (readOnly && (IsEdit(name) || name == "shell" || mutatesOutside)) { result = "Error: Plan mode is read-only. Describe this change in the plan instead of making it."; step.Ok = false; step.Approval = "blocked"; }
+                    if (Scope.Value != null && !Scope.Value.Item1(name)) { result = "Error: " + name + " is not available here; only read-only workspace tools can be used."; step.Ok = false; step.Approval = "blocked"; }
+                    else if (readOnly && (IsEdit(name) || name == "shell" || mutatesOutside)) { result = "Error: Plan mode is read-only. Describe this change in the plan instead of making it."; step.Ok = false; step.Approval = "blocked"; }
                     else if (!await Approve(step, call.Args, cb, ct)) { result = "User denied this tool call."; step.Ok = false; }
                     else
                     {

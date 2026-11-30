@@ -15,11 +15,13 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using MicroCode.Core;
 using MicroCode.UI;
+using Queued = MicroCode.Views.QueuedPrompt;
 
 namespace MicroCode.Views
 {
@@ -126,7 +128,7 @@ namespace MicroCode.Views
             if (target != null)
             {
                 ActiveId = target.Id;
-                if (!string.IsNullOrEmpty(target.ProjectPath) && Directory.Exists(target.ProjectPath))
+                if (!string.IsNullOrEmpty(target.ProjectPath) && Directory.Exists(target.ProjectPath) && !RunningElsewhere(target.ProjectPath))
                 {
                     AppState.Shared.OpenWorkspace(target.ProjectPath);
                 }
@@ -140,6 +142,12 @@ namespace MicroCode.Views
                 if (existing != null) { ActiveId = existing.Id; ClearModes(); Notify(); }
                 else { NewChat(projectPath); }
             }
+        }
+
+        /// <summary>Tools resolve against the open workspace, so it is not switched while a chat of another workspace is still running.</summary>
+        static bool RunningElsewhere(string projectPath)
+        {
+            return ChatRuns.Running.Any(r => !string.IsNullOrEmpty(r.Workspace) && !string.Equals(r.Workspace.TrimEnd('\\'), projectPath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
         }
 
         static void ClearModes() { Bar.PlanMode = Bar.TaskMode = Bar.WalkthroughMode = Bar.CellMode = false; }
@@ -182,24 +190,6 @@ namespace MicroCode.Views
                 ? "Dotmini Cloud requires signing in. Sign in via Settings → Account & License (or on microcode.dotmini.net — it syncs back automatically), or pick another AI mode in Settings → AI & Agent."
                 : "No AI provider is connected yet. Open Settings → AI & Agent (Ctrl+,) to sign in to Dotmini Cloud, add an API key, or use a Local LLM.";
         }
-
-        public static void InlineEdit(CodeFile file, string prompt, Action<string, string> done)
-        {
-            if (!AIConfig.IsConfigured) { done(null, NotConnectedText()); return; }
-            var sb = new StringBuilder();
-            var disp = Application.Current.Dispatcher;
-            var hist = new List<ChatMessage> { new ChatMessage { Role = "user", Content = "Edit this " + file.Language + " file according to the instruction. Return ONLY the full updated file content, no explanations, no code fences.\n\nInstruction: " + prompt + "\n\nFile " + file.Name + ":\n" + file.Content } };
-            Stream(hist, "You are MicroCode's inline code editor.", d => { lock (sb) sb.Append(d); }, CancellationToken.None).ContinueWith(t =>
-            {
-                disp.BeginInvoke(new Action(() =>
-                {
-                    if (t.IsFaulted) { done(null, AIException.Describe(t.Exception, AIConfig.Mode == "cloud")); return; }
-                    string s; lock (sb) s = sb.ToString().Trim();
-                    if (s.StartsWith("```")) { int nl = s.IndexOf('\n'); s = nl > 0 ? s.Substring(nl + 1) : s; if (s.EndsWith("```")) s = s.Substring(0, s.Length - 3); }
-                    done(s.TrimEnd() + "\n", null);
-                }));
-            });
-        }
     }
 
     /// <summary>AgenticWorkspaceSidebar: new conversation, projects with their recent conversations.</summary>
@@ -210,6 +200,7 @@ namespace MicroCode.Views
         {
             _app = app;
             AgentStore.Changed += Render;
+            ChatRuns.Changed += Render; // running indicators (runningChatIds)
             app.Changed += w => { if (w == "workspace") Render(); };
             Render();
         }
@@ -237,7 +228,9 @@ namespace MicroCode.Views
                 {
                     var session = s;
                     bool active = s.Id == AgentStore.ActiveId;
-                    var row = V.Button(V.Box(V.H(6, V.Flex(V.T(s.Name, 12, active ? FontWeights.Medium : FontWeights.Normal, active ? t.Primary : t.P(0.8))), V.T(Ago(s.Updated), 10.5, FontWeights.Normal, t.Secondary)), V.P(28, 5, 10, 5), active ? t.P(0.10) : Brushes.Transparent, 6), () => { AgentStore.ActiveId = session.Id; AgentStore.Notify(); });
+                    // projectChatRow: a spinner while that chat runs (several can run at once), otherwise the age
+                    UIElement trailing = ChatRuns.IsRunning(s.Id) ? (UIElement)new Spinner(11, t.Secondary) { ToolTip = "Running" } : V.T(Ago(s.Updated), 10.5, FontWeights.Normal, t.Secondary);
+                    var row = V.Button(V.Box(V.H(6, V.Flex(V.T(s.Name, 12, active ? FontWeights.Medium : FontWeights.Normal, active ? t.Primary : t.P(0.8))), trailing), V.P(28, 5, 10, 5), active ? t.P(0.10) : Brushes.Transparent, 6), () => { AgentStore.ActiveId = session.Id; AgentStore.Notify(); });
                     if (!active) row.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.05) : Brushes.Transparent;
                     row.MenuItems = null;
                     row.MouseRightButtonUp += (o, e) =>
@@ -247,7 +240,7 @@ namespace MicroCode.Views
                         {
                             MenuItemSpec.Item("Rename…", "pencil", () => { var n = Prompt.Ask("Rename Conversation", "Name:", session.Name); if (!string.IsNullOrWhiteSpace(n)) { session.Name = n.Trim(); AgentStore.Save(); AgentStore.Notify(); } }),
                             MenuItemSpec.Sep(),
-                            new MenuItemSpec { Title = "Delete Conversation", Icon = "trash", Destructive = true, Action = () => { AgentStore.Sessions.Remove(session); if (AgentStore.ActiveId == session.Id) AgentStore.ActiveId = AgentStore.Sessions.Select(x => x.Id).FirstOrDefault(); AgentStore.Save(); AgentStore.Notify(); } }
+                            new MenuItemSpec { Title = "Delete Conversation", Icon = "trash", Destructive = true, Action = () => { ChatRuns.Remove(session.Id); AgentStore.Sessions.Remove(session); if (AgentStore.ActiveId == session.Id) AgentStore.ActiveId = AgentStore.Sessions.Select(x => x.Id).FirstOrDefault(); AgentStore.Save(); AgentStore.Notify(); } }
                         });
                     };
                     list.Children.Add(V.Box(row, V.P(6, 0), null, 0));
@@ -286,6 +279,28 @@ namespace MicroCode.Views
 
         public AppState App { get { return _app; } }
         public bool IsRunning { get { return _running; } }
+
+        // ── per-chat run state (AgentService.runningChatIds): several chats can run at once ──
+        /// <summary>Run state of the chat on screen (null when it never ran).</summary>
+        ChatRunState ActiveRun { get { var a = AgentStore.Active; return a != null ? ChatRuns.Get(a.Id) : null; } }
+        /// <summary>The chat on screen is running (the composer queues instead of sending).</summary>
+        bool _running { get { var r = ActiveRun; return r != null && r.Running; } }
+        readonly List<Queued> _noChatQueue = new List<Queued>();
+        /// <summary>The queue of the chat on screen.</summary>
+        List<Queued> _queue { get { var a = AgentStore.Active; return a != null ? ChatRuns.For(a.Id).Queue : _noChatQueue; } }
+        /// <summary>The approval waiting on screen: the shown chat's, else the oldest one of any running chat (phone / remote approvals).</summary>
+        ChatRunState ApprovalRun
+        {
+            get
+            {
+                var r = ActiveRun;
+                if (r != null && r.PendingApproval != null) return r;
+                return ChatRuns.Running.FirstOrDefault(x => x.PendingApproval != null);
+            }
+        }
+        TaskCompletionSource<bool> _pendingApproval { get { var r = ApprovalRun; return r != null ? r.PendingApproval : null; } }
+        string _pendingApprovalToolName { get { var r = ApprovalRun; return r != null && r.PendingStep != null ? (r.PendingStep.Name ?? "tool") : ""; } }
+        string _pendingApprovalDescription { get { var r = ApprovalRun; return r != null && r.PendingStep != null ? AgentRunner.RequestText(r.PendingStep) : ""; } }
         public void RunPrompt(string prompt, bool plan)
         {
             if (_running) { _queue.Add(new Queued { Text = prompt, Files = new List<string>() }); RenderQueue(); return; }
@@ -325,10 +340,13 @@ namespace MicroCode.Views
             return true;
         }
         readonly bool _embeddedInWelcome;
-        readonly StackPanel _transcript = new StackPanel();
-        readonly ScrollViewer _scroll;
+        readonly TranscriptList _list = new TranscriptList();
+        string _shownChatId;
+        int _shownCount = -1;
+        string _shownLastId;
+        readonly HashSet<string> _expandedUser = new HashSet<string>();
         readonly Border _emptyHost = new Border(), _bottomHost = new Border();
-        readonly Border _approvalHost = new Border(), _queueHost = new Border();
+        readonly Border _approvalHost = new Border(), _queueHost = new Border(), _workingHost = new Border();
         readonly WrapPanel _attachBar = new WrapPanel();
         Border _card, _bottomHolder;
         Stack _composer;
@@ -337,15 +355,7 @@ namespace MicroCode.Views
         StackPanel _sendHost;
         Action _renderModel, _renderScope;
 
-        CancellationTokenSource _cts;
-        bool _running;
-        LiveTurn _live;
         readonly List<string> _attachments = new List<string>();
-        class Queued { public string Text; public List<string> Files; public Action<ChatMessage> OnReply; }
-        readonly List<Queued> _queue = new List<Queued>();
-        Queued _sendAfterStop;
-        TaskCompletionSource<bool> _pendingApproval;
-        string _pendingApprovalToolName = "", _pendingApprovalDescription = "";
         bool _planRevision;
 
         public AgentView(AppState app, bool embeddedInWelcome)
@@ -361,8 +371,7 @@ namespace MicroCode.Views
             ColumnDefinitions.Add(_colChat); ColumnDefinitions.Add(_colSplit); ColumnDefinitions.Add(_colPlan);
             _chat.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             _chat.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            _scroll = new ScrollViewer { Content = new Border { Child = _transcript, MaxWidth = 880, Padding = new Thickness(28, 20, 28, 20) }, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            _chat.Children.Add(_scroll);
+            _chat.Children.Add(_list);
             Grid.SetRowSpan(_emptyHost, 2);
             _chat.Children.Add(_emptyHost);
             Grid.SetRow(_bottomHost, 1);
@@ -378,11 +387,15 @@ namespace MicroCode.Views
             Grid.SetColumn(_planHost, 2); Children.Add(_planHost);
             Grid.SetColumnSpan(_modeHost, 3); _modeHost.Visibility = Visibility.Collapsed; Children.Add(_modeHost);
             _card = BuildComposer();
-            _composer = V.VLead(6, _queueHost, _approvalHost, _card);
+            _composer = V.VLead(6, _workingHost, _queueHost, _approvalHost, _card);
             _composer.Align = Cross.Stretch;
             SizeChanged += delegate { UpdatePlaceholder(); };
             AgentStore.Changed += OnStoreChanged;
-            app.Changed += w => { if (w == "workspace" || w == "agentBar") { if (!_running) RenderTranscript(); if (_renderModel != null) _renderModel(); if (_renderScope != null) _renderScope(); ApplyMode(); } };
+            Action runsChanged = () => { RenderSend(); RenderWorking(); RenderApproval(); RenderQueue(); };
+            ChatRuns.Changed += runsChanged;
+            Unloaded += delegate { ChatRuns.Changed -= runsChanged; };
+            Loaded += delegate { ChatRuns.Changed -= runsChanged; ChatRuns.Changed += runsChanged; RenderTranscript(); };
+            app.Changed += w => { if (w == "workspace" || w == "agentBar") { RenderTranscript(); if (_renderModel != null) _renderModel(); if (_renderScope != null) _renderScope(); ApplyMode(); } };
             Action refreshModel = () => { if (_renderModel != null) _renderModel(); };
             DotminiAuth.Changed += refreshModel;
             DotminiCloud.Changed += refreshModel;
@@ -393,7 +406,7 @@ namespace MicroCode.Views
             ApplyMode();
         }
 
-        void OnStoreChanged() { if (!_running) RenderTranscript(); ApplyMode(); }
+        void OnStoreChanged() { RenderQueue(); RenderSend(); RenderWorking(); RenderApproval(); ApplyMode(); }
 
         /// <summary>Shows the surface for the header pills: chat, chat + plan side panel, or the Task / Walkthrough / Cells views.</summary>
         void ApplyMode()
@@ -1212,26 +1225,130 @@ namespace MicroCode.Views
         {
             string text = _input.Text.Trim();
             if (text.Length == 0 && _attachments.Count == 0) return;
-            _sendAfterStop = new Queued { Text = text, Files = TakeAttachments() };
+            var run = ActiveRun;
+            if (run == null || !run.Running) { var now = TakeAttachments(); ClearComposer(); Start(text, now, null); return; }
+            run.SendAfterStop = new Queued { Text = text, Files = TakeAttachments() };
             ClearComposer();
-            Stop();
+            Stop(run);
         }
 
+        /// <summary>queueIndicatorBar: "N messages queued: "first"", Steer Now (interrupt and run it now), clear. The queued prompts
+        /// themselves are drawn in the transcript.</summary>
         void RenderQueue()
         {
             var t = Theme.Current;
-            if (_queue.Count == 0) { _queueHost.Child = null; return; }
-            var col = V.VLead(3); col.Align = Cross.Stretch;
-            col.Children.Add(V.H(6, Sym.Icon("list.bullet", 10, t.SysOrange, FontWeights.SemiBold), V.T("Queued (" + _queue.Count + ") — runs after the active task finishes", 11, FontWeights.SemiBold, t.Secondary), V.Sp(),
-                V.Button(V.T("Clear", 10.5, FontWeights.Medium, t.Secondary), () => { _queue.Clear(); RenderQueue(); })));
-            foreach (var q in _queue.Take(4))
+            var queue = _queue;
+            if (queue.Count == 0) _queueHost.Child = null;
+            else
             {
-                var item = q;
-                string label = item.Text.Length > 0 ? item.Text.Replace("\n", " ") : item.Files.Count + " attachment(s)";
-                var tb = V.T(label, 11.5, FontWeights.Normal, t.P(0.85)); tb.TextTrimming = TextTrimming.CharacterEllipsis;
-                col.Children.Add(V.Self(V.H(6, V.Flex(tb), V.Button(Sym.Icon("xmark", 8, t.Secondary, FontWeights.Bold), () => { _queue.Remove(item); RenderQueue(); })), Cross.Stretch));
+                Brush orange = Theme.B(Color.FromRgb(255, 159, 10));
+                var first = V.T("\"" + queue[0].Text.Replace("\r", "").Replace("\n", " ") + "\"", 10.5, FontWeights.Normal, t.Secondary);
+                first.TextTrimming = TextTrimming.CharacterEllipsis;
+                var steer = V.Button(V.Box(V.T("Steer Now", 9.5, FontWeights.Medium, t.Accent), V.P(6, 2), t.A(0.10), 4), SteerNow);
+                steer.ToolTip = "Interrupt active task and execute this queued message immediately";
+                var clear = V.Button(V.Box(Sym.Icon("xmark", 9, t.Secondary, FontWeights.SemiBold), V.P(3), Brushes.Transparent, 3), () => { _queue.Clear(); RenderQueue(); });
+                clear.ToolTip = "Clear all queued messages";
+                var bar = V.H(8, Sym.Icon("list.bullet.clipboard", 11, orange), V.T(queue.Count + " message" + (queue.Count > 1 ? "s" : "") + " queued:", 10.5, FontWeights.SemiBold, orange), V.Shrink(first), V.Sp(), steer, clear);
+                _queueHost.Child = V.Box(bar, V.P(4, 0, 4, 6), null, 0);
             }
-            _queueHost.Child = V.Box(col, V.P(10, 6), Theme.B(Theme.WithAlpha(Color.FromRgb(255, 159, 10), 0.08)), 8, Theme.B(Theme.WithAlpha(Color.FromRgb(255, 159, 10), 0.25)), 1);
+            RenderTranscript();
+        }
+
+        /// <summary>Steer Now: take the first queued prompt, stop the current turn and run it right away.</summary>
+        void SteerNow()
+        {
+            var queue = _queue;
+            if (queue.Count == 0) return;
+            var next = queue[0];
+            queue.RemoveAt(0);
+            var run = ActiveRun;
+            if (run != null && run.Running) { run.SendAfterStop = next; Stop(run); }
+            else Start(next.Text, next.Files, null, next.OnReply);
+            RenderQueue();
+        }
+
+        /// <summary>Queued prompt in the transcript: orange bubble, "อยู่ในคิว", Send Now (stop and continue with the queue), cancel.</summary>
+        UIElement QueuedRow(Queued q)
+        {
+            var t = Theme.Current;
+            var item = q;
+            Color orange = Color.FromRgb(255, 159, 10);
+            double fs = Defaults.Num("agentFontSize", 16);
+            var col = V.VLead(6); col.Align = Cross.End;
+            if (q.Files.Count > 0)
+            {
+                var chips = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
+                foreach (var f in q.Files)
+                {
+                    var chip = V.Box(V.H(5, Sym.Icon(AgentRunner.IsImage(f) ? "photo" : FileTreeView.IconName(Path.GetFileName(f), false), 10.5, t.Secondary), V.T(Path.GetFileName(f), 10.5, FontWeights.Medium, t.P(0.85))), V.P(6, 2.5), t.P(0.05), 5, t.P(0.08), 0.5);
+                    chip.Margin = new Thickness(4, 0, 0, 4);
+                    chips.Children.Add(chip);
+                }
+                col.Children.Add(chips);
+            }
+            if (q.Text.Trim().Length > 0 || q.Files.Count == 0)
+            {
+                var text = V.Wrap(V.T(q.Text.Length > 500 ? q.Text.Substring(0, 500) + "…" : q.Text, fs, FontWeights.Normal, t.P(0.9)), TextAlignment.Left);
+                text.MaxHeight = Math.Ceiling(fs * 1.4) * 6;
+                text.TextTrimming = TextTrimming.CharacterEllipsis;
+                var bubble = V.Box(text, V.P(12), Theme.B(Theme.WithAlpha(orange, 0.14)), 14, Theme.B(Theme.WithAlpha(orange, 0.35)), 1);
+                bubble.MaxWidth = 620;
+                col.Children.Add(bubble);
+            }
+            var sendNow = V.Button(V.Box(V.T("ส่งทันที (Send Now)", 10, FontWeights.SemiBold, t.Accent), V.P(6, 2), t.A(0.12), 4), () =>
+            {
+                var run = ActiveRun;
+                if (run != null && run.Running) { run.ProcessQueueAfterStop = true; Stop(run); }
+            });
+            var cancel = V.Button(V.T("ยกเลิก", 10, FontWeights.Normal, t.Secondary), () => { _queue.Remove(item); RenderQueue(); });
+            col.Children.Add(V.H(8, V.H(4, Sym.Icon("clock.fill", 9, Theme.B(orange)), V.T("อยู่ในคิว (จะส่งต่ออัตโนมัติ)", 10, FontWeights.Medium, Theme.B(orange))), sendNow, cancel));
+            var outer = new Border { Child = col, Padding = new Thickness(88, 0, 0, 0), HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(12, 6, 12, 6) };
+            return outer;
+        }
+
+        // ── working card (liveTaskActivityBanner): current tool / phase, step count, Tasks, Logs, Stop ──
+        Border _workCard;
+        TextBlock _workActivity, _workSteps, _workLogs;
+        Border _workStepsBox;
+
+        void RenderWorking()
+        {
+            var run = ActiveRun;
+            var live = run != null && run.Running ? run.Live as LiveTurn : null;
+            if (live == null || (live.StepCount == 0 && !live.ToolRunning)) { _workingHost.Child = null; return; }
+            var t = Theme.Current;
+            if (_workCard == null)
+            {
+                _workActivity = V.Mono("", 11, FontWeights.Medium, t.P(0.9));
+                _workActivity.TextTrimming = TextTrimming.CharacterEllipsis;
+                _workSteps = V.Mono("", 9.5, FontWeights.SemiBold, t.Accent);
+                _workStepsBox = V.Box(_workSteps, V.P(6, 2), t.A(0.12), 8);
+                Func<UIElement, Action, string, Btn> chip = (content, act, tip) => { var b = V.Button(V.Box(content, V.P(6, 3), t.P(0.05), 4), act); b.ToolTip = tip; return b; };
+                var tasks = chip(V.H(4, Sym.Icon("list.bullet.clipboard", 9.5, t.Secondary), V.T("Tasks", 10, FontWeights.SemiBold, t.Secondary)), () => AgentStore.SelectTask(), "Show the task list");
+                _workLogs = V.Mono("0", 9, FontWeights.Bold, t.Secondary);
+                var logs = chip(V.H(3, Sym.Icon("terminal", 9, t.Secondary), _workLogs), () => AgentStore.SelectTaskTab(3), "Inspect low-level diagnostic logs & tool executions");
+                var stop = V.Button(V.Box(V.H(3, Sym.Icon("stop.fill", 8, t.Op(t.SysRed, 0.9), FontWeights.Bold), V.T("Stop", 9.5, FontWeights.SemiBold, t.Op(t.SysRed, 0.9))), V.P(7, 3), t.Op(t.SysRed, 0.12), 4), () => Stop());
+                stop.ToolTip = "Stop current agent run";
+                var row = V.H(8, new Spinner(11, t.Secondary), V.Shrink(_workActivity), _workStepsBox, V.Sp(4), tasks, logs, stop);
+                _workCard = V.Box(row, V.P(10, 6), t.IsDark ? Theme.B(Color.FromArgb(191, 40, 40, 44)) : Theme.B(Color.FromArgb(191, 246, 246, 248)), 8, t.P(0.08), 0.5);
+                _workCard.Margin = new Thickness(0, 0, 0, 2);
+            }
+            int steps = live.StepCount;
+            _workActivity.Text = live.Activity;
+            _workSteps.Text = steps + " step" + (steps == 1 ? "" : "s");
+            _workStepsBox.Visibility = steps > 0 ? Visibility.Visible : Visibility.Collapsed;
+            var s = AgentStore.Active;
+            _workLogs.Text = ((s != null ? s.Messages.Sum(m => m.Steps != null ? m.Steps.Count : 0) : 0) + steps).ToString();
+            if (_workingHost.Child != _workCard) { Detach(_workCard); _workingHost.Child = _workCard; }
+        }
+
+        /// <summary>The live turn published an update: follow it (throttled) when it is the chat on screen.</summary>
+        void OnLiveFlushed(LiveTurn live)
+        {
+            var run = ActiveRun;
+            if (run == null || run.Live != live) return;
+            _list.OnContentGrew();
+            RenderWorking();
         }
 
         void LocalReply(string user, string reply)
@@ -1407,10 +1524,16 @@ namespace MicroCode.Views
             var history = s.Messages.ToList();
             history.Add(new ChatMessage { Role = "user", Content = "Summarize our conversation so far into a compact brief that preserves every decision, file path, open task and important detail needed to continue the work. Use headings and bullets." });
             var sb = new StringBuilder();
-            _running = true; RenderSend();
-            AIClient.Stream(history, "You compress chat history for an AI coding agent.", d => { lock (sb) sb.Append(d); }, CancellationToken.None).ContinueWith(tk => Dispatcher.BeginInvoke(new Action(() =>
+            var run = ChatRuns.For(s.Id);
+            run.Cts = new CancellationTokenSource();
+            run.Workspace = _app.WorkspaceFolder;
+            var compactToken = run.Cts.Token;
+            ChatRuns.SetRunning(s.Id, true);
+            AIClient.Stream(history, "You compress chat history for an AI coding agent.", d => { lock (sb) sb.Append(d); }, compactToken).ContinueWith(tk => Dispatcher.BeginInvoke(new Action(() =>
             {
-                _running = false; RenderSend();
+                run.Cts = null;
+                ChatRuns.SetRunning(s.Id, false);
+                if (tk.IsCanceled || compactToken.IsCancellationRequested) return;
                 string summary; lock (sb) summary = sb.ToString().Trim();
                 if (tk.IsFaulted || summary.Length == 0) { LocalReply("/compact", "Could not compact: " + (tk.IsFaulted ? AIException.Describe(tk.Exception, AIConfig.Mode == "cloud") : "empty summary")); return; }
                 int n = s.Messages.Count;
@@ -1459,7 +1582,13 @@ namespace MicroCode.Views
 
         void Start(string text, List<string> files, bool? planOverride, Action<ChatMessage> onReply = null)
         {
-            var s = AgentStore.Active ?? AgentStore.NewChat(_app.WorkspaceFolder, false);
+            Start(AgentStore.Active ?? AgentStore.NewChat(_app.WorkspaceFolder, false), text, files, planOverride, onReply);
+        }
+
+        /// <summary>Runs a turn in <paramref name="s"/> (not necessarily the chat on screen): every chat has its own run state, so
+        /// several chats can work at once.</summary>
+        void Start(ChatSession s, string text, List<string> files, bool? planOverride, Action<ChatMessage> onReply)
+        {
             if (s.Messages.Count == 0) s.Name = text.Length > 0 ? (text.Length > 48 ? text.Substring(0, 48) + "…" : text) : Path.GetFileName(files.FirstOrDefault() ?? "Attachment");
             string ws = _app.WorkspaceFolder;
             // @mentions → file context + Strict Scope allow-list
@@ -1494,14 +1623,15 @@ namespace MicroCode.Views
             string system = SystemPrompt(ws, plan && tools, tools, text);
             var history = s.Messages.ToList();
 
-            _running = true;
-            RenderSend();
-            _cts = new CancellationTokenSource();
-            var token = _cts.Token;
+            var run = ChatRuns.For(s.Id);
+            run.Cts = new CancellationTokenSource();
+            var token = run.Cts.Token;
+            run.Started = DateTime.Now;
+            run.Workspace = ws;
             var live = new LiveTurn(this);
-            _live = live;
-            _transcript.Children.Add(live.Row);
-            _scroll.ScrollToEnd();
+            run.Live = live;
+            ChatRuns.SetRunning(s.Id, true); // → composer, working card, queue bar, transcript (live row), sidebar spinner
+            if (AgentStore.ActiveId == s.Id) _list.OnAppended(true);
             var cb = new AgentCallbacks
             {
                 OnText = live.AddText, OnThinking = live.AddThinking, OnActivity = live.SetActivity,
@@ -1509,7 +1639,7 @@ namespace MicroCode.Views
                 Approve = (step, args) =>
                 {
                     var tcs = new TaskCompletionSource<bool>();
-                    Dispatcher.BeginInvoke(new Action(() => ShowApproval(step, args, tcs)));
+                    Dispatcher.BeginInvoke(new Action(() => RequestApproval(run, step, args, tcs)));
                     return tcs.Task;
                 }
             };
@@ -1518,9 +1648,10 @@ namespace MicroCode.Views
             Task.Run(() => AgentRunner.Run(history, system, tools, readOnly, sid, cb, token), token).ContinueWith(task => Dispatcher.BeginInvoke(new Action(() =>
             {
                 live.Stop();
-                ClearApproval(false);
-                _running = false;
-                _live = null;
+                ClearApproval(run, false);
+                run.Live = null;
+                run.Cts = null;
+                run.Running = false; // ChatRuns.Notify below, once the reply is in the session
                 var reply = new ChatMessage { Role = "assistant", ThoughtSeconds = (DateTime.Now - started).TotalSeconds };
                 if (task.Status == TaskStatus.RanToCompletion)
                 {
@@ -1548,34 +1679,61 @@ namespace MicroCode.Views
                 s.Messages.Add(reply);
                 s.Updated = DateTime.Now;
                 AgentStore.Save();
-                RenderSend();
+                ChatRuns.Notify();
                 AgentStore.Notify();
                 if (onReply != null) { try { onReply(reply); } catch (Exception cbEx) { System.Diagnostics.Debug.WriteLine("agent reply observer: " + cbEx); } }
-                if (_sendAfterStop != null) { var q = _sendAfterStop; _sendAfterStop = null; Start(q.Text, q.Files, null, q.OnReply); }
-                else if (_queue.Count > 0 && task.Status == TaskStatus.RanToCompletion) { var q = _queue[0]; _queue.RemoveAt(0); RenderQueue(); Start(q.Text, q.Files, null, q.OnReply); }
-                else if (_queue.Count > 0)
+                bool continueQueue = task.Status == TaskStatus.RanToCompletion || run.ProcessQueueAfterStop;
+                run.ProcessQueueAfterStop = false;
+                if (run.SendAfterStop != null) { var q = run.SendAfterStop; run.SendAfterStop = null; Start(s, q.Text, q.Files, null, q.OnReply); }
+                else if (run.Queue.Count > 0 && continueQueue) { var q = run.Queue[0]; run.Queue.RemoveAt(0); RenderQueue(); Start(s, q.Text, q.Files, null, q.OnReply); }
+                else if (run.Queue.Count > 0)
                 {
                     // the run failed or was stopped, so the queue waits for the user; requests from teammates get an answer now
-                    foreach (var q in _queue.Where(x => x.OnReply != null).ToList()) { _queue.Remove(q); q.OnReply(new ChatMessage { Role = "assistant", Content = "", Error = "The agent's previous run did not finish, so this request was not started." }); }
+                    foreach (var q in run.Queue.Where(x => x.OnReply != null).ToList()) { run.Queue.Remove(q); q.OnReply(new ChatMessage { Role = "assistant", Content = "", Error = "The agent's previous run did not finish, so this request was not started." }); }
                     RenderQueue();
                 }
             })));
         }
 
-        void Stop()
+        void Stop() { Stop(ActiveRun); }
+
+        /// <summary>stopGeneration(forChatId:): cancels that chat's turn only; other chats keep running.</summary>
+        void Stop(ChatRunState run)
         {
-            if (_cts != null && !_cts.IsCancellationRequested) _cts.Cancel();
-            ClearApproval(false);
+            if (run == null) return;
+            if (run.Cts != null && !run.Cts.IsCancellationRequested) run.Cts.Cancel();
+            ClearApproval(run, false);
         }
 
         // ── inline tool approval (ToolApprovalView) ────────────────────────────
-        void ShowApproval(ToolStep step, Dictionary<string, object> args, TaskCompletionSource<bool> tcs)
+        void RequestApproval(ChatRunState run, ToolStep step, Dictionary<string, object> args, TaskCompletionSource<bool> tcs)
         {
-            if (_cts == null || _cts.IsCancellationRequested) { tcs.TrySetResult(false); return; }
+            if (run.Cts == null || run.Cts.IsCancellationRequested) { tcs.TrySetResult(false); return; }
+            run.PendingApproval = tcs;
+            run.PendingStep = step;
+            run.PendingArgs = args ?? new Dictionary<string, object>();
+            var live = run.Live as LiveTurn;
+            if (live != null) live.SetActivity("Waiting for your approval…");
+            ChatRuns.Notify(); // every agent surface shows the card
+        }
+
+        TaskCompletionSource<bool> _approvalShown;
+
+        /// <summary>Shows the approval card of the chat on screen (or of another chat that is waiting) and hides it once answered.</summary>
+        void RenderApproval()
+        {
+            var run = ApprovalRun;
+            if (run == null || run.PendingApproval == null) { _approvalShown = null; _approvalHost.Child = null; return; }
+            if (_approvalShown == run.PendingApproval && _approvalHost.Child != null) return;
+            _approvalShown = run.PendingApproval;
+            ShowApproval(run);
+        }
+
+        void ShowApproval(ChatRunState run)
+        {
+            var step = run.PendingStep;
+            var args = run.PendingArgs ?? new Dictionary<string, object>();
             var t = Theme.Current;
-            _pendingApproval = tcs;
-            _pendingApprovalToolName = step != null ? (step.Name ?? "tool") : "tool";
-            _pendingApprovalDescription = step != null ? AgentRunner.RequestText(step) : "";
             string risk = AgentRunner.Risk(step);
             Color rc = risk == "critical" ? Color.FromRgb(255, 69, 58) : risk == "dangerous" ? Color.FromRgb(255, 159, 10) : risk == "moderate" ? Color.FromRgb(255, 214, 10) : Color.FromRgb(48, 209, 88);
             var keys = args.Keys.OrderBy(k => k).ToList();
@@ -1619,7 +1777,16 @@ namespace MicroCode.Views
             _approvalHost.Focusable = true;
             _approvalHost.PreviewKeyDown -= ApprovalKeys;
             _approvalHost.PreviewKeyDown += ApprovalKeys;
-            if (_live != null) _live.SetActivity("Waiting for your approval…");
+            if (run.SessionId != AgentStore.ActiveId)
+            {
+                var other = AgentStore.Sessions.FirstOrDefault(x => x.Id == run.SessionId);
+                var note = V.T("In “" + (other != null ? other.Name : "another chat") + "”", 10, FontWeights.Medium, t.Secondary);
+                note.Margin = new Thickness(4, 0, 0, 3);
+                _approvalHost.Child = null;
+                var wrap = V.VLead(0, note, V.Self(card, Cross.Stretch));
+                wrap.Align = Cross.Stretch;
+                _approvalHost.Child = wrap;
+            }
             Dispatcher.BeginInvoke(new Action(() => _approvalHost.Focus()), DispatcherPriority.Input);
         }
 
@@ -1630,41 +1797,84 @@ namespace MicroCode.Views
             else if (e.Key == Key.Escape) { ResolveApproval(false); e.Handled = true; }
         }
 
-        void ResolveApproval(bool ok)
+        void ResolveApproval(bool ok) { var r = ApprovalRun; if (r != null) ResolveApproval(r, ok); }
+
+        void ResolveApproval(ChatRunState run, bool ok)
         {
-            var p = _pendingApproval;
-            _pendingApprovalToolName = "";
-            _pendingApprovalDescription = "";
-            _pendingApproval = null;
-            _approvalHost.Child = null;
+            var p = run.PendingApproval;
+            run.PendingApproval = null;
+            run.PendingStep = null;
+            run.PendingArgs = null;
             if (p != null) p.TrySetResult(ok);
-            _input.Focus();
+            ChatRuns.Notify();
+            if (_input != null && IsVisible) _input.Focus();
         }
 
-        void ClearApproval(bool ok) { if (_pendingApproval != null) ResolveApproval(ok); else _approvalHost.Child = null; }
+        void ClearApproval(ChatRunState run, bool ok) { if (run.PendingApproval != null) ResolveApproval(run, ok); }
 
         // ── transcript ─────────────────────────────────────────────────────────
+        /// <summary>Brings the virtualized transcript in line with the chat on screen: only appended, removed or changed rows are
+        /// rebuilt (the live turn and queued prompts are rows too), and autoscroll follows AgentChatStage's rules.</summary>
         void RenderTranscript()
         {
-            _transcript.Children.Clear();
             var s = AgentStore.Active;
             if (s == null || s.Messages.Count == 0)
             {
+                if (_shownChatId != null || _list.Count > 0) { _list.Reset(); _shownChatId = null; _shownCount = -1; _shownLastId = null; }
                 _bottomHost.Child = null;
-                _scroll.Visibility = Visibility.Collapsed;
+                _list.Visibility = Visibility.Collapsed;
                 _emptyHost.Child = EmptyState();
                 UpdatePlaceholder();
                 return;
             }
             _emptyHost.Child = null;
-            _scroll.Visibility = Visibility.Visible;
+            _list.Visibility = Visibility.Visible;
             if (_bottomHolder == null) _bottomHolder = new Border { MaxWidth = 880, Margin = new Thickness(28, 6, 28, 14) };
             if (_bottomHolder.Child != _composer) { Detach(_composer); _bottomHolder.Child = _composer; }
             if (_bottomHost.Child != _bottomHolder) _bottomHost.Child = _bottomHolder;
-            foreach (var m in s.Messages) _transcript.Children.Add(MessageRow(m));
-            if (_live != null && _live.Row.Parent == null) _transcript.Children.Add(_live.Row);
-            _scroll.ScrollToEnd();
+
+            bool switched = _shownChatId != s.Id;
+            if (switched) { _list.Reset(); _shownChatId = s.Id; _shownCount = -1; _shownLastId = null; _shownQueued = 0; _shownLive = null; }
+            var run = ChatRuns.Get(s.Id);
+            var live = run != null && run.Running ? run.Live as LiveTurn : null;
+            double fs = Defaults.Num("agentFontSize", 16);
+            string fsKey = fs.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var items = new List<TranscriptItem> { Spacer("__top", 20) };
+            int n = s.Messages.Count;
+            for (int i = 0; i < n; i++)
+            {
+                var m = s.Messages[i];
+                items.Add(new TranscriptItem { Key = "m:" + m.Id, Signature = MessageSignature(m, i == n - 1) + "|" + fsKey, Build = () => MessageRow(m) });
+            }
+            if (live != null) { var lv = live; items.Add(new TranscriptItem { Key = "live:" + lv.Id, Build = () => lv.Row }); }
+            int queued = run != null ? run.Queue.Count : 0;
+            if (run != null) foreach (var q in run.Queue) { var qq = q; items.Add(new TranscriptItem { Key = "q:" + qq.Id, Signature = fsKey, Build = () => QueuedRow(qq) }); }
+            items.Add(Spacer("__bottom", 20));
+            _list.Sync(items);
+
+            string lastId = s.Messages[n - 1].Id;
+            if (switched) _list.ScrollToBottom();
+            else if (queued > _shownQueued) { _list.Tracker.Reset(); _list.ScrollToBottom(); }
+            else if (n != _shownCount || lastId != _shownLastId)
+            {
+                bool userTurn = n > _shownCount && (s.Messages[n - 1].Role == "user" || (n >= 2 && s.Messages[n - 2].Role == "user" && live != null));
+                _list.OnAppended(userTurn);
+            }
+            else if (live != null && live.Id != _shownLive) _list.OnAppended(false);
+            _shownCount = n; _shownLastId = lastId; _shownQueued = queued; _shownLive = live != null ? live.Id : null;
             UpdatePlaceholder();
+        }
+
+        int _shownQueued;
+        string _shownLive;
+
+        static TranscriptItem Spacer(string key, double height) { return new TranscriptItem { Key = key, Build = () => new Border { Height = height } }; }
+
+        /// <summary>Everything a message row's look depends on that can change after it was added.</summary>
+        static string MessageSignature(ChatMessage m, bool isLast)
+        {
+            var steps = m.Steps ?? new List<ToolStep>();
+            return (m.Content ?? "").Length + "|" + (m.PlanState ?? "") + "|" + (m.PlanState == "pending" && isLast ? "L" : "") + "|" + (m.Error ?? "").Length + "|" + steps.Count + "|" + steps.Count(x => x.Reverted);
         }
 
         /// <summary>RichMessageRow: user bubble (right, max 620) / assistant cell content (left, max 880) + hover action toolbar.</summary>
@@ -1702,8 +1912,30 @@ namespace MicroCode.Views
                 }
                 if ((m.Content ?? "").Length > 0)
                 {
-                    var text = V.Wrap(V.T(m.Content, Defaults.Num("agentFontSize", 16), FontWeights.Normal, t.P(0.95)), TextAlignment.Left);
-                    var bubble = V.Box(text, V.P(14, 10), t.P(t.IsDark ? 0.095 : 0.065), 14, t.P(t.IsDark ? 0.14 : 0.10), 0.8);
+                    // userBubbleText: more than 14 lines or 750 characters collapse to a preview with a Show all / Collapse toggle
+                    bool isLong = UserTextCollapse.IsLong(m.Content);
+                    bool expanded = _expandedUser.Contains(m.Id);
+                    var text = V.Wrap(V.T(isLong && !expanded ? UserTextCollapse.Preview(m.Content) : m.Content, Defaults.Num("agentFontSize", 16), FontWeights.Normal, t.P(0.95)), TextAlignment.Left);
+                    UIElement bubbleBody = text;
+                    if (isLong)
+                    {
+                        var label = V.T(expanded ? UserTextCollapse.CollapseLabel : UserTextCollapse.ExpandLabel(m.Content), 11, FontWeights.SemiBold, t.Accent);
+                        var chev = Sym.Icon(expanded ? "chevron.up" : "chevron.down", 9.5, t.Accent, FontWeights.Bold);
+                        var toggle = V.Button(V.H(5, chev, label), null);
+                        toggle.Click += () =>
+                        {
+                            bool open = !_expandedUser.Contains(msg.Id);
+                            if (open) _expandedUser.Add(msg.Id); else _expandedUser.Remove(msg.Id);
+                            text.Text = open ? msg.Content : UserTextCollapse.Preview(msg.Content);
+                            label.Text = open ? UserTextCollapse.CollapseLabel : UserTextCollapse.ExpandLabel(msg.Content);
+                            chev.Glyph.Text = Sym.GlyphText(open ? "chevron.up" : "chevron.down");
+                        };
+                        var divider = new Border { Height = 1, Background = t.P(0.25), Opacity = 0.25 };
+                        var body = V.VLead(8, text, V.Self(divider, Cross.Stretch), toggle);
+                        body.Align = Cross.Stretch;
+                        bubbleBody = body;
+                    }
+                    var bubble = V.Box(bubbleBody, V.P(14, 10), t.P(t.IsDark ? 0.095 : 0.065), 14, t.P(t.IsDark ? 0.14 : 0.10), 0.8);
                     bubble.MaxWidth = 620;
                     inner.Children.Add(bubble);
                 }
@@ -1836,10 +2068,39 @@ namespace MicroCode.Views
                         if (_running) return;
                         if (reverted) AgentRunner.ReapplyFile(msg.Steps, path); else AgentRunner.RevertFile(msg.Steps, path);
                         AgentStore.Save(); AgentStore.Notify();
+                    },
+                    // P4 Review Hunks: keep the accepted hunks of this turn's change, put the rejected / undecided ones back
+                    (content, accepted, total) =>
+                    {
+                        if (_running) return false;
+                        string disk = null;
+                        try { disk = File.Exists(path) ? File.ReadAllText(path) : null; } catch { }
+                        if (!reverted && disk != null && disk != after) { _app.AppendConsole("⚠️ " + AgentRunner.DisplayPath(path) + " changed after the agent's edit; the hunk review was not applied.\n"); return false; }
+                        if (accepted == 0) { AgentRunner.RevertFile(msg.Steps, path); AgentStore.Save(); AgentStore.Notify(); return true; }
+                        if (reverted) AgentRunner.ReapplyFile(msg.Steps, path);
+                        bool ok = WriteReviewedFile(path, content);
+                        AgentStore.Save(); AgentStore.Notify();
+                        if (ok && accepted < total) _app.AppendConsole("✓ Applied " + accepted + " of " + total + " hunk(s) to " + AgentRunner.DisplayPath(path) + ".\n");
+                        return ok;
                     });
                 col.Children.Add(V.Self(card, Cross.Stretch));
             }
             return col;
+        }
+
+        /// <summary>Writes the hunk-reviewed content and refreshes an open editor tab of the file (like a checkpoint restore).</summary>
+        static bool WriteReviewedFile(string path, string content)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(path, content, new UTF8Encoding(false));
+                var open = AppState.Shared.OpenFiles.FirstOrDefault(o => string.Equals(o.Path, path, StringComparison.OrdinalIgnoreCase));
+                if (open != null) { open.Content = content.Replace("\r\n", "\n"); open.IsUnsaved = false; }
+                AppState.Shared.Notify("files"); AppState.Shared.RefreshFileTree();
+                return true;
+            }
+            catch (Exception ex) { AppState.Shared.AppendConsole("⚠️ Could not write " + path + ": " + ex.Message + "\n"); return false; }
         }
 
         void AddText(Stack col, string text)
@@ -2058,9 +2319,12 @@ namespace MicroCode.Views
         /// <summary>NativeCodeBlockView: header (language badge, line count, Editor / Copy), code on the editor canvas.</summary>
         static UIElement CodeBlock(string code, string lang) { return MarkdownView.CodeCard(code, lang, 13); }
 
-        /// <summary>The in-flight assistant turn: streamed text segments and tool rows in order, thinking, activity line (liveTaskActivityBanner).</summary>
-        class LiveTurn
+        /// <summary>The in-flight assistant turn: streamed text segments and tool rows in order, thinking, activity line. Updates are
+        /// coalesced by StreamThrottle (one UI publish per 95–210 ms, trailing timer) instead of a fixed 50 ms poll; the only other
+        /// timer is the 1 Hz "Thinking… Ns" counter while the model reasons.</summary>
+        internal class LiveTurn
         {
+            public readonly string Id = Guid.NewGuid().ToString("N");
             readonly AgentView _v;
             public readonly Border Row;
             readonly Stack _items;
@@ -2069,7 +2333,8 @@ namespace MicroCode.Views
             readonly TextBlock _thinkHead, _thinkBody;
             readonly Border _thinkBox;
             readonly Stack _thinkWrap;
-            readonly DispatcherTimer _timer;
+            readonly DispatcherTimer _flushTimer, _thinkTimer;
+            readonly Dispatcher _disp;
             readonly DateTime _started = DateTime.Now;
             readonly object _lock = new object();
             readonly List<object> _model = new List<object>(); // StringBuilder | ToolStep
@@ -2078,9 +2343,14 @@ namespace MicroCode.Views
             readonly HashSet<ToolStep> _done = new HashSet<ToolStep>();
             readonly Dictionary<StringBuilder, int> _rendered = new Dictionary<StringBuilder, int>();
             string _activityText = "Thinking…";
-            bool _dirty = true;
+            bool _dirty = true, _scheduled, _stopped, _toolRunning;
+            int _utf8, _steps;
+            DateTime _lastFlush = DateTime.MinValue;
             DateTime? _thinkEnded;
-            DateTime _lastTick = DateTime.Now;
+
+            public int StepCount { get { lock (_lock) return _steps; } }
+            public bool ToolRunning { get { lock (_lock) return _toolRunning; } }
+            public string Activity { get { lock (_lock) return _activityText; } }
 
             public LiveTurn(AgentView v)
             {
@@ -2103,14 +2373,32 @@ namespace MicroCode.Views
                 var col = V.VLead(10, V.Self(_thinkWrap, Cross.Stretch), V.Self(_items, Cross.Stretch), V.H(8, _dots, V.Shrink(_activity)));
                 col.Align = Cross.Stretch;
                 Row = new Border { Child = col, MaxWidth = 880, Margin = new Thickness(12, 8, 12, 8) };
-                _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
-                _timer.Tick += delegate
+                _disp = v.Dispatcher;
+                _flushTimer = new DispatcherTimer(DispatcherPriority.Background, _disp);
+                _flushTimer.Tick += delegate { _flushTimer.Stop(); Flush(); };
+                // keep the "Thinking… Ns" counter moving while the model reasons (started / stopped by Flush)
+                _thinkTimer = new DispatcherTimer(DispatcherPriority.Background, _disp) { Interval = TimeSpan.FromSeconds(1) };
+                _thinkTimer.Tick += delegate { lock (_lock) _dirty = true; Flush(); };
+                Request();
+            }
+
+            /// <summary>pushStreamingToken: publish now when the last publish is older than the adaptive interval, otherwise arm one
+            /// trailing timer that publishes the latest state.</summary>
+            void Request()
+            {
+                bool now; TimeSpan interval;
+                lock (_lock)
                 {
-                    // keep the "Thinking… Ns" counter moving while the model reasons
-                    lock (_lock) if (_thinking.Length > 0 && _thinkEnded == null && (DateTime.Now - _lastTick).TotalSeconds >= 1) { _dirty = true; _lastTick = DateTime.Now; }
-                    Flush();
-                };
-                _timer.Start();
+                    if (_scheduled || _stopped) return;
+                    _scheduled = true;
+                    interval = StreamThrottle.Interval(_utf8);
+                    now = StreamThrottle.FlushNow(DateTime.Now, _lastFlush, _utf8);
+                }
+                _disp.BeginInvoke(new Action(() =>
+                {
+                    if (now) Flush();
+                    else { _flushTimer.Interval = interval; _flushTimer.Start(); }
+                }), DispatcherPriority.Background);
             }
 
             // background-thread callbacks
@@ -2121,13 +2409,15 @@ namespace MicroCode.Views
                     var last = _model.Count > 0 ? _model[_model.Count - 1] as StringBuilder : null;
                     if (last == null) { last = new StringBuilder(); _model.Add(last); }
                     last.Append(d);
+                    _utf8 += Encoding.UTF8.GetByteCount(d ?? "");
                     _dirty = true;
                 }
+                Request();
             }
-            public void AddThinking(string d) { lock (_lock) { _thinking.Append(d); _dirty = true; } }
-            public void SetActivity(string a) { lock (_lock) { _activityText = a; _dirty = true; } }
-            public void StepStarted(ToolStep s) { lock (_lock) { if (!_model.Contains(s)) _model.Add(s); _dirty = true; } }
-            public void StepDone(ToolStep s) { lock (_lock) { if (!_model.Contains(s)) _model.Add(s); _dirty = true; } }
+            public void AddThinking(string d) { lock (_lock) { _thinking.Append(d); _dirty = true; } Request(); }
+            public void SetActivity(string a) { lock (_lock) { _activityText = a; _dirty = true; } Request(); }
+            public void StepStarted(ToolStep s) { lock (_lock) { if (!_model.Contains(s)) _model.Add(s); _toolRunning = true; _dirty = true; } Request(); }
+            public void StepDone(ToolStep s) { lock (_lock) { if (!_model.Contains(s)) _model.Add(s); _steps++; _toolRunning = false; _dirty = true; } Request(); }
 
             public string AllText() { lock (_lock) return string.Join("\n\n", _model.OfType<StringBuilder>().Select(b => b.ToString().Trim()).Where(x => x.Length > 0)); }
             public List<ToolStep> Steps()
@@ -2146,15 +2436,22 @@ namespace MicroCode.Views
             }
             public string Thinking() { lock (_lock) return _thinking.ToString(); }
 
-            public void Stop() { _timer.Stop(); _dots.Stop(); Flush(); }
+            public void Stop()
+            {
+                lock (_lock) _stopped = true;
+                _flushTimer.Stop(); _thinkTimer.Stop(); _dots.Stop();
+                Flush();
+            }
 
             void Flush()
             {
                 List<object> snapshot; string think, activity;
                 lock (_lock)
                 {
+                    _scheduled = false;
                     if (!_dirty) return;
                     _dirty = false;
+                    _lastFlush = DateTime.Now;
                     snapshot = _model.ToList();
                     think = _thinking.ToString();
                     activity = _activityText;
@@ -2168,6 +2465,10 @@ namespace MicroCode.Views
                     int secs = (int)Math.Round(((_thinkEnded ?? DateTime.Now) - _started).TotalSeconds);
                     _thinkHead.Text = _thinkEnded != null ? "Thought for " + Math.Max(1, secs) + "s" : "Thinking… " + secs + "s";
                     _thinkBody.Text = think.Length > 6000 ? "…" + think.Substring(think.Length - 6000) : think;
+                    bool stillThinking = _thinkEnded == null;
+                    lock (_lock) stillThinking = stillThinking && !_stopped;
+                    if (stillThinking && !_thinkTimer.IsEnabled) _thinkTimer.Start();
+                    else if (!stillThinking && _thinkTimer.IsEnabled) _thinkTimer.Stop();
                 }
                 for (int i = 0; i < snapshot.Count; i++)
                 {
@@ -2206,7 +2507,7 @@ namespace MicroCode.Views
                         Replace(el, fresh, st);
                     }
                 }
-                _v._scroll.ScrollToEnd();
+                _v.OnLiveFlushed(this);
             }
 
             void Replace(UIElement old, UIElement fresh, object key)
@@ -2262,11 +2563,19 @@ namespace MicroCode.Views
         }
     }
 
-    /// <summary>AIStreamingThreeDotsView: three accent dots in a travelling sine wave.</summary>
+    /// <summary>AIStreamingThreeDotsView: three accent dots in a travelling sine wave (dot i follows phase t·4.6 − i·0.72). The wave
+    /// is one period of key frames per property on WPF animation clocks — opacity and render transforms only, so it never
+    /// re-measures the transcript (the macOS version moved to Core Animation for the same reason).</summary>
     public class ThreeDots : StackPanel
     {
+        const double AngularSpeed = 4.6, PhaseStep = 0.72;
+        const int KeyframesPerPeriod = 48;
+        static AnimationTimeline[,] _waves;
         readonly System.Windows.Shapes.Ellipse[] _d = new System.Windows.Shapes.Ellipse[3];
-        readonly DispatcherTimer _timer;
+        readonly ScaleTransform[] _scale = new ScaleTransform[3];
+        readonly TranslateTransform[] _lift = new TranslateTransform[3];
+        bool _stopped;
+
         public ThreeDots()
         {
             Orientation = Orientation.Horizontal;
@@ -2274,29 +2583,60 @@ namespace MicroCode.Views
             var t = Theme.Current;
             for (int i = 0; i < 3; i++)
             {
-                _d[i] = new System.Windows.Shapes.Ellipse { Width = 6, Height = 6, Fill = t.Accent, Margin = new Thickness(i == 0 ? 0 : 5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, RenderTransformOrigin = new Point(0.5, 0.5) };
+                _scale[i] = new ScaleTransform(1, 1);
+                _lift[i] = new TranslateTransform(0, 0);
+                var tg = new TransformGroup();
+                tg.Children.Add(_scale[i]);
+                tg.Children.Add(_lift[i]);
+                _d[i] = new System.Windows.Shapes.Ellipse { Width = 6, Height = 6, Fill = t.Accent, Margin = new Thickness(i == 0 ? 0 : 5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = tg };
                 Children.Add(_d[i]);
             }
-            var start = DateTime.Now;
-            _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
-            _timer.Tick += delegate
-            {
-                double tt = (DateTime.Now - start).TotalSeconds;
-                for (int i = 0; i < 3; i++)
-                {
-                    double phase = tt * 4.6 - i * 0.72;
-                    double wave = (Math.Sin(phase) + 1) * 0.5;
-                    double sc = 0.72 + 0.36 * wave;
-                    _d[i].Opacity = 0.25 + 0.75 * wave;
-                    var tg = new TransformGroup();
-                    tg.Children.Add(new ScaleTransform(sc, sc));
-                    tg.Children.Add(new TranslateTransform(0, -2.2 * Math.Max(0, Math.Sin(phase))));
-                    _d[i].RenderTransform = tg;
-                }
-            };
-            _timer.Start();
-            Unloaded += delegate { _timer.Stop(); };
+            Loaded += delegate { Animate(true); };
+            Unloaded += delegate { Animate(false); };
         }
-        public void Stop() { _timer.Stop(); }
+
+        /// <summary>AIStreamingThreeDotsWave.sample: kind 0 = opacity, 1 = scale, 2 = vertical offset (up is negative).</summary>
+        static double Sample(double phase, int kind)
+        {
+            double s = Math.Sin(phase), wave = (s + 1.0) * 0.5;
+            return kind == 0 ? 0.25 + 0.75 * wave : kind == 1 ? 0.72 + 0.36 * wave : -2.2 * Math.Max(0.0, s);
+        }
+
+        static AnimationTimeline Wave(int dot, int kind)
+        {
+            if (_waves == null)
+            {
+                var all = new AnimationTimeline[3, 3];
+                double period = 2.0 * Math.PI / AngularSpeed;
+                for (int d = 0; d < 3; d++)
+                    for (int k = 0; k < 3; k++)
+                    {
+                        var a = new DoubleAnimationUsingKeyFrames { Duration = new Duration(TimeSpan.FromSeconds(period)), RepeatBehavior = RepeatBehavior.Forever };
+                        for (int f = 0; f <= KeyframesPerPeriod; f++)
+                        {
+                            double phase = 2.0 * Math.PI * f / KeyframesPerPeriod - PhaseStep * d;
+                            a.KeyFrames.Add(new LinearDoubleKeyFrame(Sample(phase, k), KeyTime.FromTimeSpan(TimeSpan.FromSeconds(period * f / KeyframesPerPeriod))));
+                        }
+                        a.Freeze();
+                        all[d, k] = a;
+                    }
+                _waves = all;
+            }
+            return _waves[dot, kind];
+        }
+
+        void Animate(bool on)
+        {
+            on = on && !_stopped;
+            for (int i = 0; i < 3; i++)
+            {
+                _d[i].BeginAnimation(UIElement.OpacityProperty, on ? Wave(i, 0) : null);
+                _scale[i].BeginAnimation(ScaleTransform.ScaleXProperty, on ? Wave(i, 1) : null);
+                _scale[i].BeginAnimation(ScaleTransform.ScaleYProperty, on ? Wave(i, 1) : null);
+                _lift[i].BeginAnimation(TranslateTransform.YProperty, on ? Wave(i, 2) : null);
+            }
+        }
+
+        public void Stop() { _stopped = true; Animate(false); }
     }
 }
