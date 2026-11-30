@@ -53,6 +53,7 @@ namespace MicroCode.Views
         void OnChanged(string what)
         {
             if (what == "workspace" || what == "tree" || what == "theme") Render();
+            if (what == "sidebar:git") { _tab = Tab.SourceControl; Render(); }
             if (what == "files" && _app.CurrentFile != null) _tree.SelectPath(_app.CurrentFile.Path);
         }
 

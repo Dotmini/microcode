@@ -1,0 +1,176 @@
+// Self-checking tests for the window shell and the new screens' non-UI logic: keymap parsing / merging / conflicts,
+// Runtime Manager version parsing (no "vv22" double v) and folder expansion, New File rules, commit-message quoting,
+// sub-agent monitor helpers and inference-model discovery parsers. Strict C# 5.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Windows.Input;
+using MicroCode.Core;
+using MicroCode.Views;
+
+static class ShellTests
+{
+    static int _pass, _fail;
+
+    static void Check(bool ok, string name)
+    {
+        Console.WriteLine((ok ? "PASS  " : "FAIL  ") + name);
+        if (ok) _pass++; else _fail++;
+    }
+
+    [STAThread]
+    static int Main()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "mc-shell-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        Directory.CreateDirectory(root);
+        Defaults.UseDir(Path.Combine(root, "appdata"));
+        try
+        {
+            TestKeymap(root);
+            TestRuntimeVersions(root);
+            TestNewFile(root);
+            TestCommitQuote();
+            TestSubAgents(root);
+            TestInference();
+        }
+        catch (Exception ex) { Check(false, "Unhandled exception: " + ex); }
+        finally { try { Directory.Delete(root, true); } catch { } }
+        Console.WriteLine();
+        Console.WriteLine(_pass + " passed, " + _fail + " failed");
+        return _fail == 0 ? 0 : 1;
+    }
+
+    static void TestKeymap(string root)
+    {
+        KeyChord c;
+        Check(Keymap.TryParse("Ctrl+Shift+B", out c) && c.Key == Key.B && c.Mods == (ModifierKeys.Control | ModifierKeys.Shift), "Keymap.TryParse Ctrl+Shift+B");
+        Check(Keymap.TryParse("Ctrl+Alt+0", out c) && c.Key == Key.D0 && c.Mods == (ModifierKeys.Control | ModifierKeys.Alt), "Keymap.TryParse Ctrl+Alt+0 → D0");
+        Check(Keymap.TryParse("Ctrl++", out c) && c.Key == Key.OemPlus && c.Mods == ModifierKeys.Control, "Keymap.TryParse Ctrl++ is the plus key");
+        Check(Keymap.TryParse("Shift+F5", out c) && c.Key == Key.F5, "Keymap.TryParse Shift+F5");
+        Check(Keymap.TryParse("ctrl+.", out c) && c.Key == Key.OemPeriod, "Keymap.TryParse is case-insensitive and maps '.'");
+        Check(Keymap.TryParse("Ctrl+PgDn", out c) && c.Key == Key.PageDown, "Keymap.TryParse PgDn alias");
+        Check(!Keymap.TryParse("Hyper+K", out c) && !Keymap.TryParse("", out c) && !Keymap.TryParse("Ctrl+Nope", out c), "Keymap.TryParse rejects unknown modifiers / keys / empty");
+        Keymap.TryParse("Ctrl+Alt+R", out c);
+        Check(Keymap.Format(c) == "Ctrl+Alt+R", "Keymap.Format round-trips Ctrl+Alt+R");
+        Keymap.TryParse("Ctrl+]", out c);
+        Check(Keymap.Format(c) == "Ctrl+]", "Keymap.Format prints bracket keys");
+
+        var defaults = Keymap.DefaultBindings();
+        Check(Keymap.Conflicts(defaults).Count == 0, "Default keymap has no conflicting chords (" + string.Join("; ", Keymap.Conflicts(defaults)) + ")");
+        Func<string, string> first = id => defaults[id].Count > 0 ? Keymap.Format(defaults[id][0]) : "";
+        Check(first("ai.refactor") == "Ctrl+Alt+R" && first("git.refresh") == "Ctrl+Alt+F5", "Ctrl+Alt+R clash resolved: Refactor keeps it, Git refresh is Ctrl+Alt+F5");
+        bool modesOk = true;
+        string[] modes = { "mode.welcome", "mode.code", "mode.agent", "mode.notebook", "mode.playground", "mode.science", "mode.browser", "mode.remote", "mode.embedded", "mode.api" };
+        for (int i = 0; i < modes.Length; i++) if (first(modes[i]) != "Ctrl+Alt+" + i) modesOk = false;
+        Check(modesOk, "Mode shortcuts are Ctrl+Alt+0…9 (README §1.9)");
+        Check(first("git.pull") == "Ctrl+Alt+L" && first("view.deviceDock") == "Ctrl+Alt+P", "Pull vs Device Dock collision resolved (Ctrl+Alt+L / Ctrl+Alt+P)");
+        Check(defaults["tab.next"].Count == 3, "Next Tab has Ctrl+Tab, Ctrl+PageDown and Ctrl+] (README §1.9)");
+
+        var errors = new List<string>();
+        var merged = Keymap.Merge("{ \"version\": 1, \"bindings\": { \"code.run\": \"F5\", \"git.pull\": \"\", \"tab.next\": [\"Ctrl+Tab\"], \"nope.cmd\": \"Ctrl+Q\", \"code.build\": \"Ctrl+Bogus\" } }", errors);
+        Check(Keymap.Format(merged["code.run"][0]) == "F5" && merged["code.run"].Count == 1, "Keymap.Merge overrides a chord");
+        Check(merged["git.pull"].Count == 0, "Keymap.Merge: empty string unbinds");
+        Check(merged["tab.next"].Count == 1, "Keymap.Merge: array replaces the defaults");
+        Check(errors.Any(e => e.Contains("nope.cmd")) && errors.Any(e => e.Contains("Ctrl+Bogus")), "Keymap.Merge reports unknown commands and bad chords");
+        Check(merged["code.build"].Count == 0 && merged["file.save"].Count == 1, "Keymap.Merge keeps other defaults");
+        var bad = new List<string>();
+        var fallback = Keymap.Merge("{ not json", bad);
+        Check(bad.Count == 1 && fallback["code.run"].Count == 1, "Keymap.Merge falls back to defaults on invalid JSON");
+        var flat = Keymap.Merge("{ \"code.run\": \"Ctrl+F5\" }", null);
+        Check(Keymap.Format(flat["code.run"][0]) == "Ctrl+F5", "Keymap.Merge accepts a flat object without \"bindings\"");
+        var dup = Keymap.Merge("{ \"bindings\": { \"code.run\": \"Ctrl+B\" } }", null);
+        Check(Keymap.Conflicts(dup).Any(x => x.StartsWith("Ctrl+B") && x.Contains("code.run") && x.Contains("view.sidebar")), "Keymap.Conflicts finds a user-made clash");
+
+        string text = Keymap.FileText(defaults);
+        var re = Keymap.Merge(text, errors = new List<string>());
+        bool same = errors.Count == 0 && defaults.All(kv => re[kv.Key].Count == kv.Value.Count && re[kv.Key].Zip(kv.Value, (a, b) => a.SameAs(b)).All(x => x));
+        Check(same, "Keymap.FileText round-trips through Merge");
+        string path = Keymap.EnsureFile();
+        Check(File.Exists(path) && path.StartsWith(Defaults.Dir), "Keymap.EnsureFile writes keymap.json into the data folder");
+        File.WriteAllText(path, "{ \"bindings\": { \"code.run\": \"Ctrl+F9\" } }");
+        Keymap.Load();
+        Check(Keymap.Display("code.run") == "Ctrl+F9" && Keymap.Display("git.commit") == null, "Keymap.Load applies the user's file; unbound commands display null");
+        File.Delete(path);
+        Keymap.Load();
+        Check(Keymap.Display("code.run") == "Ctrl+R", "Keymap.Load returns to defaults without a file");
+    }
+
+    static void TestRuntimeVersions(string root)
+    {
+        Check(RuntimeManagerService.ParseVersion("v22.23.2\n") == "22.23.2", "ParseVersion strips node's leading v");
+        Check(RuntimeManagerService.DisplayVersion(RuntimeManagerService.ParseVersion("v22.23.2")) == "v22.23.2", "Node.js shows v22.23.2, not vv22.23.2");
+        Check(RuntimeManagerService.DisplayVersion("v22.23.2") == "v22.23.2" && RuntimeManagerService.DisplayVersion("vv1.2") == "v1.2", "DisplayVersion never doubles the v");
+        Check(RuntimeManagerService.ParseVersion("Python 3.12.7") == "3.12.7", "ParseVersion Python");
+        Check(RuntimeManagerService.ParseVersion("go version go1.23.4 windows/amd64") == "1.23.4", "ParseVersion Go");
+        Check(RuntimeManagerService.ParseVersion("openjdk version \"21.0.5\" 2024-10-15\nOpenJDK Runtime Environment Temurin-21.0.5+11") == "21.0.5", "ParseVersion Java (-version on stderr)");
+        Check(RuntimeManagerService.ParseVersion("rustc 1.83.0 (90b35a623 2024-11-26)") == "1.83.0", "ParseVersion rustc");
+        Check(RuntimeManagerService.ParseVersion("gcc.exe (Rev2, Built by MSYS2 project) 14.2.0") == "14.2.0", "ParseVersion MSYS2 gcc");
+        Check(RuntimeManagerService.ParseVersion("info: kotlinc-jvm 2.1.0 (JRE 21.0.5+11-LTS)") == "2.1.0", "ParseVersion kotlinc");
+        Check(RuntimeManagerService.ParseVersion("\r\n8.0.404\r\n") == "8.0.404", "ParseVersion dotnet");
+        Check(RuntimeManagerService.ParseVersion("Lua 5.4.6  Copyright (C) 1994-2023 Lua.org, PUC-Rio") == "5.4.6", "ParseVersion Lua");
+        Check(RuntimeManagerService.ParseVersion("no version here") == null && RuntimeManagerService.ParseVersion(null) == null, "ParseVersion returns null without a version");
+        Check(RuntimeManagerService.Specs.Count == 17 && RuntimeManagerService.Specs.Any(s => s.Name == ".NET") && RuntimeManagerService.Specs.Count(s => s.CorePack) == 7, "Runtime list mirrors the Mac (17 runtimes, 7 in the Core Pack)");
+
+        string pyRoot = Path.Combine(root, "Programs", "Python");
+        Directory.CreateDirectory(Path.Combine(pyRoot, "Python311"));
+        Directory.CreateDirectory(Path.Combine(pyRoot, "Python312", "Scripts"));
+        var dirs = RuntimeManagerService.ExpandFolders(new[] { Path.Combine(pyRoot, "Python3*"), Path.Combine(pyRoot, "Python3*", "Scripts"), Path.Combine(root, "missing") });
+        Check(dirs.Count == 3 && dirs[0].EndsWith("Python312") && dirs[2].EndsWith("Scripts"), "ExpandFolders resolves '*' newest-first and skips missing folders");
+    }
+
+    static void TestNewFile(string root)
+    {
+        Check(NewFileCatalog.FileName("", "python", "py", false) == "Untitled.py", "New file: empty name → Untitled.ext");
+        Check(NewFileCatalog.FileName("main", "python", "py", false) == "main.py", "New file: appends the extension");
+        Check(NewFileCatalog.FileName("main.PY", "python", "py", false) == "main.PY", "New file: keeps a matching extension");
+        Check(NewFileCatalog.FileName("notes.txt", "python", "py", false) == "notes.txt", "New file: keeps a typed different extension");
+        Check(NewFileCatalog.FileName("Init", "roblox-local", "client.luau", false) == "Init.client.luau", "New file: Roblox scripts get the compound extension");
+        Check(NewFileCatalog.FileName("lib.v2", "custom_foo", "foo", true) == "lib.v2.foo", "New file: custom extension is always appended");
+        File.WriteAllText(Path.Combine(root, "a.py"), "");
+        File.WriteAllText(Path.Combine(root, "a 1.py"), "");
+        Check(NewFileCatalog.Unique(root, "a.py") == "a 2.py" && NewFileCatalog.Unique(root, "b.py") == "b.py", "New file: collisions become 'name N.ext'");
+        var d = NewFileCatalog.Detect(new[] { "package.json", "tsconfig.json", "src" }, null);
+        Check(d.Label == "TypeScript" && d.Language == "tsx" && d.QuickFolders.SequenceEqual(new[] { "src" }), "New file: detects a TypeScript workspace");
+        d = NewFileCatalog.Detect(new[] { "Cargo.toml", "src", "tests" }, null);
+        Check(d.Label == "Rust" && d.Recommended[0] == "rust" && d.QuickFolders.Count == 2, "New file: detects a Rust workspace");
+        d = NewFileCatalog.Detect(new[] { "default.project.json", "ReplicatedStorage", "StarterPlayer" }, @"C:\game\ReplicatedStorage\Mod.luau");
+        Check(d.Label == "Roblox · Luau" && d.Language == "roblox-module" && d.Subfolder == "ReplicatedStorage", "New file: Roblox workspace follows the current file's folder");
+        d = NewFileCatalog.Detect(new[] { "App.sln" }, null);
+        Check(d.Language == "csharp", "New file: detects a .NET solution");
+        Check(NewFileCatalog.Detect(new[] { "readme.txt" }, null).Label == null, "New file: no detection for an unknown folder");
+        Check(NewFileCatalog.Template("python", "Python").Contains("def main()") && NewFileCatalog.Template("zig", "Zig") == "// New Zig file", "New file: templates match the Mac's");
+        Check(NewFileCatalog.Languages.Select(l => l.Id).Distinct().Count() == NewFileCatalog.Languages.Count, "New file: language ids are unique");
+        Check(NewFileCatalog.Languages.All(l => NewFileCatalog.Categories.Contains(l.Category)), "New file: every language has a known category");
+    }
+
+    static void TestCommitQuote()
+    {
+        Check(CommitSheet.GitQuote("fix: x") == "\"fix: x\"", "GitQuote plain");
+        Check(CommitSheet.GitQuote("say \"hi\"") == "\"say \\\"hi\\\"\"", "GitQuote escapes quotes");
+        Check(CommitSheet.GitQuote(@"path\") == "\"path\\\\\"", "GitQuote doubles a trailing backslash");
+        Check(CommitSheet.GitQuote("a\nb") == "\"a b\"", "GitQuote flattens newlines");
+    }
+
+    static void TestSubAgents(string root)
+    {
+        string ws = Path.Combine(root, "subagent-ws");
+        Directory.CreateDirectory(ws);
+        var t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        Check(SubAgentSources.Elapsed(t0, t0.AddSeconds(42), DateTime.UtcNow) == "42s" && SubAgentSources.Elapsed(t0, t0.AddSeconds(187), DateTime.UtcNow) == "3m 7s", "SubAgent elapsed formatting (SubAgentDetailSheet)");
+        Check(SubAgentSources.DisplayState("killed") == "Terminated" && SubAgentSources.DisplayState("running") == "Running", "SubAgent state names");
+        var inst = SubAgentHarness.InvokeSubagent("research", "Explorer", "List the files", "inherit", ws);
+        SubAgentHarness.WaitSubagent(inst.Id, 10000);
+        var snap = new HarnessSubAgentSource().List().FirstOrDefault(s => s.Id == inst.Id);
+        Check(snap != null && snap.Role == "Explorer" && snap.Prompt == "List the files" && snap.State == "completed" && snap.Report != null && snap.FinishedAt.HasValue, "HarnessSubAgentSource adapts SubAgentHarness instances");
+    }
+
+    static void TestInference()
+    {
+        Check(InferenceEngineDiscovery.TomlModel("# c\nmodel = \"gpt-5-codex\"\n[profiles.x]\nmodel = \"other\"") == "gpt-5-codex", "Codex config.toml model");
+        Check(InferenceEngineDiscovery.JsonModel("{\"model\":\"claude-opus-4\"}", "model") == "claude-opus-4" && InferenceEngineDiscovery.JsonModel("{\"model\":{\"name\":\"gemini-2.5-pro\"}}", "model") == "gemini-2.5-pro", "JSON settings model");
+        var models = InferenceEngineDiscovery.ParseModelList("Available models:\n- gemini-3-pro (default)\n2. claude-sonnet-4.5\n\nfoo\n");
+        Check(models.SequenceEqual(new[] { "gemini-3-pro", "claude-sonnet-4.5" }), "CLI model list parsing");
+        Check(AgentConnectionCatalog.All.Count == 11 && AgentConnectionCatalog.Find("claude").Title == "Claude Code", "Agent connection catalog (11 CLI agents)");
+    }
+}

@@ -182,7 +182,8 @@ namespace MicroCode.Views
             root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
             root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             // NativePaneResizeSplitter on the leading edge: drag to resize, double-click to reset, drag under 120pt to hide
-            var grip = new Border { Background = Brushes.Transparent, Cursor = Cursors.SizeWE, Child = new Border { Width = 1, Background = t.Separator, HorizontalAlignment = HorizontalAlignment.Left } };
+            var grip = new Border { Background = Brushes.Transparent, Cursor = Cursors.SizeWE };
+            PaneSplitter.Decorate(grip, HorizontalAlignment.Left, t.Separator);
             double startX = 0, startW = 0;
             grip.MouseLeftButtonDown += (s, e) =>
             {
@@ -193,13 +194,14 @@ namespace MicroCode.Views
             {
                 if (!grip.IsMouseCaptured) return;
                 double w = startW - (e.GetPosition(Application.Current.MainWindow).X - startX);
-                Width = Math.Max(120, Math.Min(MaxPaneWidth(), w));
+                Width = Math.Max(100, Math.Min(MaxPaneWidth(), w));
             };
             grip.MouseLeftButtonUp += (s, e) =>
             {
                 if (!grip.IsMouseCaptured) return;
                 grip.ReleaseMouseCapture();
-                if (ActualWidth < 200) { _app.AgenticContextVisible = false; _app.Notify("inspector"); return; }
+                // README §1.1: the inspector collapses when dragged below 120 pt; otherwise it snaps back into 220…cap
+                if (ActualWidth < 120) { _app.AgenticContextVisible = false; _app.Notify("inspector"); return; }
                 PreviewDock.Width = Clamp(ActualWidth); Width = PreviewDock.Width;
             };
             root.Children.Add(grip);
@@ -252,7 +254,7 @@ namespace MicroCode.Views
             // before the window has been laid out (ActualWidth 0) only the pane's own cap applies
             var win = Application.Current != null ? Application.Current.MainWindow : null;
             double w = win != null && win.ActualWidth > 0 ? win.ActualWidth : 0;
-            double cap = PreviewDock.Tab == "preview" ? 760 : 640;
+            double cap = PreviewDock.Tab == "preview" ? 760 : (_app.SidebarVisible ? 640 : 880);
             if (w <= 0) return cap;
             return Math.Max(260, Math.Min(cap, w - (_app.SidebarVisible ? _app.SidebarWidth : 0) - 380));
         }

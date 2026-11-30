@@ -61,6 +61,50 @@ namespace MicroCode.Core
             try { DwmSetWindowAttribute(hwnd, 34, ref border, 4); } catch { }   // DWMWA_BORDER_COLOR
         }
 
+        // ---- Windows 11 system backdrop (Mica / Acrylic) for the glass themes ----
+        [StructLayout(LayoutKind.Sequential)] struct MARGINS { public int Left, Right, Top, Bottom; }
+        [DllImport("dwmapi.dll")] static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS m);
+
+        /// <summary>OS build number (the app manifest declares Windows 10+, so Environment.OSVersion is not shimmed).</summary>
+        public static int OsBuild { get { try { return Environment.OSVersion.Version.Build; } catch { return 0; } } }
+
+        /// <summary>"mica" / "acrylic" / "none" → DWMSBT value for DWMWA_SYSTEMBACKDROP_TYPE (Windows 11 22H2+).</summary>
+        public static int BackdropType(string kind)
+        {
+            switch ((kind ?? "").ToLowerInvariant())
+            {
+                case "mica": return 2;      // DWMSBT_MAINWINDOW
+                case "acrylic": return 3;   // DWMSBT_TRANSIENTWINDOW
+                case "tabbed": return 4;    // DWMSBT_TABBEDWINDOW
+                default: return 1;          // DWMSBT_NONE
+            }
+        }
+
+        /// <summary>Applies Mica/Acrylic behind the window's client area. Returns false (and changes nothing) on Windows 10
+        /// or when DWM refuses, so the caller keeps its opaque theme background.</summary>
+        public static bool ApplyBackdrop(Window w, string kind)
+        {
+            var hwnd = new WindowInteropHelper(w).Handle;
+            if (hwnd == IntPtr.Zero) return false;
+            int build = OsBuild;
+            bool on = BackdropType(kind) != 1;
+            try
+            {
+                int hr;
+                if (build >= 22621) { int v = BackdropType(kind); hr = DwmSetWindowAttribute(hwnd, 38, ref v, 4); }  // DWMWA_SYSTEMBACKDROP_TYPE
+                else if (build >= 22000) { int v = on ? 1 : 0; hr = DwmSetWindowAttribute(hwnd, 1029, ref v, 4); }  // undocumented DWMWA_MICA_EFFECT (21H2)
+                else return false;
+                if (hr != 0) return false;
+                var src = HwndSource.FromHwnd(hwnd);
+                if (src != null && src.CompositionTarget != null)
+                    src.CompositionTarget.BackgroundColor = on ? System.Windows.Media.Colors.Transparent : System.Windows.Media.Color.FromRgb(0, 0, 0);
+                var m = on ? new MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 } : new MARGINS { Bottom = 1 };
+                DwmExtendFrameIntoClientArea(hwnd, ref m);
+                return on;
+            }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine("backdrop: " + ex.Message); return false; }
+        }
+
         // ---- IFileOpenDialog folder picker ----
         [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class FileOpenDialogRCW { }
 

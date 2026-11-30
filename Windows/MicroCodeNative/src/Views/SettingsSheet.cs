@@ -24,7 +24,7 @@ namespace MicroCode.Views
     public static class SettingsWindow
     {
         public static void Show(AppState app) { Show(app, (int)Defaults.Num("settingsSelectedTab", 2)); }
-        public static void Show(AppState app, int tab) { new SettingsSheet(app, tab).ShowDialog(); }
+        public static void Show(AppState app, int tab) { new SettingsSheet(app, SettingsSheet.VisibleTab(tab)).ShowDialog(); }
     }
 
     public class SettingsSheet : Window
@@ -36,6 +36,10 @@ namespace MicroCode.Views
             {3, "Tools", "wrench.and.screwdriver"}, {5, "Extensions", "puzzlepiece.extension"}, {6, "Account & License", "person.badge.key"}, {4, "About", "info.circle"}
         };
 
+        /// <summary>The MicroCode AI edition hides Editor, Cloud GPU and Extensions (README §0.4, AppEdition.isStandaloneAI).</summary>
+        public static bool TabHidden(int tab) { return DotminiNet.StandaloneAI && (tab == 1 || tab == 9 || tab == 5); }
+        public static int VisibleTab(int tab) { return TabHidden(tab) ? 2 : tab; }
+
         readonly AppState _app;
         int _tab;
         readonly Dictionary<string, object> _pending = new Dictionary<string, object>();
@@ -45,7 +49,7 @@ namespace MicroCode.Views
 
         public SettingsSheet(AppState app, int tab)
         {
-            _app = app; _tab = tab;
+            _app = app; _tab = VisibleTab(tab);
             var t = Theme.Current;
             var owner = Application.Current.MainWindow;
             if (owner != null && owner.IsVisible) Owner = owner; else owner = null;
@@ -141,6 +145,7 @@ namespace MicroCode.Views
             for (int i = 0; i < Items.GetLength(0); i++)
             {
                 int tab = (int)Items[i, 0];
+                if (TabHidden(tab)) continue;
                 bool sel = tab == _tab;
                 var icon = V.Size(new Grid { Children = { Sym.Icon((string)Items[i, 2], 13, sel ? t.Primary : t.Secondary, sel ? FontWeights.SemiBold : FontWeights.Normal) } }, 18, double.NaN);
                 var row = V.Button(V.Box(V.H(10, icon, V.T((string)Items[i, 1], 13, sel ? FontWeights.SemiBold : FontWeights.Normal, sel ? t.Primary : t.Secondary), V.Sp()), V.P(10, 6.5), sel ? t.P(0.09) : Brushes.Transparent, 7), () => { _tab = tab; Render(); _scroll.ScrollToTop(); });
@@ -148,7 +153,7 @@ namespace MicroCode.Views
                 side.Children.Add(row);
             }
             side.Children.Add(V.Sp());
-            side.Children.Add(V.T("© 2025 MicroCode · Dotmini Software", 10, FontWeights.Normal, t.S(0.65)));
+            side.Children.Add(V.T("© 2026 MicroCode · Dotmini Software", 10, FontWeights.Normal, t.S(0.65)));
             _sidebar.Child = V.Box(side, V.P(14, 18), null, 0);
 
             // Title bar
@@ -1393,7 +1398,7 @@ namespace MicroCode.Views
                     V.Button(V.H(5, Sym.Icon("globe", 12, t.Accent), V.T("dotmini.net", 12, FontWeights.Medium, t.Accent)), () => OpenUrl("https://dotmini.net"))), V.P(0, 20, 0, 0), null, 0),
                 new Border { Height = 48 },
                 V.T("Dotmini Software", 12, FontWeights.SemiBold, t.Primary),
-                V.Box(V.T("© 2025 Dotmini Software. All rights reserved.", 11, FontWeights.Normal, t.Secondary), V.P(0, 3, 0, 8), null, 0));
+                V.Box(V.T("© 2024-2026 Dotmini Software. All rights reserved.", 11, FontWeights.Normal, t.Secondary), V.P(0, 3, 0, 8), null, 0));
             return V.Self(col, Cross.Stretch);
         }
 
