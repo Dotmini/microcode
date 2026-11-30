@@ -153,10 +153,10 @@ namespace MicroCode.Views
                     new Dictionary<string, object> { { "query", P("string", "Concept, symbol, or keyword query.") }, { "limit", P("integer", "Max results (default 15).") } }, "query"),
                 Tool("skill_engine", "Match skills, read instructions, run bundled scripts/ or crystallize a new skill.",
                     new Dictionary<string, object> { { "action", P("string", "match|read|run_script|crystallize") }, { "skill_name", P("string", "Skill name") }, { "query_or_script", P("string", "Query, script relative path, or description") }, { "instructions", P("string", "Body markdown for crystallize") } }, "action"),
-                Tool("create_plan", "Record or update a structured Markdown implementation plan (.microcode/plan.md & task.md).",
-                    new Dictionary<string, object> { { "title", P("string", "Plan title") }, { "plan", P("string", "Full implementation plan Markdown") }, { "todos", P("string", "Optional checklist lines (- [ ] ...)") } }, "plan"),
-                Tool("agent_plan", "Sync structured tasks/milestones in .microcode/task.md.",
-                    new Dictionary<string, object> { { "action", P("string", "read|write|check") }, { "content", P("string", "Updated task.md Markdown or item substring to check") } }, "action"),
+                Tool("create_plan", "Record a structured Markdown implementation plan (.microcode/plan.md; optional checklist in task.md) for the user to review. Include sections, the changes per file tagged [NEW] / [MODIFY] / [DELETE], open questions and verification steps.",
+                    new Dictionary<string, object> { { "title", P("string", "Plan title") }, { "markdown", P("string", "Full implementation plan Markdown") }, { "summary", P("string", "Optional short summary") }, { "todos", P("string", "Optional checklist lines (- [ ] ...)") } }, "markdown"),
+                Tool("agent_plan", "Durable plan in .microcode/task.md for genuinely multi-step work: 'set' writes plan nodes, 'complete' checks one off only with verification evidence; 'read' shows the file.",
+                    new Dictionary<string, object> { { "action", P("string", "set|complete|read (legacy: write|check)") }, { "plan_json", P("string", "For set: JSON array of {id,title,description,dependencies,verification,owner}") }, { "node_id", P("string", "For complete: exact node id") }, { "evidence", P("string", "For complete: concise verification evidence from a tool result") }, { "success", P("boolean", "Whether the node verification passed") }, { "content", P("string", "Legacy write/check: task.md Markdown or the item text to check") } }, "action"),
                 Tool("lsp_status", "Show active Language Server (LSP) connections and diagnostic totals.",
                     new Dictionary<string, object>()),
                 Tool("lsp_hover", "Get type/documentation hover info from Language Server at file:line:col.",
@@ -683,14 +683,17 @@ namespace MicroCode.Views
                     string hookFile = HookFile(name, args);
                     var pre = RunHooks(AgentHook.PreTool, name, hookFile);
                     if (!pre.Allowed) { step.Ok = false; step.Approval = "blocked"; return pre.Feedback; }
-                    string own = ext != null && ext.Execute != null ? ext.Execute(name, args, step, ct) : null;
-                    string output = own ?? Execute(name, args, step, sessionId, ct);
+                    // reversible secret vault: file edits get the real values back; `shell` never does (a restored command
+                    // line could send the secret out), and every tool output reaches the model tokenized
+                    var callArgs = Mutates(name, args) && name != "shell" ? AgentPrivacyGuard.DetokenizeParams(args) : args;
+                    string own = ext != null && ext.Execute != null ? ext.Execute(name, callArgs, step, ct) : null;
+                    string output = own ?? Execute(name, callArgs, step, sessionId, ct);
                     if (!output.StartsWith("Error:"))
                     {
                         var post = RunHooks(AgentHook.PostTool, name, hookFile ?? step.Path);
                         if (post.Feedback.Length > 0) output += "\n\n" + post.Feedback;
                     }
-                    return output;
+                    return AgentPrivacyGuard.TokenizeAndVault(output);
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { return "Error: " + ex.Message; }
@@ -1670,28 +1673,70 @@ namespace MicroCode.Views
                 case "create_plan":
                 {
                     string ws = Resolve(".");
-                    string planMd = Arg(a, "plan");
-                    TaskFiles.Write(ws, "plan.md", planMd);
+                    string planMd = Arg(a, "markdown");
+                    foreach (var k in new[] { "plan_markdown", "plan", "content" }) if (planMd.Trim().Length == 0) planMd = Arg(a, k);
+                    if (planMd.Trim().Length == 0) return "Error: markdown content is required for create_plan";
+                    string title = Arg(a, "title").Length > 0 ? Arg(a, "title") : "Implementation Plan";
+                    TaskFiles.Write(ws, "plan.md", planMd.TrimStart().StartsWith("#") ? planMd : "# " + title + "\n\n" + planMd);
                     string todos = Arg(a, "todos");
-                    if (!string.IsNullOrWhiteSpace(todos)) TaskFiles.Write(ws, "task.md", "# " + (Arg(a, "title").Length > 0 ? Arg(a, "title") : "Task Checklist") + "\n\n" + todos);
+                    if (!string.IsNullOrWhiteSpace(todos)) TaskFiles.Write(ws, "task.md", "# " + title + "\n" + AgentTaskFile.ManagedMarker + "\n\n" + todos);
                     AgentStore.Notify();
-                    return "Saved implementation plan to .microcode/plan.md" + (!string.IsNullOrWhiteSpace(todos) ? " and checklist to .microcode/task.md" : "") + ".";
+                    return "Implementation plan recorded in .microcode/plan.md" + (!string.IsNullOrWhiteSpace(todos) ? " (checklist in .microcode/task.md)" : "") + ". The user reviews and approves it after this turn: do NOT modify files until it is approved.";
                 }
                 case "agent_plan":
                 {
                     string ws = Resolve(".");
                     string act = Arg(a, "action").ToLowerInvariant();
                     if (act == "read") return TaskFiles.Read(ws, "task.md") ?? "(no .microcode/task.md yet)";
+                    if (act == "set")
+                    {
+                        // AgentPlanTool.set: plan nodes mirrored to task.md (the Rust kernel is not part of the Windows build)
+                        object raw; a.TryGetValue("plan_json", out raw);
+                        if (raw == null) a.TryGetValue("plan", out raw);
+                        if (raw == null) a.TryGetValue("nodes", out raw);
+                        var nodes = ParseEdits(raw);
+                        if (nodes == null || nodes.Count == 0) return "Error: plan_json must be a non-empty array of plan nodes";
+                        var ids = new List<string>();
+                        foreach (var n in nodes) ids.Add(DStr(n, "id") ?? (ids.Count + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                        var lines = new List<string>();
+                        for (int i = 0; i < nodes.Count; i++)
+                        {
+                            var n = nodes[i];
+                            string nodeTitle = DStr(n, "title") ?? DStr(n, "name") ?? DStr(n, "task") ?? DStr(n, "step") ?? "Task";
+                            object depsRaw = n.ContainsKey("dependencies") ? n["dependencies"] : n.ContainsKey("deps") ? n["deps"] : n.ContainsKey("depends_on") ? n["depends_on"] : null;
+                            var deps = new List<string>();
+                            var depList = depsRaw as System.Collections.IEnumerable;
+                            if (depList != null && !(depsRaw is string)) foreach (var d in depList) { string ds = Convert.ToString(d, System.Globalization.CultureInfo.InvariantCulture); if (ids.Contains(ds) && ds != ids[i]) deps.Add(ds); }
+                            string verify = DStr(n, "verification"); if (string.IsNullOrEmpty(verify)) verify = "Deterministic verification";
+                            string owner = DStr(n, "owner");
+                            lines.Add("- [ ] **" + ids[i] + "** " + nodeTitle + (deps.Count > 0 ? " — after: " + string.Join(", ", deps) : "") + "\n  - Verify: " + verify + (string.IsNullOrEmpty(owner) ? "" : "\n  - Owner: " + owner));
+                        }
+                        string md = "# Workspace Autonomous Task\n" + AgentTaskFile.ManagedMarker + "\n\n## Active Execution Plan\n- **Plan Nodes**: " + nodes.Count + "\n- **Last Updated**: " + DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + "\n\n## Structured Tasks & Verification Targets\n" + string.Join("\n", lines) + "\n";
+                        TaskFiles.Write(ws, "task.md", md); AgentStore.Notify();
+                        return "Plan accepted and mirrored to .microcode/task.md (" + nodes.Count + " nodes). Complete a node with agent_plan(action: \"complete\", node_id, evidence, success) only after a tool result proves it.";
+                    }
+                    if (act == "complete")
+                    {
+                        string nodeId = Arg(a, "node_id"); if (nodeId.Length == 0) nodeId = Arg(a, "id");
+                        if (nodeId.Length == 0) return "Error: node_id is required";
+                        bool success = Arg(a, "success").ToLowerInvariant() == "true";
+                        if (success && Arg(a, "evidence").Trim().Length == 0) return "Error: verification evidence is required before completion";
+                        if (!success) return "Plan node " + nodeId + " failed verification: " + Arg(a, "evidence");
+                        string cur = TaskFiles.Read(ws, "task.md") ?? "";
+                        if (!cur.Contains("- [ ] **" + nodeId + "**")) return "Error: no open plan node **" + nodeId + "** in .microcode/task.md";
+                        TaskFiles.Write(ws, "task.md", cur.Replace("- [ ] **" + nodeId + "**", "- [x] **" + nodeId + "**")); AgentStore.Notify();
+                        return "Plan node " + nodeId + " verified.";
+                    }
                     if (act == "write") { TaskFiles.Write(ws, "task.md", Arg(a, "content")); AgentStore.Notify(); return "Updated .microcode/task.md"; }
                     if (act == "check")
                     {
                         string cur = TaskFiles.Read(ws, "task.md") ?? "";
                         string pat = Arg(a, "content");
-                        string next = pat.Length > 0 ? cur.Replace("- [ ] " + pat, "- [x] " + pat) : cur;
-                        TaskFiles.Write(ws, "task.md", next); AgentStore.Notify();
+                        if (pat.Length == 0 || !cur.Contains("- [ ] " + pat)) return "Error: no open checklist item '" + pat + "' in .microcode/task.md";
+                        TaskFiles.Write(ws, "task.md", cur.Replace("- [ ] " + pat, "- [x] " + pat)); AgentStore.Notify();
                         return "Updated checklist item.";
                     }
-                    return "Unknown agent_plan action. Use read, write, or check.";
+                    return "Error: action must be set, complete or read.";
                 }
                 case "lsp_status": return LspManager.Shared.StatusSummary();
                 case "lsp_hover":

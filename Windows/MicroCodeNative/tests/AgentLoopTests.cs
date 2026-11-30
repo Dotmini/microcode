@@ -59,6 +59,7 @@ static class AgentLoopTests
             ParamTests();
             RulesTests(root);
             SkillTests();
+            PrivacyTests();
             LoopTests(root);
         }
         catch (Exception ex) { Check(false, "unexpected exception: " + ex); }
@@ -322,6 +323,20 @@ static class AgentLoopTests
             && SkillCatalog.Resolve("anthropic-skills:pdf", records, out problem) == "pdf", "Skills: lookup is exact id → exact name → unique prefix (never the first partial match)");
     }
 
+    // obviously fake fixture values (never real credentials)
+    const string FakeKey = "sk-FAKEFAKEFAKEFAKEFAKEFAKE00";
+
+    static void PrivacyTests()
+    {
+        string text = "OPENAI_API_KEY=" + FakeKey + "\npassword = \"hunter2hunter2\"\npostgres://app:s3cretpw@db:5432/x";
+        string vaulted = AgentPrivacyGuard.TokenizeAndVault(text);
+        Check(!vaulted.Contains(FakeKey) && !vaulted.Contains("hunter2hunter2") && !vaulted.Contains("s3cretpw") && vaulted.Contains("<VAULT_OPENAI_CODEX_API_KEY_") && vaulted.Contains("postgres://app:<VAULT_"),
+            "Privacy vault: keys, credential assignments and DB passwords become <VAULT_…> tokens");
+        Check(AgentPrivacyGuard.Detokenize(vaulted) == text && AgentPrivacyGuard.TokenizeAndVault(vaulted) == vaulted, "Privacy vault: tokens round-trip and are never vaulted twice");
+        string clean = AgentPrivacyGuard.Sanitize(text);
+        Check(!clean.Contains(FakeKey) && clean.Contains(AgentPrivacyGuard.RedactionPlaceholder) && clean.Contains("postgres://app:[REDACTED_PASSWORD]@db:5432/x"), "Privacy guard: persisted text is redacted");
+    }
+
     // ── the real loop against a scripted provider ───────────────────────────
     class Reply { public int Status = 200; public string ContentType = "application/json", Body = "", Extra = ""; }
 
@@ -385,6 +400,16 @@ static class AgentLoopTests
         W(Path.Combine(ws, "a.txt"), "alpha");
         W(Path.Combine(ws, "b.txt"), "beta");
 
+        // agent_plan set / complete (durable plan mirrored to task.md; completion needs evidence)
+        string r1 = AgentRunner.ExecuteIsolated(ws, ws, "agent_plan", A("action", "set", "plan_json", "[{\"id\":\"1\",\"title\":\"Parser\"},{\"id\":\"2\",\"title\":\"Tests\",\"dependencies\":[\"1\",\"9\"]}]"), new ToolStep(), CancellationToken.None);
+        string task = TaskFiles.Read(ws, "task.md") ?? "";
+        Check(r1.Contains("2 nodes") && task.Contains("- [ ] **1** Parser") && task.Contains("- [ ] **2** Tests — after: 1\n"), "agent_plan set: nodes mirrored to task.md, unknown dependencies dropped");
+        string r2 = AgentRunner.ExecuteIsolated(ws, ws, "agent_plan", A("action", "complete", "node_id", "1", "success", true), new ToolStep(), CancellationToken.None);
+        string r3 = AgentRunner.ExecuteIsolated(ws, ws, "agent_plan", A("action", "complete", "node_id", "1", "success", true, "evidence", "dotnet test: 12 passed"), new ToolStep(), CancellationToken.None);
+        Check(r2.Contains("evidence is required") && r3.Contains("verified") && (TaskFiles.Read(ws, "task.md") ?? "").Contains("- [x] **1** Parser"), "agent_plan complete: refused without evidence, checked off with it");
+        string r4 = AgentRunner.ExecuteIsolated(ws, ws, "create_plan", A("title", "Add health endpoint", "markdown", "## Proposed Changes\n- [MODIFY] server.py"), new ToolStep(), CancellationToken.None);
+        Check(r4.Contains("do NOT modify files") && (TaskFiles.Read(ws, "plan.md") ?? "").StartsWith("# Add health endpoint"), "create_plan records the plan for review (Mac markdown parameter)");
+
         // 1. 503 + Retry-After, then a streamed turn whose two parallel calls share index 0 but have their own ids
         var bodies = new List<string>();
         var script = new List<Reply>
@@ -443,5 +468,22 @@ static class AgentLoopTests
         File.SetLastWriteTimeUtc(target, DateTime.UtcNow.AddMinutes(2));
         res = RunScripted(ws, new List<Reply> { Json(Call("r1", "replace_in_file", "{\"path\":\"b.txt\",\"old_string\":\"beta\",\"new_string\":\"gamma\"}")), Json(Text("Could not edit.", "stop")) }, bodies, "SYS", false, "edit b");
         if (res != null) Check(File.ReadAllText(target) == "beta edited in the IDE" && bodies.Count == 2 && bodies[1].Contains("changed on disk after you last read it"), "Loop: the freshness guard refuses an edit to a file changed since it was read");
+
+        // 6. the model sees a vault token for the key in .env; an edit that copies the token writes the real value back
+        string env = Path.Combine(ws, "config.txt");
+        W(env, "KEY=" + FakeKey + "\n");
+        bodies = new List<string>();
+        res = RunScripted(ws, new List<Reply>
+        {
+            Json(Call("v1", "file_read", "{\"path\":\"config.txt\"}")),
+            Json(Call("v2", "file_write", "{\"path\":\"copy.txt\",\"content\":\"COPY=<VAULT_OPENAI_CODEX_API_KEY_1>\"}")),
+            Json(Text("Copied.", "stop"))
+        }, bodies, "SYS", false, "copy the key");
+        if (res != null)
+        {
+            string copy = File.Exists(Path.Combine(ws, "copy.txt")) ? File.ReadAllText(Path.Combine(ws, "copy.txt")) : "";
+            Check(bodies.Count == 3 && !bodies[1].Contains(FakeKey) && bodies[1].Contains("VAULT_OPENAI_CODEX_API_KEY_1"), "Loop: tool output reaches the model with the secret vaulted");
+            Check(copy == "COPY=" + FakeKey, "Loop: a file edit restores the vaulted secret before it is written");
+        }
     }
 }
