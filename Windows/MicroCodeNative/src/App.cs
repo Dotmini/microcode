@@ -33,7 +33,7 @@ namespace MicroCode
             catch (Exception ex)
             {
                 try { Directory.CreateDirectory(Defaults.Dir); File.AppendAllText(Path.Combine(Defaults.Dir, "crash.log"), DateTime.Now + " " + ex + "\n\n"); } catch { }
-                if (Arg(args, "--snapshot") == null && !args.Contains("--pns-daemon")) MessageBox.Show(ex.ToString(), "MicroCode failed to start", MessageBoxButton.OK, MessageBoxImage.Error);
+                if (Arg(args, "--snapshot") == null && !args.Contains("--pns-daemon") && !args.Contains("--acp-server")) MessageBox.Show(ex.ToString(), "MicroCode failed to start", MessageBoxButton.OK, MessageBoxImage.Error);
                 return 2;
             }
         }
@@ -60,7 +60,7 @@ namespace MicroCode
             app.DispatcherUnhandledException += (s, e) =>
             {
                 try { File.AppendAllText(Path.Combine(Defaults.Dir, "crash.log"), DateTime.Now + " " + e.Exception + "\n\n"); } catch { }
-                if (!PnsOrchestrator.IsDaemonProcess) MessageBox.Show(e.Exception.Message, "MicroCode", MessageBoxButton.OK, MessageBoxImage.Error);
+                if (!PnsOrchestrator.IsDaemonProcess && !AcpServerService.IsServing) MessageBox.Show(e.Exception.Message, "MicroCode", MessageBoxButton.OK, MessageBoxImage.Error);
                 e.Handled = true;
             };
             // Test hooks — only with an isolated data folder (--snapshot / --data-dir), never against the user's real settings:
@@ -84,6 +84,8 @@ namespace MicroCode
                 if (!int.TryParse(Arg(args, "--pns-port") ?? "", out pnsPort) || pnsPort <= 0) pnsPort = PnsOrchestrator.DefaultDaemonPort;
                 return PnsDaemon.RunHeadless(app, pnsPort);
             }
+            // --acp-server [--workspace <dir>]: MicroCode as an ACP v1 agent on stdio (Zed, JetBrains, Neovim, VS Code); no window
+            if (args.Contains("--acp-server")) return AcpServerService.RunHeadless(app, Arg(args, "--workspace"));
             var state = AppState.Shared;
             DotminiNet.StandaloneAI = args.Contains("--standalone-ai") || System.IO.Path.GetFileNameWithoutExtension(Environment.GetCommandLineArgs()[0] ?? "").Equals("MicroCode AI", StringComparison.OrdinalIgnoreCase);
             LocalBridge.McpRpcHandler = LocalMcpServer.HandleJsonRpc;
