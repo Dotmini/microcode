@@ -733,33 +733,20 @@ namespace MicroCode.Views
         public static List<MenuItemSpec> BuildModelMenu(AppState _app)
         {
             DotminiCloud.EnsureFresh();
+            ModelPicker.OnOpen();
             string mode = AIConfig.Mode;
             var root = new List<MenuItemSpec>();
             Action<int> settings = tab => { SettingsWindow.Show(_app, tab); _app.Notify("agentBar"); };
 
-            root.Add(new MenuItemSpec { Title = "Enterprise API (Vertex AI, Azure, Bedrock, LiteLLM)", Icon = "building.2", Checked = mode == "enterprise", Children = new List<MenuItemSpec>
-            {
-                new MenuItemSpec { Title = "Use Direct API Key → Custom (OpenAI-compatible) with your gateway Base URL", Disabled = true },
-                MenuItemSpec.Sep(),
-                MenuItemSpec.Item("Open 1-Click Enterprise API Hub…", "building.2", () => { Defaults.Set("ai_key_mode", "enterprise"); settings(2); })
-            } });
-            root.Add(new MenuItemSpec { Title = "Subscription (ChatGPT, Claude, Gemini)", Icon = "person.crop.circle", Checked = mode == "subscription", Children = new List<MenuItemSpec>
-            {
-                new MenuItemSpec { Title = "Web subscription sign-in is not available on Windows yet", Disabled = true },
-                MenuItemSpec.Sep(),
-                MenuItemSpec.Item("Manage Subscriptions in Settings...", "gearshape", () => settings(2))
-            } });
+            root.Add(ModelPicker.EnterpriseMenu(_app, mode, settings));
+            root.Add(ModelPicker.SubscriptionMenu(_app, mode, settings));
 
             var byok = new List<MenuItemSpec>();
             foreach (var p in AIConfig.Catalog)
             {
                 var prov = p;
                 bool hasKey = !string.IsNullOrEmpty(AIConfig.KeyFor(p.Id)) || p.Id == "custom" || AIConfig.HasCustomUrl(p.Id);
-                var models = new List<string>(p.Models.Where(m => m.Length > 0));
-                List<string> live; if (LiveModels.TryGetValue(p.Id, out live)) foreach (var m in live) if (!models.Contains(m)) models.Add(m);
-                string cur = AIConfig.ModelFor(p.Id);
-                if (cur.Length > 0 && !models.Contains(cur)) models.Insert(0, cur);
-                var items = models.Take(100).Select(m => { var id = m; return new MenuItemSpec { Title = AIConfig.FormatModelName(id), Checked = mode == "direct" && AIConfig.SelectedProvider == prov.Id && cur == id, Action = () => { AIConfig.Mode = "direct"; AIConfig.SelectedProvider = prov.Id; AIConfig.SetModelFor(prov.Id, id); _app.Notify("agentBar"); } }; }).ToList();
+                var items = ModelPicker.ByokModels(p.Id, mode, id => { AIConfig.Mode = "direct"; AIConfig.SelectedProvider = prov.Id; AIConfig.SetModelFor(prov.Id, id); _app.Notify("agentBar"); });
                 items.Add(MenuItemSpec.Sep());
                 items.Add(MenuItemSpec.Item("Enter Custom Model ID...", null, () => { var id = Prompt.Ask("Enter Custom Model ID", "Type the exact model identifier from " + prov.Name + ":", ""); if (!string.IsNullOrWhiteSpace(id)) { AIConfig.Mode = "direct"; AIConfig.SelectedProvider = prov.Id; AIConfig.SetModelFor(prov.Id, id.Trim()); _app.Notify("agentBar"); } }));
                 if (hasKey) items.Add(MenuItemSpec.Item("Fetch Live Models Now", "arrow.clockwise", () => FetchLiveModels(prov.Id)));
@@ -843,23 +830,8 @@ namespace MicroCode.Views
 
         static readonly Dictionary<string, List<string>> LiveModels = new Dictionary<string, List<string>>();
 
-        static void FetchLiveModels(string pid)
-        {
-            var disp = Application.Current.Dispatcher;
-            Task.Run(async () =>
-            {
-                string url = AIConfig.BaseUrlFor(pid).TrimEnd('/') + "/models", key = AIConfig.KeyFor(pid);
-                var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, pid == "gemini" ? url + "?key=" + Uri.EscapeDataString(key ?? "") : url);
-                if (pid == "anthropic") { req.Headers.TryAddWithoutValidation("x-api-key", key ?? ""); req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01"); }
-                else if (!string.IsNullOrEmpty(key) && pid != "gemini") req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
-                var resp = await DotminiNet.Http.SendAsync(req);
-                var o = DJ.Obj(await resp.Content.ReadAsStringAsync());
-                var arr = DJ.Arr(o, "data") ?? DJ.Arr(o, "models");
-                var ids = new List<string>();
-                if (arr != null) foreach (var item in arr) { var d = item as Dictionary<string, object>; string id = DJ.Str(d, "id") ?? DJ.Str(d, "name"); if (id != null) ids.Add(id.Replace("models/", "")); }
-                return ids;
-            }).ContinueWith(tk => disp.BeginInvoke(new Action(() => { if (!tk.IsFaulted && tk.Result.Count > 0) LiveModels[pid] = tk.Result.OrderBy(x => x).ToList(); })));
-        }
+        /// <summary>BYOK live list: ModelCatalog (key in a header, 15-min TTL, same-origin pagination, generation guard).</summary>
+        static void FetchLiveModels(string pid) { ModelCatalog.Refresh(pid, true); }
 
         static void ScanLocal()
         {
