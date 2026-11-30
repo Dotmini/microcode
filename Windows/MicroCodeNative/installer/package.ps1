@@ -132,6 +132,9 @@ if ($SmokeTest) {
     Assert ($entries.Count -eq 1 -and (Test-Path $exe)) 'upgrade in place keeps one install (same AppId)'
     $unins = Join-Path $installDir 'unins000.exe'
     Assert (Test-Path $unins) 'uninstaller present'
+    if ($sign) {
+        foreach ($f in @($exe, $unins)) { Assert ((Get-AuthenticodeSignature $f).Status -eq 'Valid') "installed $(Split-Path -Leaf $f) is signed" }
+    }
     Start-Process -FilePath $unins -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait | Out-Null
     # the uninstaller re-launches itself from %TEMP%; wait for it to finish
     for ($i = 0; $i -lt 60 -and ((Test-Path $exe) -or (Test-Path $uninstKey)); $i++) { Start-Sleep -Seconds 1 }
