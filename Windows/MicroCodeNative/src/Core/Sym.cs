@@ -12,6 +12,9 @@ namespace MicroCode.UI
     public class SymbolIcon : Grid
     {
         public TextBlock Glyph;
+        /// <summary>The SF Symbol name this icon was made from (UI Automation derives icon-only button names from it).</summary>
+        public string SymbolName;
+        protected override System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { return new SymbolIconAutomationPeer(this); }
         public Path Vector;
         public void SetBrush(Brush b)
         {
@@ -125,7 +128,7 @@ namespace MicroCode.UI
 
         public static SymbolIcon Icon(string name, double size, Brush fg, FontWeight weight)
         {
-            var box = new SymbolIcon { VerticalAlignment = VerticalAlignment.Center, SnapsToDevicePixels = true };
+            var box = new SymbolIcon { VerticalAlignment = VerticalAlignment.Center, SnapsToDevicePixels = true, SymbolName = name };
             double em = Math.Round(size * Scale * 2) / 2;
             var letter = System.Text.RegularExpressions.Regex.Match(name ?? "", @"^([a-z]|number)\.circle(\.fill)?$");
             if (letter.Success)

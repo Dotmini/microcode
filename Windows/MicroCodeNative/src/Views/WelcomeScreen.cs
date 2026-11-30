@@ -12,10 +12,13 @@ using MicroCode.UI;
 
 namespace MicroCode.Views
 {
+    /// <summary>Release version stamped by build.cmd (BuildInfo.g.cs): the tag version in CI releases, dev-&lt;run&gt; for CI branch builds, "dev" locally.</summary>
     public static class AppInfo
     {
-        public const string Version = "2.5.41";
-        public const string Build = "1";
+        public const string Version = MicroCode.BuildInfo.Version;
+        public const string Build = MicroCode.BuildInfo.Build;
+        /// <summary>Copyright line with the build year (not a literal).</summary>
+        public const string Copyright = "\u00A9 2024\u2013" + MicroCode.BuildInfo.Year + " Dotmini Company Limited. All rights reserved.";
     }
 
     public class WelcomeScreen : Grid

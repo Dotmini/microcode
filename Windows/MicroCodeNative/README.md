@@ -52,6 +52,45 @@ tests\run-tests.cmd
 `--consensus-run "..."` กด Run Consensus, `--pns-launch "..."` กด Launch 24/7 (ใช้คู่ `--agent-bar task:6` / `task:7` และ `--wait N`)
 `--pns-launch` จะเปิด daemon `pnsd` แยกโปรเซส (ใช้ `--data-dir` เดียวกัน) ซึ่ง**รันต่อหลังภาพเสร็จ** — ปิดด้วยปุ่ม Stop pnsd หรือ `POST /pns/shutdown` (header `X-PNS-Token` จาก `<data-dir>\.microcode\pns\daemon.token`)
 
+## Release: installer, อัปเดต, crash log, code signing
+
+**เวอร์ชัน** — `build.cmd <outdir> <version>` หรือ env `MICROCODE_VERSION` (+ `MICROCODE_BUILD`, `MICROCODE_COMMIT`) สร้าง `<outdir>\obj\BuildInfo.g.cs`
+(AssemblyVersion/FileVersion = ส่วน `x.y.z` ของเวอร์ชัน, ProductVersion = เวอร์ชันเต็ม, ปี copyright = ปีที่ build) — `AppInfo.Version` / `AppInfo.Build` / `AppInfo.Copyright` (About ในเมนู MicroCode, Welcome, Settings ▸ About).
+CI ใส่เวอร์ชันของ tag `v*` ให้ build release, ที่เหลือเป็น `dev-<run>`; build บนเครื่องเป็น `dev`
+
+**Release assets** (job `windows` ใน `.github/workflows/ci.yml` → `installer\package.ps1`):
+
+| ไฟล์ | คืออะไร |
+|---|---|
+| `Dotmini_MicroCode_Windows_x64_Setup.exe` | Inno Setup ต่อผู้ใช้ (ไม่ต้อง admin) → `%LOCALAPPDATA%\Programs\MicroCode`, ทางลัด Start menu + Desktop, `microcode://`, `.mic` (เหมือน Mac), Win+R `MicroCode`, uninstaller; AppId เดิมเสมอ จึงอัปเกรดทับที่เดิม |
+| `Dotmini_MicroCode_Windows_x64.zip` | portable (`MicroCode.exe` + `.config` + `.ico`) |
+| `SHA256SUMS-windows.txt` | SHA-256 ของสองไฟล์ข้างบน (`sha256sum -c` ได้) |
+
+สร้างเองบนเครื่อง: `build.cmd out-ci 2.5.47` แล้ว `pwsh installer\package.ps1 -Version 2.5.47 -BuildDir out-ci -DistDir dist`
+(ต้องมี Inno Setup 6; ถ้าไม่มีสคริปต์จะลอง `choco install innosetup`). `-SmokeTest` จะติดตั้ง → อัปเกรด → ถอนการติดตั้งจริงกับ user ปัจจุบัน — ใช้บน CI เท่านั้น
+
+**Auto-update** (`src/Core/Updater.cs`) — Help ▸ Check for Updates… และเช็กเองวันละไม่เกินครั้ง (เฉพาะ build ที่มีเลขเวอร์ชัน; ปิดได้ในหน้าต่างอัปเดต / setting `updates.autoCheck`)
+อ่าน `https://api.github.com/repos/Dotmini/microcode/releases/latest` (เปลี่ยน repo ได้ด้วย setting `updates.repo`), เทียบเวอร์ชัน, แสดง release notes,
+ดาวน์โหลด installer **หลังผู้ใช้กด Update เท่านั้น** ลง `%LOCALAPPDATA%\MicroCode\Updates`, ตรวจ SHA-256 กับ `SHA256SUMS-windows.txt` ของ release เดียวกัน (ไม่ตรง = ลบทิ้ง ไม่รัน),
+ถามยืนยันอีกครั้งแล้วรัน `Setup.exe /SILENT /CLOSEAPPLICATIONS /update=1` ซึ่งเปิด MicroCode ให้ใหม่หลังติดตั้ง. ข้าม pre-release และ draft
+
+**Crash log** (`src/Core/CrashReporter.cs`, port ของ `CrashReporter.swift`) — `%LOCALAPPDATA%\MicroCode\Logs`: `breadcrumbs.log`, `errors.log`, `Crash-<kind>-<เวลา>.log`, `latest-crash.log`
+จาก AppDomain / Dispatcher / TaskScheduler; ตัด API key, Bearer token, `?key=`, JWT, รหัสผ่านใน URL ออกก่อนเขียน. เปิดแอปครั้งถัดไปหลัง crash จะถามว่าจะเปิด log ไหม.
+**ไม่ส่งอะไรขึ้นเน็ต** (Mac ก็ไม่ส่ง crash log). Help ▸ Diagnostics มีคำสั่งเดียวกับเมนู Diagnostics ของ Mac
+
+**Code signing** — ตั้ง repository secrets สองตัวแล้ว CI จะ sign `MicroCode.exe`, installer และ uninstaller ด้วย `signtool` (SHA-256 + RFC 3161 timestamp) แล้ว `signtool verify /pa`:
+
+| Secret | ค่า |
+|---|---|
+| `WINDOWS_CERT_PFX_BASE64` | ไฟล์ `.pfx` (code-signing cert + private key) เป็น base64: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx"))` |
+| `WINDOWS_CERT_PASSWORD` | รหัสผ่านของ `.pfx` |
+
+ไม่มี secret = ข้ามขั้น sign (log บอก "Code signing skipped") และยังได้ไฟล์ทั้งหมดตามปกติ. timestamp server เปลี่ยนได้ด้วย env `WINDOWS_TIMESTAMP_URL`.
+ไฟล์ `.pfx` ถูกเขียนลง `RUNNER_TEMP` เฉพาะตอน package และลบทิ้งทันที; รหัสผ่านส่งผ่าน env ถึง `installer\sign.ps1` (ไม่อยู่ใน command line ของ ISCC และไม่ถูก log); ใช้ PowerShell 7 เพื่อให้รหัสที่มี `"` ใช้ได้
+
+**Accessibility** — ปุ่มแบบกำหนดเอง (`Btn`) เป็น UI Automation Button ที่กด (Invoke) ได้ ชื่อมาจาก `AutomationProperties.Name` → tooltip → ข้อความบนปุ่ม → ชื่อไอคอน
+(`gearshape` = Settings, `sidebar.left` = Toggle Sidebar ฯลฯ ใน `src/Core/Accessibility.cs`) จึงใช้ได้กับ Narrator และการทดสอบแบบ UIA. Mac ไม่มีไฟล์แปลภาษา (`.strings`) จึงยังไม่ทำ localization
+
 ## สิ่งที่พอร์ตแล้ว
 
 | ส่วน | ต้นฉบับ (Swift) | สถานะ |
@@ -122,7 +161,9 @@ LSP / autocomplete, terminal แบบ ConPTY — โหมดที่ยัง
 ## โครงสร้าง
 
 ```
-src/Core      UI.cs (HStack/VStack/Spacer/Button/เมนูแบบ NSMenu), Theme.cs, ThemeTable.g.cs, Sym.cs, AppState.cs, Native.cs
+src/Core      UI.cs (HStack/VStack/Spacer/Button/เมนูแบบ NSMenu), Theme.cs, ThemeTable.g.cs, Sym.cs, AppState.cs, Native.cs,
+              CrashReporter.cs, Updater.cs, Accessibility.cs, ReleaseHooks.cs
+installer     MicroCode.iss (Inno Setup), package.ps1 (installer + zip + checksums + smoke test), sign.ps1 (signtool)
 src/Editor    CodeEditorView.cs, Highlighter.cs
 src/Views     MainWindow.cs, XcodeSidebar.cs, FileTreeView.cs, EditorArea.cs (+ MarkdownView), MathView.cs (LaTeX), PdfRender.cs, WelcomeScreen.cs, ModeViews.cs, Settings.cs,
               ApiStudio.cs (API Studio + บริการ HTTP/cURL/route scan), FirstLaunch.cs (การ์ดต้อนรับครั้งแรก), IdeBrowser.cs (Web Browser + DevTools + ตัวเลือก element)
@@ -133,7 +174,7 @@ src/Notebook  NbView.cs (Cell Mode: sidebar/toolbar/คิวรัน/ไฟล
 src/Agent     Agent.cs (หน้า Agent), AgentRunner.cs (tool loop + สตรีม), AgentPanels.cs (Plan/Task/Walkthrough), DiffViews.cs, Inspector.cs (แผงขวา + File Preview),
               AIConfig.cs (โหมด/คีย์/endpoint/error), Dotmini.cs (Dotmini ID, Platform key, Cloud models, สะพาน 18888), Skills.cs, RulesEngine.cs (rules หลายแพลตฟอร์ม + hooks + Workspace Trust), Mcp.cs (MCP client),
               Consensus.cs (Consensus Engine + sandbox / git / การอนุมัติของ run แยก), Pns.cs (PNS 24/7: worktree, mission, daemon pnsd), PnsView.cs
-tests         PreviewTests.cs + AgentPlatformTests.cs + NotebookTests.cs + StudioTests.cs + HarnessTests.cs + McpTests.cs + CollabTests.cs + run-tests.cmd (คอมไพล์อ้างอิง out-dev\MicroCode.exe แล้วรันทุกชุด)
+tests         ReleaseTests.cs + PreviewTests.cs + AgentPlatformTests.cs + NotebookTests.cs + StudioTests.cs + HarnessTests.cs + McpTests.cs + CollabTests.cs + run-tests.cmd (คอมไพล์อ้างอิง out-dev\MicroCode.exe แล้วรันทุกชุด)
 tools         extract_themes.py (ดึงสีธีมจาก Swift), icns_to_png.py + MakeIco.cs (ไอคอนแอป), GlyphAtlas.cs (ตารางไอคอน Segoe)
 ```
 

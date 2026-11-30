@@ -166,6 +166,9 @@ namespace MicroCode.UI
         public double PressedOpacity = 0.72;
         public bool MenuAlignRight;
 
+        /// <summary>UI Automation: an invokable Button named from AutomationProperties.Name, the tooltip, its label or its icon (Core/Accessibility.cs).</summary>
+        protected override System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { return new BtnAutomationPeer(this); }
+
         public Btn()
         {
             Background = Brushes.Transparent;

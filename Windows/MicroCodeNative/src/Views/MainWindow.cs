@@ -422,7 +422,7 @@ namespace MicroCode.Views
             Func<string, string, string, Action, MenuItemSpec> I = (title, icon, sc, act) => new MenuItemSpec { Title = title, Icon = icon, Shortcut = sc, Action = act };
             var list = new List<Tuple<string, Func<List<MenuItemSpec>>>>();
             list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("MicroCode", () => new List<MenuItemSpec> {
-                I("About MicroCode", null, null, () => MessageBox.Show(this, "MicroCode for Windows\nVersion " + AppInfo.Version + "\n\n© Dotmini Company Limited. All rights reserved.", "About MicroCode")),
+                I("About MicroCode", null, null, () => MessageBox.Show(this, "MicroCode for Windows\nVersion " + AppInfo.Version + " (" + AppInfo.Build + ")\n\n" + AppInfo.Copyright, "About MicroCode")),
                 MenuItemSpec.Sep(), I("Settings...", null, "Ctrl+,", () => SettingsWindow.Show(a)), MenuItemSpec.Sep(), I("Exit MicroCode", null, "Alt+F4", Close) }));
             list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("File", () => new List<MenuItemSpec> {
                 I("New File", null, "Ctrl+N", a.NewFile), I("New AI Conversation", null, "Ctrl+Shift+N", () => { a.SwitchToMode(EditorMode.AIAgent); a.Notify("agent:new"); }),
@@ -462,7 +462,7 @@ namespace MicroCode.Views
             list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Window", () => new List<MenuItemSpec> {
                 I("Minimize", null, null, () => WindowState = WindowState.Minimized), I("Zoom", null, null, () => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized) }));
             list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Help", () => new List<MenuItemSpec> {
-                I("Keyboard Shortcuts...", null, "Ctrl+/", ShortcutsWindow.Show), MenuItemSpec.Sep(), I("Welcome to MicroCode", null, null, () => { a.ShowingWelcomeHome = true; a.Notify("mode"); }) }));
+                I("Keyboard Shortcuts...", null, "Ctrl+/", ShortcutsWindow.Show), MenuItemSpec.Sep(), I("Welcome to MicroCode", null, null, () => { a.ShowingWelcomeHome = true; a.Notify("mode"); }) }.Concat(new[] { MenuItemSpec.Sep() }).Concat(ReleaseHooks.HelpMenuItems()).ToList()));
             return list;
         }
     }
