@@ -30,6 +30,8 @@ namespace MicroCode.Views
         List<SubAgentSnapshot> List();
         void Kill(string id);
         void KillAll();
+        /// <summary>Raised on any thread when the list may have changed (the monitor also polls).</summary>
+        event Action Changed;
     }
 
     /// <summary>Adapter over SubAgentHarness (Acp.cs). Replace SubAgentSources.Current to point the monitor elsewhere.</summary>
@@ -60,11 +62,23 @@ namespace MicroCode.Views
 
         public void Kill(string id) { SubAgentHarness.ManageSubagents("kill", id); }
         public void KillAll() { SubAgentHarness.ManageSubagents("kill_all"); }
+        public event Action Changed { add { } remove { } } // today's harness has no events; the monitor polls
     }
 
     public static class SubAgentSources
     {
-        public static ISubAgentSource Current = new HarnessSubAgentSource();
+        /// <summary>The harness behind the monitor. SubAgentEventSource.cs (compiled with ACP_SUBAGENT_API) switches it to
+        /// the event-driven SubAgentHarness from the ACP stream.</summary>
+        public static ISubAgentSource Current = Create();
+
+        static ISubAgentSource Create()
+        {
+#if ACP_SUBAGENT_API
+            return new EventSubAgentSource();
+#else
+            return new HarnessSubAgentSource();
+#endif
+        }
 
         public static string DisplayState(string s)
         {
@@ -117,8 +131,11 @@ namespace MicroCode.Views
             Grid.SetColumn(_detail, 1); _split.Children.Add(_detail);
             SetBody(_split);
             _timer.Tick += delegate { Refresh(false); };
+            var src = SubAgentSources.Current;
+            Action changed = () => Dispatcher.BeginInvoke(new Action(() => Refresh(false)));
+            src.Changed += changed;
             Loaded += delegate { _timer.Start(); };
-            Closed += delegate { _timer.Stop(); };
+            Closed += delegate { _timer.Stop(); src.Changed -= changed; };
             Refresh(true);
         }
 

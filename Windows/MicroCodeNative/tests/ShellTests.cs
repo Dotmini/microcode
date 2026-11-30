@@ -37,6 +37,7 @@ static class ShellTests
             TestSsh();
             TestScience(root);
             TestVsix(root);
+            TestEmbedded();
         }
         catch (Exception ex) { Check(false, "Unhandled exception: " + ex); }
         finally { try { Directory.Delete(root, true); } catch { } }
@@ -260,5 +261,23 @@ static class ShellTests
         Check(conns.Count == 2 && conns[0].Engine == "SQLite" && conns.Any(c => c.Name == "Prod"), "DB connections list: same engine + connection is one entry, most recent first");
         DbConnectionStore.Remove(conns[0].Id);
         Check(DbConnectionStore.Load().Count == 1, "DB connections list: forget removes an entry");
+    }
+
+    static void TestEmbedded()
+    {
+        var a = EmbeddedTools.ParsePlotLine("temp:23.5,hum:40");
+        var b = EmbeddedTools.ParsePlotLine("1.5 2 -3e1");
+        var c = EmbeddedTools.ParsePlotLine("x=1 y=abc z=2");
+        Check(a.Count == 2 && a["temp"] == 23.5 && a["hum"] == 40, "Plotter parses name:value pairs");
+        Check(b.Count == 3 && b["v1"] == 1.5 && b["v3"] == -30, "Plotter parses bare numbers as v1, v2, …");
+        Check(c.Count == 2 && c.ContainsKey("x") && c.ContainsKey("z") && EmbeddedTools.ParsePlotLine("hello world").Count == 0, "Plotter skips non-numeric fields");
+        var secs = EmbeddedTools.ParseSizeA("sketch.elf  :\nsection                size         addr\n.iram0.text           59000   1074266112\n.dram0.data           12000   1073470304\n.flash.text          250000   1074593824\n.debug_info               0            0\nTotal                321000\n");
+        Check(secs.Count == 3 && secs.First(s => s.Name == ".iram0.text").Region == "IRAM" && secs.First(s => s.Name == ".dram0.data").Region == "SRAM" && secs.First(s => s.Name == ".flash.text").Region == "Flash", "ELF size -A sections and regions");
+        var syms = EmbeddedTools.ParseNm("3ffb0000 00000010 b small\n400d0000 00000400 T setup()\n400d1000 00001000 T loop()\n");
+        Check(syms.Count == 3 && syms[0].Name == "loop()" && syms[0].Size == 4096 && syms[2].Type == "b", "nm --size-sort symbols, largest first (demangled names kept)");
+        var parts = EmbeddedTools.ParsePartitionsCsv("# Name, Type, SubType, Offset, Size\nnvs, data, nvs, , 0x5000\nphy_init, data, phy, , 0x1000\nfactory, app, factory, , 1M\nstorage, data, spiffs, , 64K\n");
+        Check(parts.Count == 4 && parts[0].Offset == 0x9000 && parts[1].Offset == 0xE000 && parts[2].Offset == 0x10000 && parts[2].Size == 0x100000 && parts[3].Offset == 0x110000 && parts[3].Size == 0x10000, "ESP-IDF partitions.csv with computed offsets (app 64 KB aligned)");
+        Check(EmbeddedTools.ParseSize("0x6000") == 0x6000 && EmbeddedTools.ParseSize("4K") == 4096 && EmbeddedTools.FormatBytes(1536) == "1.5 KB", "Partition sizes and byte formatting");
+        Check(EmbeddedTools.Boards.Count >= 5 && EmbeddedTools.FindBoard("uno").Fqbn == "arduino:avr:uno" && EmbeddedTools.FindBoard("nope").Id == "esp32" && EmbeddedTools.SketchTemplate(EmbeddedTools.FindBoard("uno")).Contains("LED_PIN = 13"), "Board catalog and sketch template");
     }
 }

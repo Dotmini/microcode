@@ -592,6 +592,9 @@ namespace MicroCode.Views
 
         public static List<InferenceEngine> Scan()
         {
+#if ACP_SUBAGENT_API
+            try { return AcpEngineSource.Scan(); } catch (Exception ex) { Debug.WriteLine("acp engines: " + ex.Message); }
+#endif
             var list = new List<InferenceEngine>();
             Func<string, bool> has = c => LspManager.FindExecutable(c) != null;
             var agy = new InferenceEngine { Name = "Google Antigravity (AGY CLI)", Source = "agy models", Installed = has("agy") };

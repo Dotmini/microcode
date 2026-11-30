@@ -2918,145 +2918,575 @@ namespace MicroCode.Views
         public void Dispose() { Disconnect(); }
     }
 
+    /// <summary>Non-UI parts of the Embed &amp; IoT tools: plotter line parsing, ELF size/nm reports, ESP partition tables,
+    /// board pinouts and sketch templates.</summary>
+    public static class EmbeddedTools
+    {
+        public class ElfSection { public string Name = ""; public long Size, Addr; public string Region = ""; }
+        public class ElfSymbol { public string Name = "", Type = ""; public long Size; }
+        public class Partition { public string Name = "", Type = "", SubType = ""; public long Offset, Size; }
+        public class Board { public string Id, Name, Fqbn, Chip; public long FlashBytes, SramBytes; public string[][] Pins; }
+
+        public static readonly List<Board> Boards = new List<Board>
+        {
+            new Board { Id = "esp32", Name = "ESP32 DevKitC", Fqbn = "esp32:esp32:esp32", Chip = "esp32", FlashBytes = 4L << 20, SramBytes = 520L << 10, Pins = new[] {
+                new[] { "GPIO0", "Boot strap, ADC2_CH1, TOUCH1" }, new[] { "GPIO2", "On-board LED, ADC2_CH2, TOUCH2" }, new[] { "GPIO4", "ADC2_CH0, TOUCH0" },
+                new[] { "GPIO5", "VSPI CS0" }, new[] { "GPIO12", "Strap (flash voltage), ADC2_CH5, HSPI MISO" }, new[] { "GPIO13", "ADC2_CH4, HSPI MOSI" },
+                new[] { "GPIO14", "ADC2_CH6, HSPI CLK" }, new[] { "GPIO15", "Strap, ADC2_CH3, HSPI CS0" }, new[] { "GPIO16", "UART2 RX" }, new[] { "GPIO17", "UART2 TX" },
+                new[] { "GPIO18", "VSPI CLK" }, new[] { "GPIO19", "VSPI MISO" }, new[] { "GPIO21", "I2C SDA" }, new[] { "GPIO22", "I2C SCL" }, new[] { "GPIO23", "VSPI MOSI" },
+                new[] { "GPIO25", "DAC1, ADC2_CH8" }, new[] { "GPIO26", "DAC2, ADC2_CH9" }, new[] { "GPIO27", "ADC2_CH7, TOUCH7" }, new[] { "GPIO32", "ADC1_CH4, TOUCH9" },
+                new[] { "GPIO33", "ADC1_CH5, TOUCH8" }, new[] { "GPIO34", "Input only, ADC1_CH6" }, new[] { "GPIO35", "Input only, ADC1_CH7" }, new[] { "GPIO36 (VP)", "Input only, ADC1_CH0" },
+                new[] { "GPIO39 (VN)", "Input only, ADC1_CH3" }, new[] { "GPIO1 / GPIO3", "UART0 TX / RX (USB serial)" }, new[] { "GPIO6–11", "Internal SPI flash — do not use" } } },
+            new Board { Id = "esp32s3", Name = "ESP32-S3 DevKitC", Fqbn = "esp32:esp32:esp32s3", Chip = "esp32s3", FlashBytes = 8L << 20, SramBytes = 512L << 10, Pins = new[] {
+                new[] { "GPIO0", "Boot strap" }, new[] { "GPIO1–10", "ADC1, TOUCH1–10" }, new[] { "GPIO19 / GPIO20", "USB D- / D+" }, new[] { "GPIO43 / GPIO44", "UART0 TX / RX" },
+                new[] { "GPIO48", "RGB LED (WS2812)" }, new[] { "GPIO8 / GPIO9", "Default I2C SDA / SCL" }, new[] { "GPIO26–32", "Internal flash / PSRAM — do not use" } } },
+            new Board { Id = "uno", Name = "Arduino Uno R3", Fqbn = "arduino:avr:uno", Chip = "atmega328p", FlashBytes = 32L << 10, SramBytes = 2L << 10, Pins = new[] {
+                new[] { "D0 / D1", "UART RX / TX (USB serial)" }, new[] { "D2 / D3", "External interrupts INT0 / INT1 (D3 PWM)" }, new[] { "D5, D6, D9, D10, D11", "PWM" },
+                new[] { "D10–D13", "SPI SS / MOSI / MISO / SCK" }, new[] { "D13", "On-board LED" }, new[] { "A0–A5", "Analog in (10-bit)" }, new[] { "A4 / A5", "I2C SDA / SCL" } } },
+            new Board { Id = "pico", Name = "Raspberry Pi Pico", Fqbn = "rp2040:rp2040:rpipico", Chip = "rp2040", FlashBytes = 2L << 20, SramBytes = 264L << 10, Pins = new[] {
+                new[] { "GP0 / GP1", "UART0 TX / RX" }, new[] { "GP4 / GP5", "I2C0 SDA / SCL" }, new[] { "GP16–19", "SPI0 RX / CS / SCK / TX" }, new[] { "GP25", "On-board LED" },
+                new[] { "GP26–28", "ADC0–ADC2" }, new[] { "All GP pins", "PWM capable, 3.3 V logic" } } },
+            new Board { Id = "nucleo", Name = "STM32 Nucleo-F401RE", Fqbn = "STMicroelectronics:stm32:Nucleo_64", Chip = "stm32f401", FlashBytes = 512L << 10, SramBytes = 96L << 10, Pins = new[] {
+                new[] { "PA2 / PA3", "USART2 TX / RX (ST-LINK VCP)" }, new[] { "PA5", "LD2 user LED, SPI1 SCK" }, new[] { "PC13", "B1 user button" },
+                new[] { "PB8 / PB9", "I2C1 SCL / SDA" }, new[] { "PA0–PA7", "ADC1 channels" } } }
+        };
+
+        public static Board FindBoard(string id) { return Boards.FirstOrDefault(b => b.Id == id) ?? Boards[0]; }
+
+        public static string SketchTemplate(Board b)
+        {
+            string led = b.Id == "uno" ? "13" : b.Id == "pico" ? "25" : b.Id == "nucleo" ? "PA5" : "2";
+            return "// " + b.Name + " — MicroCode Embed & IoT\nconst int LED_PIN = " + led + ";\n\nvoid setup() {\n  Serial.begin(115200);\n  pinMode(LED_PIN, OUTPUT);\n}\n\nvoid loop() {\n  digitalWrite(LED_PIN, HIGH);\n  delay(500);\n  digitalWrite(LED_PIN, LOW);\n  delay(500);\n  Serial.print(\"uptime:\");\n  Serial.println(millis() / 1000.0);\n}\n";
+        }
+
+        /// <summary>Sensor Plotter: "temp:23.5,hum:40", "temp=23.5 hum=40" or plain "1.0 2.0 3.0" (named v1, v2, …).</summary>
+        public static Dictionary<string, double> ParsePlotLine(string line)
+        {
+            var d = new Dictionary<string, double>();
+            if (string.IsNullOrWhiteSpace(line)) return d;
+            var parts = line.Trim().Split(new[] { ',', ' ', '\t', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            int n = 0;
+            foreach (var p in parts)
+            {
+                int sep = p.IndexOfAny(new[] { ':', '=' });
+                string name = sep > 0 ? p.Substring(0, sep).Trim() : null, val = sep > 0 ? p.Substring(sep + 1).Trim() : p.Trim();
+                double v;
+                if (!double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out v)) continue;
+                n++;
+                d[name ?? ("v" + n)] = v;
+            }
+            return d;
+        }
+
+        /// <summary>`size -A` (GNU binutils SysV format): section, size, addr.</summary>
+        public static List<ElfSection> ParseSizeA(string output)
+        {
+            var list = new List<ElfSection>();
+            foreach (var raw in (output ?? "").Replace("\r", "").Split('\n'))
+            {
+                var m = Regex.Match(raw.Trim(), @"^(\.\S+)\s+(\d+)\s+(\d+)$");
+                if (!m.Success) continue;
+                var s = new ElfSection { Name = m.Groups[1].Value, Size = long.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture), Addr = long.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture) };
+                if (s.Size == 0) continue;
+                s.Region = RegionOf(s.Name);
+                list.Add(s);
+            }
+            return list;
+        }
+
+        public static string RegionOf(string section)
+        {
+            string n = section.ToLowerInvariant();
+            if (n.Contains("iram")) return "IRAM";
+            if (n.StartsWith(".text") || n.StartsWith(".rodata") || n.StartsWith(".flash") || n.Contains("irom") || n.Contains("drom") || n == ".init" || n == ".fini" || n.StartsWith(".isr_vector") || n.StartsWith(".arm")) return "Flash";
+            if (n.StartsWith(".data") || n.StartsWith(".bss") || n.Contains("dram") || n.StartsWith(".noinit") || n.StartsWith(".heap") || n.StartsWith(".stack")) return "SRAM";
+            return "Other";
+        }
+
+        /// <summary>`nm --size-sort -S -C` lines "addr size type name", largest first.</summary>
+        public static List<ElfSymbol> ParseNm(string output)
+        {
+            var list = new List<ElfSymbol>();
+            foreach (var raw in (output ?? "").Replace("\r", "").Split('\n'))
+            {
+                var m = Regex.Match(raw.Trim(), @"^[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+(\w)\s+(.+)$");
+                if (!m.Success) continue;
+                list.Add(new ElfSymbol { Size = Convert.ToInt64(m.Groups[1].Value, 16), Type = m.Groups[2].Value, Name = m.Groups[3].Value.Trim() });
+            }
+            return list.OrderByDescending(s => s.Size).ToList();
+        }
+
+        public static long ParseSize(string s)
+        {
+            s = (s ?? "").Trim();
+            if (s.Length == 0) return 0;
+            long mul = 1;
+            char last = char.ToUpperInvariant(s[s.Length - 1]);
+            if (last == 'K') { mul = 1024; s = s.Substring(0, s.Length - 1); }
+            else if (last == 'M') { mul = 1024 * 1024; s = s.Substring(0, s.Length - 1); }
+            long v;
+            if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) v = Convert.ToInt64(s.Substring(2), 16);
+            else v = long.Parse(s, CultureInfo.InvariantCulture);
+            return v * mul;
+        }
+
+        /// <summary>ESP-IDF partitions.csv: blank offsets follow the previous partition (app partitions 64 KB aligned, data 4 KB),
+        /// the table starts at 0x9000.</summary>
+        public static List<Partition> ParsePartitionsCsv(string csv)
+        {
+            var list = new List<Partition>();
+            long next = 0x9000;
+            foreach (var raw in (csv ?? "").Replace("\r", "").Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                var c = line.Split(',').Select(x => x.Trim()).ToArray();
+                if (c.Length < 5) continue;
+                var p = new Partition { Name = c[0], Type = c[1], SubType = c[2] };
+                long align = p.Type == "app" ? 0x10000 : 0x1000;
+                try
+                {
+                    p.Offset = c[3].Length > 0 ? ParseSize(c[3]) : ((next + align - 1) / align) * align;
+                    p.Size = ParseSize(c[4]);
+                }
+                catch (FormatException) { continue; }
+                catch (OverflowException) { continue; }
+                next = p.Offset + p.Size;
+                list.Add(p);
+            }
+            return list;
+        }
+
+        public static string FormatBytes(long b)
+        {
+            if (b >= 1 << 20) return (b / 1048576.0).ToString("0.00", CultureInfo.InvariantCulture) + " MB";
+            if (b >= 1 << 10) return (b / 1024.0).ToString("0.0", CultureInfo.InvariantCulture) + " KB";
+            return b + " B";
+        }
+
+        public static string FindTool(string chip, string tool)
+        {
+            string prefix = chip.StartsWith("esp32s3") ? "xtensa-esp32s3-elf-" : chip.StartsWith("esp32") ? "xtensa-esp32-elf-" : chip.StartsWith("stm32") ? "arm-none-eabi-" : chip == "rp2040" ? "arm-none-eabi-" : chip.StartsWith("atmega") ? "avr-" : "";
+            return StudioProcess.FindExecutable(prefix + tool, "arm-none-eabi-" + tool, tool);
+        }
+    }
+
+    /// <summary>Port of EmbeddedStudioView: board picker, the ten-tool sidebar (DEVELOP · HARDWARE) and the AI panel.</summary>
     public class EmbeddedStudioView : Grid
     {
+        static readonly string[][] Tools =
+        {
+            new[] { "Sketch IDE", "chevron.left.forwardslash.chevron.right", "DEVELOP" }, new[] { "Terminal", "terminal", "DEVELOP" }, new[] { "Plotter", "waveform.path.ecg", "DEVELOP" },
+            new[] { "Pinout", "cpu", "HARDWARE" }, new[] { "ELF Memory", "memorychip", "HARDWARE" }, new[] { "Partitions", "square.split.3x1", "HARDWARE" },
+            new[] { "Flasher", "bolt", "HARDWARE" }, new[] { "Crash Decoder", "ladybug", "HARDWARE" }, new[] { "Wireless OTA", "antenna.radiowaves.left.and.right", "HARDWARE" },
+            new[] { "BLE & NUS", "dot.radiowaves.left.and.right", "HARDWARE" }
+        };
         readonly AppState _app;
         readonly EmbeddedHardwareService _svc = new EmbeddedHardwareService();
-        int _tab;
-        string _selectedPort = "";
+        int _tool;
+        string _selectedPort = "", _toolchain = "arduino-cli", _boardId = Defaults.Str("embeddedBoard", "esp32"), _sketchPath;
         int _baud = 115200;
-        string _tool = "arduino-cli";
-        readonly Border _header = new Border(), _body = new Border();
-        TextBox _monitorOut, _txBox, _targetBox, _crashBox, _elfBox, _decodeOut;
+        bool _showAI = true, _aiBusy;
+        readonly Border _header = new Border(), _sidebar = new Border(), _body = new Border(), _ai = new Border();
+        TextBox _monitorOut, _txBox, _crashBox, _elfBox, _decodeOut, _flashLog, _partBox, _otaIp, _otaPort, _otaBin, _elfPath, _aiInput, _aiOut;
+        MicroCode.Editor.CodeEditorView _sketch;
+        readonly StringBuilder _lineBuf = new StringBuilder();
+        readonly Dictionary<string, List<double>> _series = new Dictionary<string, List<double>>();
+        PlotCanvas _plot;
+        string _elfReport;
+
+        EmbeddedTools.Board Board { get { return EmbeddedTools.FindBoard(_boardId); } }
 
         public EmbeddedStudioView() : this(AppState.Shared) { }
         public EmbeddedStudioView(AppState app)
         {
             _app = app ?? AppState.Shared;
-            Background = Theme.Current.EditorBackground;
+            var t = Theme.Current;
+            Background = t.EditorBackground;
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             Children.Add(_header);
-            Grid.SetRow(_body, 1);
-            Children.Add(_body);
-
+            var split = new Grid();
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(200) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 360 });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            split.Children.Add(_sidebar);
+            Grid.SetColumn(_body, 1); split.Children.Add(_body);
+            Grid.SetColumn(_ai, 2); split.Children.Add(_ai);
+            Grid.SetRow(split, 1); Children.Add(split);
+            _monitorOut = StudioUi.MultiLineEditor("", true, true);
+            _plot = new PlotCanvas(_series);
             _svc.DataReceived += delegate(string chunk)
             {
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    if (_monitorOut != null) { _monitorOut.AppendText(chunk); _monitorOut.ScrollToEnd(); }
+                    _monitorOut.AppendText(chunk); _monitorOut.ScrollToEnd();
+                    FeedPlotter(chunk);
                 }));
             };
             Unloaded += delegate { _svc.Dispose(); };
+            Render();
+        }
+
+        void Render()
+        {
             BuildHeader();
-            RenderTab();
+            RenderSidebar();
+            RenderTool();
+            RenderAI();
         }
 
         void BuildHeader()
         {
-            _header.Child = StudioUi.Header("cpu.fill", "Embed & IoT Studio", "Serial Monitor, Firmware Toolchains & Crash Backtrace Decoder",
-                StudioUi.TabBar(new[] { "Serial & Toolchain", "Backtrace Decoder" }, _tab, delegate(int idx)
-                {
-                    _tab = idx;
-                    BuildHeader();
-                    RenderTab();
-                }));
-        }
-
-        void RenderTab()
-        {
-            if (_tab == 0) RenderMonitorTab();
-            else RenderDecoderTab();
-        }
-
-        void RenderMonitorTab()
-        {
             var t = Theme.Current;
-            string[] ports = EmbeddedHardwareService.ListSerialPorts();
-            if (string.IsNullOrEmpty(_selectedPort) && ports.Length > 0) _selectedPort = ports[0];
-            if (_monitorOut == null) _monitorOut = StudioUi.MultiLineEditor("", true, true);
-
-            var portBtn = V.Button(V.Box(V.H(5, Sym.Icon("cable.connector", 11, t.Accent),
-                V.T(string.IsNullOrEmpty(_selectedPort) ? "No COM Ports" : _selectedPort, 11.5, FontWeights.SemiBold, t.Primary),
-                Sym.Icon("chevron.down", 9, t.Secondary)), V.P(9, 4), t.ControlBackground, 5, t.Separator, 1), null);
-            portBtn.MenuItems = delegate
+            var boardBtn = V.Button(V.Box(V.H(5, Sym.Icon("cpu.fill", 11, t.Accent), V.T(Board.Name, 11.5, FontWeights.SemiBold, t.Primary), Sym.Icon("chevron.down", 9, t.Secondary)), V.P(9, 4), t.ControlBackground, 5, t.Separator, 1), null);
+            boardBtn.MenuItems = () => EmbeddedTools.Boards.Select(b => new MenuItemSpec { Title = b.Name, Checked = b.Id == _boardId, Action = () => { _boardId = b.Id; Defaults.Set("embeddedBoard", b.Id); Render(); } }).ToList();
+            var portBtn = V.Button(V.Box(V.H(5, Sym.Icon("cable.connector", 11, _svc.IsConnected ? t.SysGreen : t.Secondary), V.T(string.IsNullOrEmpty(_selectedPort) ? "No COM Ports" : _selectedPort, 11.5, FontWeights.Medium, t.Primary), Sym.Icon("chevron.down", 9, t.Secondary)), V.P(9, 4), t.ControlBackground, 5, t.Separator, 1), null);
+            portBtn.MenuItems = () =>
             {
                 var ps = EmbeddedHardwareService.ListSerialPorts();
                 if (ps.Length == 0) return new List<MenuItemSpec> { new MenuItemSpec { Title = "No COM ports detected", Disabled = true } };
-                return ps.Select(p => new MenuItemSpec { Title = p, Checked = p == _selectedPort, Action = delegate { _selectedPort = p; RenderMonitorTab(); } }).ToList();
+                return ps.Select(p => new MenuItemSpec { Title = p, Checked = p == _selectedPort, Action = () => { _selectedPort = p; BuildHeader(); } }).ToList();
             };
+            if (string.IsNullOrEmpty(_selectedPort)) { var ps = EmbeddedHardwareService.ListSerialPorts(); if (ps.Length > 0) _selectedPort = ps[0]; }
+            var aiBtn = StudioUi.PillButton("AI", "sparkles", _showAI, () => { _showAI = !_showAI; RenderAI(); BuildHeader(); });
+            _header.Child = StudioUi.Header("cpu.fill", "Embed & IoT Studio", "Sketch IDE, serial telemetry, ELF / partition inspectors, flashing and crash decoding",
+                boardBtn, portBtn, aiBtn);
+        }
 
-            var baudBtn = V.Button(V.Box(V.H(5, V.T(_baud + " baud", 11.5, FontWeights.Medium, t.Primary), Sym.Icon("chevron.down", 9, t.Secondary)), V.P(9, 4), t.ControlBackground, 5, t.Separator, 1), null);
-            baudBtn.MenuItems = delegate
+        void RenderSidebar()
+        {
+            var t = Theme.Current;
+            var col = V.VLead(2);
+            col.Align = Cross.Stretch;
+            string section = null;
+            int sec = 0;
+            for (int i = 0; i < Tools.Length; i++)
             {
-                return EmbeddedHardwareService.SupportedBaudRates.Select(b => new MenuItemSpec { Title = b + " baud", Checked = b == _baud, Action = delegate { _baud = b; RenderMonitorTab(); } }).ToList();
-            };
-
-            var toolBtn = V.Button(V.Box(V.H(5, V.T(_tool, 11.5, FontWeights.Medium, t.Primary), Sym.Icon("chevron.down", 9, t.Secondary)), V.P(9, 4), t.ControlBackground, 5, t.Separator, 1), null);
-            toolBtn.MenuItems = delegate
-            {
-                return new[] { "arduino-cli", "pio", "esptool", "idf.py", "avrdude" }.Select(tl =>
-                    new MenuItemSpec { Title = tl, Checked = tl == _tool, Action = delegate { _tool = tl; RenderMonitorTab(); } }).ToList();
-            };
-
-            var tgtBox = StudioUi.InputBox("Board / FQBN (e.g. esp32:esp32:esp32)", _targetBox != null ? _targetBox.Text : "esp32:esp32:esp32", 180, out _targetBox);
-            var txInput = StudioUi.InputBox("TX serial command...", "", 220, out _txBox);
-
-            var topBar = V.H(6,
-                portBtn, baudBtn,
-                StudioUi.PillButton("Refresh", "arrow.clockwise", false, RenderMonitorTab),
-                StudioUi.PillButton(_svc.IsConnected ? "Disconnect" : "Connect", _svc.IsConnected ? "stop.fill" : "play.fill", true, delegate
+                if (Tools[i][2] != section)
                 {
-                    if (_svc.IsConnected) _svc.Disconnect();
-                    else
-                    {
-                        string err = _svc.Connect(_selectedPort, _baud);
-                        if (err != null) _monitorOut.AppendText("\n[Serial Error] " + err + "\n");
-                        else _monitorOut.AppendText("\n[Connected " + _selectedPort + " @ " + _baud + "]\n");
-                    }
-                    RenderMonitorTab();
-                }),
-                V.Sp(),
-                toolBtn, tgtBox,
-                StudioUi.PillButton("Compile", "hammer.fill", false, delegate { RunTool("compile"); }),
-                StudioUi.PillButton("Flash", "bolt.fill", true, delegate { RunTool("flash"); }));
+                    section = Tools[i][2]; sec++;
+                    col.Children.Add(V.Box(V.H(6, V.Mono("0" + sec, 9.5, FontWeights.Bold, t.Tertiary), V.T(section, 9.5, FontWeights.Bold, t.Secondary)), V.P(8, i == 0 ? 4 : 12, 8, 4), null, 0));
+                }
+                int idx = i;
+                bool on = i == _tool;
+                var row = V.Button(V.Box(V.H(8, Sym.Icon(Tools[i][1], 11, on ? t.Accent : t.Secondary), V.T(Tools[i][0], 12, on ? FontWeights.SemiBold : FontWeights.Normal, on ? t.Primary : t.Secondary)), V.P(10, 6), on ? t.P(0.09) : Brushes.Transparent, 6), () => { _tool = idx; RenderSidebar(); RenderTool(); });
+                col.Children.Add(V.Self(row, Cross.Stretch));
+            }
+            _sidebar.Child = new Border { Child = StudioUi.Scroller(V.Box(col, V.P(8), null, 0)), Background = t.PanelBackground, BorderBrush = t.Separator, BorderThickness = new Thickness(0, 0, 1, 0) };
+        }
 
-            var g = new Grid { Margin = V.P(12) };
+        void RenderTool()
+        {
+            switch (_tool)
+            {
+                case 0: _body.Child = SketchTool(); break;
+                case 1: _body.Child = TerminalTool(); break;
+                case 2: _body.Child = PlotterTool(); break;
+                case 3: _body.Child = PinoutTool(); break;
+                case 4: _body.Child = ElfTool(); break;
+                case 5: _body.Child = PartitionsTool(); break;
+                case 6: _body.Child = FlasherTool(); break;
+                case 7: _body.Child = DecoderTool(); break;
+                case 8: _body.Child = OtaTool(); break;
+                default: _body.Child = BleTool(); break;
+            }
+        }
+
+        static UIElement Title(string title, string sub)
+        {
+            var t = Theme.Current;
+            return V.VLead(2, V.T(title, 13, FontWeights.SemiBold, t.Primary), sub == null ? null : V.T(sub, 10.5, FontWeights.Normal, t.Secondary));
+        }
+
+        static void Detach(FrameworkElement fe)
+        {
+            if (fe == null) return;
+            var p = fe.Parent;
+            if (p is Panel) ((Panel)p).Children.Remove(fe);
+            else if (p is Decorator) ((Decorator)p).Child = null;
+        }
+
+        // ── 01 Sketch IDE ──
+        UIElement SketchTool()
+        {
+            var t = Theme.Current;
+            if (_sketch == null)
+            {
+                _sketch = new MicroCode.Editor.CodeEditorView(Defaults.Str("embeddedSketch_" + _boardId, EmbeddedTools.SketchTemplate(Board)), "cpp", 13);
+                _sketch.TextEdited += text => Defaults.Set("embeddedSketch_" + _boardId, text);
+            }
+            Detach(_sketch);
+            var bar = V.H(6, Title("Embedded Sketch & IDE", _sketchPath ?? "Unsaved sketch · " + Board.Fqbn), V.Sp(),
+                StudioUi.PillButton("Open", "folder", false, () =>
+                {
+                    var dlg = new Microsoft.Win32.OpenFileDialog { Filter = "Sketches (*.ino;*.cpp;*.c;*.h;*.py)|*.ino;*.cpp;*.c;*.h;*.py|All files|*.*" };
+                    if (dlg.ShowDialog() == true) { _sketchPath = dlg.FileName; _sketch.Box.Text = File.ReadAllText(dlg.FileName); RenderTool(); }
+                }),
+                StudioUi.PillButton("Save", "square.and.arrow.down", false, SaveSketch),
+                StudioUi.PillButton("Compile", "hammer.fill", false, () => { if (SaveSketch()) RunTool("compile"); }),
+                StudioUi.PillButton("Upload", "bolt.fill", true, () => { if (SaveSketch()) RunTool("flash"); }));
+            var g = new Grid();
             g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            g.Children.Add(topBar);
-            Grid.SetRow(_monitorOut, 1);
-            _monitorOut.Margin = V.P(0, 8, 0, 8);
-            g.Children.Add(_monitorOut);
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(150) });
+            g.Children.Add(V.Box(bar, V.P(12, 8), t.PanelBackground, 0));
+            Grid.SetRow(_sketch, 1); g.Children.Add(_sketch);
+            Detach(_monitorOut);
+            Grid.SetRow(_monitorOut, 2); g.Children.Add(_monitorOut);
+            return g;
+        }
 
-            var txRow = V.H(6, V.Flex(txInput),
-                StudioUi.PillButton("Send", "paperplane.fill", true, delegate
+        /// <summary>arduino-cli compiles a sketch folder named like its .ino; an unsaved sketch goes to Documents\MicroCode Sketches.</summary>
+        bool SaveSketch()
+        {
+            try
+            {
+                if (_sketchPath == null)
                 {
-                    if (_svc.SendLine(_txBox.Text)) { _monitorOut.AppendText("> " + _txBox.Text + "\n"); _txBox.Text = ""; }
-                    else _monitorOut.AppendText("[Not connected]\n");
-                }),
-                StudioUi.PillButton("Clear", "trash", false, delegate { _monitorOut.Text = ""; }));
-            Grid.SetRow(txRow, 2);
-            g.Children.Add(txRow);
-            _body.Child = g;
+                    string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "MicroCode Sketches", "sketch_" + _boardId);
+                    Directory.CreateDirectory(dir);
+                    _sketchPath = Path.Combine(dir, "sketch_" + _boardId + ".ino");
+                }
+                File.WriteAllText(_sketchPath, _sketch.Box.Text);
+                return true;
+            }
+            catch (IOException ex) { _monitorOut.AppendText("[Save failed] " + ex.Message + "\n"); return false; }
+            catch (UnauthorizedAccessException ex) { _monitorOut.AppendText("[Save failed] " + ex.Message + "\n"); return false; }
         }
 
         void RunTool(string action)
         {
-            string tool = _tool, port = _selectedPort, target = _targetBox.Text, wd = _app.WorkspaceFolder ?? Environment.CurrentDirectory;
-            _monitorOut.AppendText("\n[" + tool + " " + action + "]\n");
+            string tool = _toolchain, port = _selectedPort, target = Board.Fqbn;
+            string wd = _sketchPath != null ? Path.GetDirectoryName(_sketchPath) : (_app.WorkspaceFolder ?? Environment.CurrentDirectory);
+            var log = _tool == 6 && _flashLog != null ? _flashLog : _monitorOut;
+            log.AppendText("\n[" + tool + " " + action + " · " + target + "]\n");
+            if (action == "flash" && _svc.IsConnected) { _svc.Disconnect(); log.AppendText("[Serial port released for upload]\n"); BuildHeader(); }
             Task.Run(delegate
             {
                 var r = EmbeddedHardwareService.RunToolchain(tool, action, port, target, wd, delegate(string line)
                 {
-                    Dispatcher.BeginInvoke(new Action(delegate { _monitorOut.AppendText(line + "\n"); _monitorOut.ScrollToEnd(); }));
+                    Dispatcher.BeginInvoke(new Action(delegate { log.AppendText(line + "\n"); log.ScrollToEnd(); }));
                 });
-                Dispatcher.BeginInvoke(new Action(delegate { _monitorOut.AppendText("[Done exit=" + r.ExitCode + " in " + r.ElapsedMs + "ms]\n"); }));
+                Dispatcher.BeginInvoke(new Action(delegate { log.AppendText((r.ExitCode == -1 && r.StdErr.Length > 0 ? r.StdErr + "\n" : "") + "[Done exit=" + r.ExitCode + " in " + r.ElapsedMs + "ms]\n"); log.ScrollToEnd(); }));
             });
         }
 
-        void RenderDecoderTab()
+        // ── 02 Serial Terminal ──
+        UIElement TerminalTool()
+        {
+            var t = Theme.Current;
+            var baudBtn = V.Button(V.Box(V.H(5, V.T(_baud + " baud", 11.5, FontWeights.Medium, t.Primary), Sym.Icon("chevron.down", 9, t.Secondary)), V.P(9, 4), t.ControlBackground, 5, t.Separator, 1), null);
+            baudBtn.MenuItems = () => EmbeddedHardwareService.SupportedBaudRates.Select(b => new MenuItemSpec { Title = b + " baud", Checked = b == _baud, Action = () => { _baud = b; RenderTool(); } }).ToList();
+            string prevTx = _txBox != null ? _txBox.Text : "";
+            var txInput = StudioUi.InputBox("TX serial command...", prevTx, 220, out _txBox);
+            Action send = () =>
+            {
+                if (_svc.SendLine(_txBox.Text)) { _monitorOut.AppendText("> " + _txBox.Text + "\n"); _txBox.Text = ""; }
+                else _monitorOut.AppendText("[Not connected]\n");
+            };
+            _txBox.KeyDown += (s, e) => { if (e.Key == Key.Enter) { send(); e.Handled = true; } };
+            var top = V.H(6, Title("Serial Terminal & Raw Hex", _svc.IsConnected ? "Connected · " + _selectedPort + " @ " + _baud : "Not connected"), V.Sp(), baudBtn,
+                StudioUi.PillButton(_svc.IsConnected ? "Disconnect" : "Connect", _svc.IsConnected ? "stop.fill" : "play.fill", true, ToggleSerial),
+                StudioUi.PillButton("Hex", "number", false, () =>
+                {
+                    var bytes = Encoding.UTF8.GetBytes(_monitorOut.Text.Length > 4096 ? _monitorOut.Text.Substring(_monitorOut.Text.Length - 4096) : _monitorOut.Text);
+                    var sb = new StringBuilder();
+                    for (int i = 0; i < bytes.Length; i += 16)
+                    {
+                        sb.Append(i.ToString("X6")).Append("  ");
+                        for (int j = i; j < Math.Min(i + 16, bytes.Length); j++) sb.Append(bytes[j].ToString("X2")).Append(' ');
+                        sb.Append('\n');
+                    }
+                    MessageBox.Show(Window.GetWindow(this), sb.Length > 0 ? sb.ToString() : "(no data)", "Raw Hex (last 4 KB)");
+                }),
+                StudioUi.PillButton("Clear", "trash", false, () => _monitorOut.Text = ""));
+            var g = new Grid { Margin = V.P(12) };
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.Children.Add(top);
+            Detach(_monitorOut);
+            _monitorOut.Margin = V.P(0, 8, 0, 8);
+            Grid.SetRow(_monitorOut, 1); g.Children.Add(_monitorOut);
+            var tx = V.H(6, V.Flex(txInput), StudioUi.PillButton("Send", "paperplane.fill", true, send));
+            Grid.SetRow(tx, 2); g.Children.Add(tx);
+            return g;
+        }
+
+        void ToggleSerial()
+        {
+            if (_svc.IsConnected) { _svc.Disconnect(); _monitorOut.AppendText("\n[Disconnected]\n"); }
+            else
+            {
+                string err = _svc.Connect(_selectedPort, _baud);
+                _monitorOut.AppendText(err != null ? "\n[Serial Error] " + err + "\n" : "\n[Connected " + _selectedPort + " @ " + _baud + "]\n");
+            }
+            BuildHeader(); RenderTool();
+        }
+
+        // ── 03 Sensor Plotter ──
+        void FeedPlotter(string chunk)
+        {
+            _lineBuf.Append(chunk);
+            string all = _lineBuf.ToString();
+            int nl = all.LastIndexOf('\n');
+            if (nl < 0) return;
+            _lineBuf.Clear(); _lineBuf.Append(all.Substring(nl + 1));
+            foreach (var line in all.Substring(0, nl).Split('\n'))
+                foreach (var kv in EmbeddedTools.ParsePlotLine(line))
+                {
+                    List<double> s;
+                    if (!_series.TryGetValue(kv.Key, out s)) { if (_series.Count >= 8) continue; s = new List<double>(); _series[kv.Key] = s; }
+                    s.Add(kv.Value);
+                    if (s.Count > 600) s.RemoveAt(0);
+                }
+            if (_tool == 2) _plot.InvalidateVisual();
+        }
+
+        UIElement PlotterTool()
+        {
+            var t = Theme.Current;
+            var top = V.H(6, Title("High-Speed Sensor Plotter", "Plots numbers from serial lines: \"temp:23.5,hum:40\", \"a=1 b=2\" or \"1.0 2.0\""), V.Sp(),
+                StudioUi.PillButton(_svc.IsConnected ? "Disconnect" : "Connect", _svc.IsConnected ? "stop.fill" : "play.fill", true, ToggleSerial),
+                StudioUi.PillButton("Clear", "trash", false, () => { _series.Clear(); _plot.InvalidateVisual(); }));
+            var g = new Grid { Margin = V.P(12) };
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            g.Children.Add(top);
+            Detach(_plot);
+            var frame = new Border { Child = _plot, Margin = V.P(0, 10, 0, 0), CornerRadius = new CornerRadius(8), BorderBrush = t.Separator, BorderThickness = new Thickness(1), Background = t.P(0.02) };
+            Grid.SetRow(frame, 1); g.Children.Add(frame);
+            return g;
+        }
+
+        // ── 04 Pinout ──
+        UIElement PinoutTool()
+        {
+            var t = Theme.Current;
+            var b = Board;
+            var col = V.VLead(4, Title("Interactive GPIO Pinout", b.Name + " · " + b.Chip.ToUpperInvariant() + " · Flash " + EmbeddedTools.FormatBytes(b.FlashBytes) + " · SRAM " + EmbeddedTools.FormatBytes(b.SramBytes)), new Border { Height = 8 });
+            col.Align = Cross.Stretch;
+            for (int i = 0; i < b.Pins.Length; i++)
+            {
+                var pin = V.Mono(b.Pins[i][0], 12, FontWeights.SemiBold, t.Accent); pin.Width = 150;
+                bool warn = b.Pins[i][1].Contains("do not use") || b.Pins[i][1].Contains("Strap");
+                col.Children.Add(V.Self(V.Box(V.H(10, pin, V.Flex(V.Wrap(V.T(b.Pins[i][1], 11.5, FontWeights.Normal, warn ? t.SysOrange : t.Primary), TextAlignment.Left))), V.P(10, 6), i % 2 == 0 ? t.P(0.03) : Brushes.Transparent, 5), Cross.Stretch));
+            }
+            col.Children.Add(V.Box(V.T("Orange rows are strapping or reserved pins — check them before wiring.", 10.5, FontWeights.Normal, t.Secondary), V.P(0, 10, 0, 0), null, 0));
+            return StudioUi.Scroller(V.Box(col, V.P(14), null, 0));
+        }
+
+        // ── 05 ELF Memory ──
+        UIElement ElfTool()
+        {
+            var t = Theme.Current;
+            var input = StudioUi.InputBox("Path to the compiled .elf", _elfPath != null ? _elfPath.Text : "", 260, out _elfPath);
+            var report = new Border();
+            var col = V.VLead(10,
+                V.Self(V.H(6, Title("ELF Memory & Symbol Map", "size -A and nm --size-sort for " + Board.Name), V.Sp()), Cross.Stretch),
+                V.Self(V.H(6, V.Flex(input), StudioUi.PillButton("Browse…", "folder", false, () =>
+                {
+                    var dlg = new Microsoft.Win32.OpenFileDialog { Filter = "ELF (*.elf)|*.elf|All files|*.*" };
+                    if (dlg.ShowDialog() == true) _elfPath.Text = dlg.FileName;
+                }), StudioUi.PillButton("Profile ELF", "memorychip", true, () => ProfileElf(report))), Cross.Stretch),
+                V.Self(report, Cross.Stretch));
+            col.Align = Cross.Stretch;
+            if (_elfReport != null) report.Child = V.Wrap(V.Mono(_elfReport, 11, FontWeights.Normal, t.P(0.9)), TextAlignment.Left);
+            else report.Child = V.T("NO COMPILED .ELF ARTIFACT LOADED — compile the sketch, then pick its .elf (arduino-cli: build folder, PlatformIO: .pio\\build).", 11, FontWeights.Normal, t.Secondary);
+            return StudioUi.Scroller(V.Box(col, V.P(14), null, 0));
+        }
+
+        void ProfileElf(Border target)
+        {
+            var t = Theme.Current;
+            string elf = _elfPath.Text.Trim();
+            if (!File.Exists(elf)) { target.Child = V.T("File not found: " + elf, 11, FontWeights.Normal, t.SysOrange); return; }
+            var b = Board;
+            target.Child = V.T("Profiling…", 11, FontWeights.Normal, t.Secondary);
+            Task.Run(() =>
+            {
+                string size = EmbeddedTools.FindTool(b.Chip, "size"), nm = EmbeddedTools.FindTool(b.Chip, "nm");
+                if (size == null) return "No binutils 'size' found on PATH (install the board's toolchain, e.g. xtensa-esp32-elf or arm-none-eabi).";
+                var secs = EmbeddedTools.ParseSizeA(StudioProcess.Run(size, "-A " + StudioProcess.QuoteArg(elf), null, 20000, null).StdOut);
+                var sb = new StringBuilder();
+                long flash = secs.Where(s => s.Region == "Flash").Sum(s => s.Size), sram = secs.Where(s => s.Region == "SRAM").Sum(s => s.Size), iram = secs.Where(s => s.Region == "IRAM").Sum(s => s.Size);
+                sb.AppendLine("FLASH  " + EmbeddedTools.FormatBytes(flash) + " / " + EmbeddedTools.FormatBytes(b.FlashBytes) + "  (" + (b.FlashBytes > 0 ? (100.0 * flash / b.FlashBytes).ToString("0.0", CultureInfo.InvariantCulture) : "?") + "%)");
+                sb.AppendLine("SRAM   " + EmbeddedTools.FormatBytes(sram) + " / " + EmbeddedTools.FormatBytes(b.SramBytes) + "  (" + (b.SramBytes > 0 ? (100.0 * sram / b.SramBytes).ToString("0.0", CultureInfo.InvariantCulture) : "?") + "%)");
+                if (iram > 0) sb.AppendLine("IRAM   " + iram + " exact bytes (ISR / fast exec)");
+                sb.AppendLine().AppendLine("ELF LINKER SECTIONS (" + secs.Count + ")");
+                foreach (var s in secs) sb.AppendLine("  " + s.Name.PadRight(24) + s.Size.ToString().PadLeft(10) + " B   " + s.Region);
+                if (nm != null)
+                {
+                    var syms = EmbeddedTools.ParseNm(StudioProcess.Run(nm, "--size-sort -S -C " + StudioProcess.QuoteArg(elf), null, 30000, null).StdOut);
+                    sb.AppendLine().AppendLine("TOP SYMBOL MEMORY CONSUMERS");
+                    foreach (var s in syms.Take(40)) sb.AppendLine("  " + s.Size.ToString().PadLeft(8) + " B  " + s.Type + "  " + s.Name);
+                }
+                return sb.ToString();
+            }).ContinueWith(tk => Dispatcher.BeginInvoke(new Action(() => { _elfReport = tk.IsFaulted ? tk.Exception.GetBaseException().Message : tk.Result; target.Child = V.Wrap(V.Mono(_elfReport, 11, FontWeights.Normal, t.P(0.9)), TextAlignment.Left); })));
+        }
+
+        // ── 06 Partitions ──
+        UIElement PartitionsTool()
+        {
+            var t = Theme.Current;
+            if (_partBox == null)
+            {
+                _partBox = StudioUi.MultiLineEditor("# Name,   Type, SubType, Offset,  Size\nnvs,      data, nvs,     0x9000,  0x5000\notadata,  data, ota,     0xe000,  0x2000\napp0,     app,  ota_0,   0x10000, 0x140000\napp1,     app,  ota_1,   0x150000,0x140000\nspiffs,   data, spiffs,  0x290000,0x160000\n", false, true);
+                _partBox.Height = 150;
+            }
+            Detach(_partBox);
+            var table = new Border();
+            Action render = () =>
+            {
+                var parts = EmbeddedTools.ParsePartitionsCsv(_partBox.Text);
+                var col = V.VLead(4);
+                col.Align = Cross.Stretch;
+                long flash = Board.FlashBytes, end = 0;
+                foreach (var p in parts)
+                {
+                    end = Math.Max(end, p.Offset + p.Size);
+                    var bar = new Border { Height = 6, CornerRadius = new CornerRadius(3), Background = p.Type == "app" ? t.Accent : t.SysPurple, HorizontalAlignment = HorizontalAlignment.Left, Width = Math.Max(4, 260.0 * p.Size / Math.Max(1, flash)) };
+                    col.Children.Add(V.Self(V.H(10, V.Mono(p.Name, 11.5, FontWeights.SemiBold, t.Primary), V.Mono(p.Type + "/" + p.SubType, 10.5, FontWeights.Normal, t.Secondary), V.Sp(),
+                        V.Mono("0x" + p.Offset.ToString("X"), 10.5, FontWeights.Normal, t.Secondary), V.Mono(EmbeddedTools.FormatBytes(p.Size), 10.5, FontWeights.Medium, t.Primary), bar), Cross.Stretch));
+                }
+                col.Children.Add(V.T(end > flash ? "Table ends at 0x" + end.ToString("X") + " — beyond the " + EmbeddedTools.FormatBytes(flash) + " flash of " + Board.Name + "." : "Uses " + EmbeddedTools.FormatBytes(end) + " of " + EmbeddedTools.FormatBytes(flash) + " flash.", 11, FontWeights.Medium, end > flash ? t.SysRed : t.SysGreen));
+                table.Child = col;
+            };
+            _partBox.TextChanged += delegate { render(); };
+            render();
+            var col2 = V.VLead(10, V.Self(V.H(6, Title("Flash Memory & Partitions", "ESP-IDF partitions.csv (blank offsets are computed)"), V.Sp(), StudioUi.PillButton("Open CSV…", "folder", false, () =>
+            {
+                var dlg = new Microsoft.Win32.OpenFileDialog { Filter = "Partition table (*.csv)|*.csv" };
+                if (dlg.ShowDialog() == true) _partBox.Text = File.ReadAllText(dlg.FileName);
+            })), Cross.Stretch), V.Self(_partBox, Cross.Stretch), V.Self(table, Cross.Stretch));
+            col2.Align = Cross.Stretch;
+            return StudioUi.Scroller(V.Box(col2, V.P(14), null, 0));
+        }
+
+        // ── 07 Flasher ──
+        UIElement FlasherTool()
+        {
+            var t = Theme.Current;
+            if (_flashLog == null) _flashLog = StudioUi.MultiLineEditor("", true, true);
+            Detach(_flashLog);
+            var toolBtn = V.Button(V.Box(V.H(5, V.T(_toolchain, 11.5, FontWeights.Medium, t.Primary), Sym.Icon("chevron.down", 9, t.Secondary)), V.P(9, 4), t.ControlBackground, 5, t.Separator, 1), null);
+            toolBtn.MenuItems = () => new[] { "arduino-cli", "pio", "esptool", "idf.py", "avrdude" }.Select(tl => new MenuItemSpec { Title = tl, Checked = tl == _toolchain, Action = () => { _toolchain = tl; RenderTool(); } }).ToList();
+            var top = V.H(6, Title("Hardware Flasher (Smart Arbiter)", Board.Fqbn + " on " + (string.IsNullOrEmpty(_selectedPort) ? "no port" : _selectedPort) + " — the serial monitor is released during upload"), V.Sp(), toolBtn,
+                StudioUi.PillButton("Compile", "hammer.fill", false, () => RunTool("compile")),
+                StudioUi.PillButton("Flash", "bolt.fill", true, () => RunTool("flash")),
+                StudioUi.PillButton("Erase", "trash", false, () => { if (MessageBox.Show(Window.GetWindow(this), "Erase the whole flash of the board on " + _selectedPort + "?", "Flasher", MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes) RunTool("erase"); }));
+            var g = new Grid { Margin = V.P(12) };
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            g.Children.Add(top);
+            _flashLog.Margin = V.P(0, 8, 0, 0);
+            Grid.SetRow(_flashLog, 1); g.Children.Add(_flashLog);
+            return g;
+        }
+
+        // ── 08 Crash Decoder ──
+        UIElement DecoderTool()
         {
             if (_crashBox == null)
             {
@@ -3064,9 +3494,10 @@ namespace MicroCode.Views
                 _crashBox.Height = 140;
             }
             if (_decodeOut == null) _decodeOut = StudioUi.MultiLineEditor("", true, true);
+            Detach(_crashBox); Detach(_decodeOut);
             var elfInput = StudioUi.InputBox("Optional .elf path for addr2line symbol resolution", _elfBox != null ? _elfBox.Text : "", 300, out _elfBox);
-
             var col = V.VLead(8,
+                Title("Crash & Panic Decoder", "ESP32 Guru Meditation, ARM HardFault — paste the serial log"),
                 V.H(8, V.Flex(elfInput), StudioUi.PillButton("Decode Backtrace", "ladybug", true, delegate
                 {
                     var d = EmbeddedHardwareService.DecodeBacktrace(_crashBox.Text, _elfBox.Text);
@@ -3083,7 +3514,163 @@ namespace MicroCode.Views
                 _crashBox,
                 _decodeOut);
             col.Margin = V.P(12);
-            _body.Child = StudioUi.Scroller(col);
+            return StudioUi.Scroller(col);
+        }
+
+        // ── 09 Wireless OTA ──
+        UIElement OtaTool()
+        {
+            var t = Theme.Current;
+            var ip = StudioUi.InputBox("Device IP (e.g. 192.168.1.42)", _otaIp != null ? _otaIp.Text : "", 160, out _otaIp);
+            var port = StudioUi.InputBox("Port", _otaPort != null ? _otaPort.Text : "3232", 60, out _otaPort);
+            var bin = StudioUi.InputBox("Firmware .bin", _otaBin != null ? _otaBin.Text : "", 260, out _otaBin);
+            if (_flashLog == null) _flashLog = StudioUi.MultiLineEditor("", true, true);
+            Detach(_flashLog);
+            _flashLog.Height = 220;
+            var col = V.VLead(10,
+                Title("Wireless OTA & IoT Discovery", "ArduinoOTA / ESPOTA upload over Wi-Fi (espota.py from the ESP32 core). mDNS discovery is not available in the Windows build — enter the device IP."),
+                V.Self(V.H(6, V.Flex(ip), port), Cross.Stretch),
+                V.Self(V.H(6, V.Flex(bin), StudioUi.PillButton("Browse…", "folder", false, () =>
+                {
+                    var dlg = new Microsoft.Win32.OpenFileDialog { Filter = "Firmware (*.bin)|*.bin" };
+                    if (dlg.ShowDialog() == true) _otaBin.Text = dlg.FileName;
+                }), StudioUi.PillButton("Upload OTA", "antenna.radiowaves.left.and.right", true, UploadOta)), Cross.Stretch),
+                V.Self(_flashLog, Cross.Stretch));
+            col.Align = Cross.Stretch;
+            return StudioUi.Scroller(V.Box(col, V.P(14), null, 0));
+        }
+
+        void UploadOta()
+        {
+            string ip = _otaIp.Text.Trim(), bin = _otaBin.Text.Trim(), port = _otaPort.Text.Trim();
+            if (ip.Length == 0 || !File.Exists(bin)) { _flashLog.AppendText("Enter the device IP and pick a firmware .bin.\n"); return; }
+            string espota = StudioProcess.FindExecutable("espota.exe", "espota");
+            string exe, args = "-i " + StudioProcess.QuoteArg(ip) + " -p " + (port.Length > 0 ? port : "3232") + " -f " + StudioProcess.QuoteArg(bin) + " -d -r";
+            if (espota != null) exe = espota;
+            else
+            {
+                string py = StudioProcess.FindExecutable("python", "py");
+                string script = null;
+                string arduino15 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Arduino15", "packages", "esp32", "hardware", "esp32");
+                if (Directory.Exists(arduino15)) script = Directory.GetFiles(arduino15, "espota.py", SearchOption.AllDirectories).OrderByDescending(x => x).FirstOrDefault();
+                if (py == null || script == null) { _flashLog.AppendText("espota.py not found (install the ESP32 Arduino core) or Python is missing.\n"); return; }
+                exe = py; args = StudioProcess.QuoteArg(script) + " " + args;
+            }
+            _flashLog.AppendText("[OTA → " + ip + "]\n");
+            Task.Run(() => StudioProcess.Run(exe, args, null, 180000, line => Dispatcher.BeginInvoke(new Action(() => { _flashLog.AppendText(line + "\n"); _flashLog.ScrollToEnd(); }))))
+                .ContinueWith(tk => Dispatcher.BeginInvoke(new Action(() => _flashLog.AppendText("[Done exit=" + tk.Result.ExitCode + "]\n"))));
+        }
+
+        // ── 10 BLE & NUS ──
+        UIElement BleTool()
+        {
+            var t = Theme.Current;
+            return V.Box(V.VLead(10, Title("BLE GATT & Wireless NUS", null),
+                V.Wrap(V.T("The macOS build scans BLE peripherals with CoreBluetooth and bridges Nordic UART (NUS) into the serial terminal and plotter. The Windows build has no Bluetooth LE access yet (it needs the WinRT Windows.Devices.Bluetooth APIs). Use a USB serial connection or Wireless OTA meanwhile.", 11.5, FontWeights.Normal, t.Secondary), TextAlignment.Left)), V.P(16), null, 0);
+        }
+
+        // ── AI panel ──
+        void RenderAI()
+        {
+            var t = Theme.Current;
+            if (!_showAI) { _ai.Child = null; return; }
+            if (_aiOut == null) { _aiOut = StudioUi.MultiLineEditor("Ask about your sketch, wiring, a compile error or a crash log. The current sketch, board and the last serial output are sent along.", true, false); }
+            string prev = _aiInput != null ? _aiInput.Text : "";
+            Detach(_aiOut);
+            var input = StudioUi.InputBox("Ask the Embedded AI…", prev, 0, out _aiInput);
+            _aiInput.KeyDown += (s, e) => { if (e.Key == Key.Enter) { AskAI(_aiInput.Text); e.Handled = true; } };
+            var quick = new WrapPanel();
+            foreach (var q in new[] { "Explain this sketch", "Fix the compile error", "Decode the last crash", "Suggest pin wiring" })
+            {
+                string prompt = q;
+                var b = StudioUi.PillButton(q, null, false, () => AskAI(prompt));
+                b.Margin = new Thickness(0, 0, 4, 4);
+                quick.Children.Add(b);
+            }
+            var g = new Grid { Width = 320, Background = t.PanelBackground };
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.Children.Add(V.Box(V.H(6, Sym.Icon("sparkles", 12, t.Accent), V.T("Embedded AI", 12, FontWeights.SemiBold, t.Primary), V.Sp(), _aiBusy ? V.T("Thinking…", 10.5, FontWeights.Normal, t.Secondary) : null), V.P(12, 8), null, 0));
+            var qb = V.Box(quick, V.P(10, 0, 10, 6), null, 0); Grid.SetRow(qb, 1); g.Children.Add(qb);
+            _aiOut.Margin = V.P(10, 0, 10, 6);
+            Grid.SetRow(_aiOut, 2); g.Children.Add(_aiOut);
+            var ib = V.Box(V.H(6, V.Flex(input), StudioUi.PillButton("Ask", "paperplane.fill", true, () => AskAI(_aiInput.Text))), V.P(10, 6, 10, 10), null, 0);
+            Grid.SetRow(ib, 3); g.Children.Add(ib);
+            _ai.Child = new Border { Child = g, BorderBrush = t.Separator, BorderThickness = new Thickness(1, 0, 0, 0) };
+        }
+
+        void AskAI(string question)
+        {
+            if (_aiBusy || string.IsNullOrWhiteSpace(question)) return;
+            string sketch = _sketch != null ? _sketch.Box.Text : Defaults.Str("embeddedSketch_" + _boardId, EmbeddedTools.SketchTemplate(Board));
+            string serial = _monitorOut.Text.Length > 3000 ? _monitorOut.Text.Substring(_monitorOut.Text.Length - 3000) : _monitorOut.Text;
+            string crash = _crashBox != null ? _crashBox.Text : "";
+            string prompt = question.Trim() + "\n\nBoard: " + Board.Name + " (" + Board.Fqbn + ")\n\nSketch:\n```cpp\n" + sketch + "\n```\n" +
+                (serial.Trim().Length > 0 ? "\nLast serial / build output:\n```\n" + serial + "\n```\n" : "") + (crash.Trim().Length > 0 && question.Contains("crash") ? "\nCrash log:\n```\n" + crash + "\n```\n" : "");
+            const string system = "You are the MicroCode Embedded & IoT assistant. Answer for the given board and toolchain; cite pin numbers and register names exactly, mark assumptions, and keep code changes minimal and complete.";
+            _aiBusy = true; _aiOut.Text = "…"; RenderAI();
+            _aiInput.Text = "";
+            Task.Run(() => AgentRunner.Run(new List<ChatMessage> { new ChatMessage { Role = "user", Content = prompt } }, system, false, true, null, new AgentCallbacks(), CancellationToken.None).GetAwaiter().GetResult())
+                .ContinueWith(tk => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _aiBusy = false;
+                    _aiOut.Text = tk.IsFaulted ? "AI request failed: " + tk.Exception.GetBaseException().Message + "\nConfigure a provider in Settings ▸ AI & Agent." : (tk.Result.Text ?? "").Trim();
+                    RenderAI();
+                })));
+        }
+    }
+
+    /// <summary>Line chart of the plotter series (last 600 samples each, auto-scaled).</summary>
+    public class PlotCanvas : FrameworkElement
+    {
+        readonly Dictionary<string, List<double>> _series;
+        static readonly Color[] Palette = { Color.FromRgb(10, 132, 255), Color.FromRgb(50, 215, 75), Color.FromRgb(255, 159, 10), Color.FromRgb(191, 90, 242), Color.FromRgb(255, 69, 58), Color.FromRgb(100, 210, 255), Color.FromRgb(255, 214, 10), Color.FromRgb(255, 55, 95) };
+        public PlotCanvas(Dictionary<string, List<double>> series) { _series = series; ClipToBounds = true; }
+
+        protected override void OnRender(DrawingContext dc)
+        {
+            var t = Theme.Current;
+            double w = ActualWidth, h = ActualHeight;
+            dc.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, w, h));
+            var all = _series.Values.SelectMany(v => v).ToList();
+            if (all.Count == 0 || w < 20 || h < 20)
+            {
+#pragma warning disable 618
+                var ft = new FormattedText("Waiting for numeric serial data…", CultureInfo.InvariantCulture, FlowDirection.LeftToRight, new Typeface("Segoe UI"), 12, t.Secondary);
+#pragma warning restore 618
+                dc.DrawText(ft, new Point((w - ft.Width) / 2, (h - ft.Height) / 2));
+                return;
+            }
+            double min = all.Min(), max = all.Max();
+            if (Math.Abs(max - min) < 1e-9) { max += 1; min -= 1; }
+            var grid = new Pen(t.P(0.08), 1);
+            for (int i = 0; i <= 4; i++) dc.DrawLine(grid, new Point(0, h * i / 4), new Point(w, h * i / 4));
+            int ci = 0;
+            double legendX = 8;
+            foreach (var kv in _series)
+            {
+                var c = Palette[ci++ % Palette.Length];
+                var pts = kv.Value;
+                if (pts.Count > 1)
+                {
+                    var geo = new StreamGeometry();
+                    using (var g = geo.Open())
+                    {
+                        Func<int, Point> P = i => new Point(w * i / Math.Max(1, pts.Count - 1), h - 6 - (h - 12) * (pts[i] - min) / (max - min));
+                        g.BeginFigure(P(0), false, false);
+                        for (int i = 1; i < pts.Count; i++) g.LineTo(P(i), true, false);
+                    }
+                    geo.Freeze();
+                    dc.DrawGeometry(null, new Pen(new SolidColorBrush(c), 1.6), geo);
+                }
+#pragma warning disable 618
+                var label = new FormattedText(kv.Key + " " + (pts.Count > 0 ? pts[pts.Count - 1].ToString("0.###", CultureInfo.InvariantCulture) : ""), CultureInfo.InvariantCulture, FlowDirection.LeftToRight, new Typeface("Consolas"), 11, new SolidColorBrush(c));
+#pragma warning restore 618
+                dc.DrawText(label, new Point(legendX, 6));
+                legendX += label.Width + 14;
+            }
         }
     }
 
@@ -3363,7 +3950,7 @@ namespace MicroCode.Views
             if (d == null) return list;
             foreach (var kv in d.OrderBy(k => k.Key))
             {
-                int n = kv.Value is object[] ? ((object[])kv.Value).Length : kv.Value is Dictionary<string, object> ? ((Dictionary<string, object>)kv.Value).Count : 1;
+                int n = kv.Value is string ? 1 : kv.Value is ICollection ? ((ICollection)kv.Value).Count : 1;
                 list.Add(kv.Key + " (" + n + ")");
             }
             return list;

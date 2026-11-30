@@ -153,7 +153,7 @@ namespace MicroCode.Views
                 side.Children.Add(row);
             }
             side.Children.Add(V.Sp());
-            side.Children.Add(V.T("© 2026 MicroCode · Dotmini Software", 10, FontWeights.Normal, t.S(0.65)));
+            side.Children.Add(V.T("© 2025 MicroCode · Dotmini Software", 10, FontWeights.Normal, t.S(0.65)));
             _sidebar.Child = V.Box(side, V.P(14, 18), null, 0);
 
             // Title bar
@@ -1398,7 +1398,7 @@ namespace MicroCode.Views
                     V.Button(V.H(5, Sym.Icon("globe", 12, t.Accent), V.T("dotmini.net", 12, FontWeights.Medium, t.Accent)), () => OpenUrl("https://dotmini.net"))), V.P(0, 20, 0, 0), null, 0),
                 new Border { Height = 48 },
                 V.T("Dotmini Software", 12, FontWeights.SemiBold, t.Primary),
-                V.Box(V.T("© 2024-2026 Dotmini Software. All rights reserved.", 11, FontWeights.Normal, t.Secondary), V.P(0, 3, 0, 8), null, 0));
+                V.Box(V.T("© 2025 Dotmini Software. All rights reserved.", 11, FontWeights.Normal, t.Secondary), V.P(0, 3, 0, 8), null, 0));
             return V.Self(col, Cross.Stretch);
         }
 
