@@ -1397,36 +1397,8 @@ namespace MicroCode.Views
         // ── running a turn ─────────────────────────────────────────────────────
         string SystemPrompt(string ws, bool plan, bool tools, string userPrompt)
         {
-            string persona = Defaults.Str("agentPersona", "main");
-            var sb = new StringBuilder();
-            sb.Append("You are MicroCode AI — a senior full-stack software engineer integrated into the MicroCode IDE, running natively on Windows.\nYour role is to help the user understand, modify, debug, and build production-quality software.\n\n");
-            sb.Append("## Communication Style\n- Professional, authoritative, and precise. Use structured output: headings and concise bullet points.\n- When the user writes in Thai, respond in Thai. When in English, respond in English.\n- Be direct. No filler. Lead with the most important information.\n");
-            if (tools) sb.Append("- NEVER dump whole source files into the chat: create or change project files with `file_write` / `replace_in_file` directly in the workspace; the IDE shows the edits. Keep chat prose concise.\n");
-            sb.Append("- Use fenced code blocks with a language tag for snippets.\n\n");
-            if (ws != null && tools)
-            {
-                sb.Append("## Workspace\n- Active project: `" + ws + "`. All tool paths are relative to this root; never touch files of other projects.\n- OS: Windows. `shell` runs cmd.exe; use `powershell -NoProfile -Command \"…\"` when PowerShell is needed.\n\n");
-                sb.Append("## Rules\n1. Take action — read files, WRITE changes, RUN commands. Don't just describe.\n2. Read a file before modifying it. Locate code with `grep_search` / `file_search` first and read only the relevant ranges (`start_line` / `end_line`).\n3. Make minimal, targeted edits with `replace_in_file`; use `file_write` for new files or complete rewrites.\n4. After changes, verify by running the build / tests with `shell`. If a command fails, analyse the error and fix it.\n5. Aim to finish in 3–6 iterations; call independent tools together in one turn.\n6. SAFETY: never delete user files or folders blindly (`rmdir /s`, `del /s`, `git clean -fdx` are forbidden); never `git init`, `git commit` or `git push` unless the user asks.\n7. Never write API keys, passwords or tokens into files or logs.\n8. Files protected by Scope Lock cannot be edited; tell the user instead of working around it.\n9. For multi-step implementations keep a checklist in `.microcode/task.md` (check items off `- [x]` only after verification) and summarize the outcome in `.microcode/walkthrough.md`. Do not touch task.md for simple questions.\n");
-                string agentMd = TaskFiles.Exists(ws, "agent.md") ? TaskFiles.Read(ws, "agent.md") : null;
-                if (!string.IsNullOrWhiteSpace(agentMd)) sb.Append("\n## Workspace Agent Directive (.microcode/agent.md)\n" + (agentMd.Length > 8000 ? agentMd.Substring(0, 8000) + "\n…" : agentMd) + "\n");
-            }
-            else if (ws == null) sb.Append("## Workspace\nNo project folder is open, so you cannot read or change files. Answer directly; suggest opening a folder (File → Open Folder) when file access is needed.\n");
-            if (plan)
-                sb.Append("\n[PLAN MODE — MANDATORY ANALYSIS BEFORE PLANNING (ห้ามมั่วเด็ดขาด)]\n1. Research first: explore the REAL workspace with `list_directory_tree`, `file_read`, `grep_search` and `file_search`. Never invent file paths or use generic placeholder steps.\n2. Then reply with the implementation plan in Markdown:\n   # Implementation Plan: <specific title>\n   ## Summary\n   ## User Review Required — breaking changes, trade-offs, decisions\n   ## Open Questions\n   ## Proposed Changes — grouped by component; tag every file `[NEW]`, `[MODIFY]` or `[DELETE]` and say exactly what changes\n   ## Verification Plan — exact build / test commands and manual checks\n3. ZERO MUTATION before approval: do NOT edit files or run mutating commands. The user reviews the plan and clicks Approve before anything is changed.\n");
-            if (persona == "explorer") sb.Append("\n[EXPLORER] Research the codebase read-only and report findings with file:line references. Do not edit files.\n");
-            else if (persona == "reviewer") sb.Append("\n[REVIEWER] Act as a senior code reviewer: find correctness bugs, security issues and risky patterns, most severe first, with file:line references. Do not edit files unless asked.\n");
-            sb.Append(AgentContext.Extra(ws, userPrompt));
-            string mem = AgentMemoryService.FormatForPrompt(userPrompt ?? "", ws, 5);
-            if (!string.IsNullOrEmpty(mem)) sb.Append(mem);
-            if (ws != null && tools)
-            {
-                string repoMap = RepoMapService.BuildRepoMap(ws, 2200);
-                if (!string.IsNullOrEmpty(repoMap)) sb.Append("\n\n").Append(repoMap);
-            }
-            // Shared tasks are explicit, reviewable contracts: only the selected contract, never another person's prompts
-            string teamTask = CollabService.HasShared ? CollabService.Shared.Tasks.ContextForSelectedTask() : null;
-            if (teamTask != null) sb.Append("\n\n").Append(teamTask);
-            return sb.ToString();
+            // stable cacheable prefix + per-request context (AgentPrompt; AgentRunner moves the context into <turn_context>)
+            return AgentPrompt.Build(ws, plan, tools, userPrompt, Defaults.Str("agentPersona", "main"));
         }
 
         void Start(string text, List<string> files, bool? planOverride, Action<ChatMessage> onReply = null)
@@ -1497,8 +1469,7 @@ namespace MicroCode.Views
                 if (task.Status == TaskStatus.RanToCompletion)
                 {
                     var r = task.Result;
-                    var ev = ExecutionEvidenceGuard.CheckCompletion(r.Steps, r.Text);
-                    reply.Content = (ev != null && !ev.Passed && ev.Warnings.Count > 0) ? (r.Text + "\n\n> ⚠️ **Evidence Guard**: " + string.Join("; ", ev.Warnings)) : r.Text;
+                    reply.Content = r.Text; // the claim-vs-evidence check already ran inside the loop (AgentRunner → ClaimCheck)
                     reply.Thinking = r.Thinking; reply.Steps = r.Steps; reply.Model = r.Model;
                     reply.InputTokens = r.InputTokens; reply.OutputTokens = r.OutputTokens; reply.Requests = r.Requests; reply.UsageEstimated = r.Estimated;
                     if (plan && tools && r.Text.Trim().Length > 0) reply.PlanState = "pending";
@@ -1579,7 +1550,7 @@ namespace MicroCode.Views
                 V.Shrink(V.T(AgentRunner.RequestText(step), 10.5, FontWeights.Normal, t.S(0.85))), V.Sp(),
                 V.Box(V.Mono(risk.ToUpperInvariant(), 8.5, FontWeights.Bold, Theme.B(rc)), V.P(5, 2), Theme.B(Theme.WithAlpha(rc, 0.12)), 3.5), toggle);
             var reject = V.Button(V.Box(V.H(4, Sym.Icon("xmark", 8.5, Theme.B(Theme.WithAlpha(Color.FromRgb(255, 69, 58), 0.85)), FontWeights.Bold), V.T("Reject", 10.5, FontWeights.Medium, Theme.B(Theme.WithAlpha(Color.FromRgb(255, 69, 58), 0.85)))), V.P(10, 4), Theme.B(Theme.WithAlpha(Color.FromRgb(255, 69, 58), 0.08)), 5, Theme.B(Theme.WithAlpha(Color.FromRgb(255, 69, 58), 0.2)), 0.5), () => ResolveApproval(false));
-            var always = V.Button(V.Box(V.H(4, Sym.Icon("lock.open", 8.5, t.Secondary), V.T("Always Allow", 10.5, FontWeights.Medium, t.Secondary)), V.P(9, 4), Theme.B(Theme.WithAlpha(Colors.White, 0.04)), 5, Theme.B(Theme.WithAlpha(Colors.White, 0.08)), 0.5), () => { AgentRunner.AlwaysAllow(step.Name); ResolveApproval(true); });
+            var always = V.Button(V.Box(V.H(4, Sym.Icon("lock.open", 8.5, t.Secondary), V.T("Always Allow", 10.5, FontWeights.Medium, t.Secondary)), V.P(9, 4), Theme.B(Theme.WithAlpha(Colors.White, 0.04)), 5, Theme.B(Theme.WithAlpha(Colors.White, 0.08)), 0.5), () => { AgentRunner.AlwaysAllow(step); ResolveApproval(true); });
             always.ToolTip = "Approve " + step.Name + " for the rest of this session";
             var approve = V.Button(V.Box(V.H(4, Sym.Icon("checkmark", 8.5, Brushes.White, FontWeights.Bold), V.T("Approve", 10.5, FontWeights.SemiBold, Brushes.White)), V.P(12, 4), t.Accent, 5), () => ResolveApproval(true));
             approve.ToolTip = "Approve (Enter)";

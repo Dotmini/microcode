@@ -83,22 +83,12 @@ namespace MicroCode.Views
 
         public const string DefaultWalkthrough = "# Walkthrough\n\n## Changes\n- Verified implementation\n\n## Verification\n- Tests passing\n\n## Privacy Audit\n- [x] Zero API keys or secrets detected in artifacts\n";
 
-        /// <summary>AgentService.defaultTaskMarkdown</summary>
+        /// <summary>AgentTaskFile.managedMarkdown: only the objective and an empty Plan section (never a generic checklist).</summary>
         public static string DefaultTask(string objective)
         {
-            string o = string.IsNullOrWhiteSpace(objective) ? "<!-- Describe the objective here -->" : objective.Trim();
-            if (o.Length > 8000) o = o.Substring(0, 8000);
-            return "# Workspace Autonomous Task\n<!-- microcode:managed-task -->\n\n## 📋 Task Overview\n- **Objective**: " + o +
-                "\n- **Status**: 🟡 IN_PROGRESS  <!-- PENDING | IN_PROGRESS | COMPLETED | FAILED -->\n- **Active Owner**: main\n- **Last Updated**: " + DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) +
-                "\n\n---\n\n## 🎯 Scope Boundaries\n- **In Scope**: Targeted changes requested for this objective.\n- **Out of Scope**: Unrelated refactoring, third-party library additions, modifying secrets.\n\n---\n\n" +
-                "## 🚀 Execution Phases & Structured TODOs\n\n### Phase 1: Inspection & Baseline Analysis\n- [ ] **1.1** Inspect workspace files, dependencies, and existing architectural patterns.\n- [ ] **1.2** Check compiler diagnostics, errors, and current git status.\n- [ ] **1.3** Formulate atomic changes and verify preconditions.\n\n" +
-                "### Phase 2: Implementation & Code Changes\n- [ ] **2.1** Implement core changes surgically using targeted edit tools.\n- [ ] **2.2** Ensure full backward compatibility and adhere to project code style.\n- [ ] **2.3** Preserve all existing functionality and comments.\n\n" +
-                "### Phase 3: Verification & Evidence Capture\n- [ ] **3.1** Run build/compilation tool and ensure zero errors.\n- [ ] **3.2** Run test suite to verify no regressions.\n- [ ] **3.3** Verify live app behavior or inspect UI elements.\n\n" +
-                "### Phase 4: Privacy Audit & Completion\n- [ ] **4.1** Verify git diff to ensure no unexpected files were touched.\n- [ ] **4.2** 🔒 **PRIVACY CHECK**: Confirm ZERO API keys, tokens, credentials, or PII are present in `.microcode/` or project files.\n- [ ] **4.3** Mark task as COMPLETED and report verified results.\n\n---\n\n" +
-                "## 🛡️ Active Constraints & Safety Guidelines\n1. **Zero Secret Storage**: Never write passwords, keys, or auth headers into this file.\n2. **Autonomous Execution**: Run build and test tools directly; do not offload execution to the user.\n3. **Evidence-Based Completion**: Mark items `[x]` ONLY after tool verification has succeeded.\n\n---\n\n## 📊 Verification Log\n- Baseline check: Pending\n- Build status: Pending\n- Privacy audit: Clean\n";
+            return AgentTaskFile.ManagedMarkdown(objective, DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture));
         }
 
-        /// <summary>AgentService.defaultAgentMarkdown (tool names adapted to the Windows agent).</summary>
         public static string DefaultAgent()
         {
             return "# MicroCode Workspace Agent Directive\n<!-- microcode:managed-agent -->\n\n## 1. Operating Identity & Core Mandate\n- You are the autonomous MicroCode workspace engineer and code orchestrator.\n- You have direct access to native developer tools (`file_read`, `replace_in_file`, `file_write`, `grep_search`, `shell`).\n- Your core duty is delivering reliable, high-stability code changes backed by verified test and build results.\n\n" +

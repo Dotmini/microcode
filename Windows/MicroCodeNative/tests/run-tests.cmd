@@ -14,6 +14,7 @@ rem   ClaimCheckTests     P1 claim-vs-evidence check on the final answer (mirror
 rem   HarnessParityTests  ConPTY + ANSI stripper, LSP JSON-RPC stdio, SubAgentHarness, ACP, Memory, RepoMap, ARX, Evidence, ComputerUse
 rem   ReleaseTests        version stamping, update feed + SHA-256 checksums, crash reports with redaction, UI Automation names
 rem   SubscriptionTests   Web Subscription (Code Assist, Codex, Claude OAuth), Enterprise gateway, live model lists, Credential Manager
+rem   AgentLoopTests      agent loop parity: retry/Retry-After, failover, continuation, compaction, stall guard, plan-mode gate, parallel tools, turn_context
 setlocal
 set FW=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319
 set WPF=%FW%\WPF
@@ -52,6 +53,8 @@ if errorlevel 1 set FAILED=1
 call :suite ReleaseTests
 if errorlevel 1 set FAILED=1
 call :suite SubscriptionTests
+if errorlevel 1 set FAILED=1
+call :suite AgentLoopTests
 if errorlevel 1 set FAILED=1
 exit /b %FAILED%
 
