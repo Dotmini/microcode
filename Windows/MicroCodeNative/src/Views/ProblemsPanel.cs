@@ -308,7 +308,7 @@ namespace MicroCode.Views
             var fig = new PathFigure { StartPoint = new Point(size / 2, stroke / 2) };
             fig.Segments.Add(new ArcSegment(end, new Size(radius, radius), 0, frac > 0.5, SweepDirection.Clockwise, true));
             var geo = new PathGeometry(); geo.Figures.Add(fig);
-            ring.Children.Add(new Path { Data = geo, Stroke = Theme.B(c), StrokeThickness = stroke, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
+            ring.Children.Add(new System.Windows.Shapes.Path { Data = geo, Stroke = Theme.B(c), StrokeThickness = stroke, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
             var score = V.T(r.QualityScore.ToString(CultureInfo.InvariantCulture), 18, FontWeights.Bold, Theme.B(c));
             score.HorizontalAlignment = HorizontalAlignment.Center; score.VerticalAlignment = VerticalAlignment.Center;
             ring.Children.Add(score);
