@@ -358,22 +358,35 @@ public struct AgentEcosystemConfigView: View {
                 HStack(spacing: 8) {
                     if isActive {
                         Button("Disconnect") {
+                            acpHost.stopActiveAgent()
                             acpHost.activeAgentId = nil
-                            let keyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
+                            let savedNative = UserDefaults.standard.string(forKey: "lastNativeKeyMode")
+                            let fallbackMode = SubscriptionAuthManager.shared.hasAnyConnected ? "subscription" : "direct"
+                            let keyMode = (savedNative?.isEmpty == false && savedNative != "acp") ? savedNative! : fallbackMode
+                            UserDefaults.standard.set(keyMode, forKey: "aiKeyMode")
+                            UserDefaults.standard.set(keyMode, forKey: "lastNativeKeyMode")
                             if keyMode == "subscription", let first = SubscriptionAuthManager.shared.connectedModelInfos().first {
                                 appState.aiProvider = first.aiProviderID
                                 appState.aiModel = first.modelID
+                                SubscriptionAuthManager.shared.activeProvider = first.provider
+                                UserDefaults.standard.set(first.provider.rawValue, forKey: "subscriptionActiveProvider")
+                            } else if keyMode == "enterprise", let prof = EnterpriseAIAuthService.shared.activeProfile {
+                                appState.aiProvider = prof.dialect.brandIconKey
+                                appState.aiModel = prof.defaultModel.isEmpty ? (prof.availableModels.first ?? "gpt-4o") : prof.defaultModel
+                            } else if keyMode == "local" {
+                                appState.aiProvider = "local"
+                                appState.aiModel = LocalLLMService.shared.availableModels.first?.id ?? "local-model"
                             } else if keyMode == "cloud", let first = AIModelCatalog.shared.provider("omni")?.models.first {
                                 appState.aiProvider = "omni"
                                 appState.aiModel = first.id
                             } else {
-                                let byok = AIModelCatalog.shared.providers.filter { !["omni", "agy", "codex", "claude_code", "zed"].contains($0.id) && !(appState.apiKeys[$0.id]?.isEmpty ?? true) }
+                                let byok = AIModelCatalog.shared.providers.filter { !["omni", "agy", "codex", "claude_code", "zed", "local"].contains($0.id) && !(appState.apiKeys[$0.id]?.isEmpty ?? true) }
                                 if let prov = byok.first, let firstM = prov.models.first {
                                     appState.aiProvider = prov.id
                                     appState.aiModel = firstM.id
                                 } else {
                                     appState.aiProvider = "deepseek"
-                                    appState.aiModel = "deepseek-flash"
+                                    appState.aiModel = "deepseek-chat"
                                 }
                             }
                             appState.saveSettings()
@@ -1203,6 +1216,12 @@ public struct AgentEcosystemConfigView: View {
     }
 
     private func connectAgent(type: ACPAgentType) {
+        let prevMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? ""
+        if !prevMode.isEmpty && prevMode != "acp" {
+            UserDefaults.standard.set(prevMode, forKey: "lastNativeKeyMode")
+        }
+        UserDefaults.standard.set("acp", forKey: "aiKeyMode")
+
         let config: ACPAgentConfig
         if let existing = acpHost.registeredConfigs.first(where: { $0.type == type }) {
             config = existing
@@ -1215,7 +1234,7 @@ public struct AgentEcosystemConfigView: View {
                 command: path,
                 arguments: (customArgs[type] ?? "").split(separator: " ").map(String.init),
                 environment: [:],
-                permissionMode: permissionModes[type] ?? .reviewEach,
+                permissionMode: permissionModes[type] ?? .autoApproveReads,
                 isEnabled: true,
                 autoDetected: detectedPaths[type] != nil,
                 lastConnected: Date()
@@ -1238,7 +1257,7 @@ public struct AgentEcosystemConfigView: View {
     private func saveAgentConfig(type: ACPAgentType) {
         let path = customCommand[type] ?? detectedPaths[type] ?? type.defaultCommand
         let args = (customArgs[type] ?? "").split(separator: " ").map(String.init)
-        let mode = permissionModes[type] ?? .reviewEach
+        let mode = permissionModes[type] ?? .autoApproveReads
 
         if let existing = acpHost.registeredConfigs.first(where: { $0.type == type }) {
             let updated = ACPAgentConfig(

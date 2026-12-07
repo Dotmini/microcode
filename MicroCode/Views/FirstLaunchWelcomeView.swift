@@ -1,8 +1,9 @@
 import SwiftUI
+import AppKit
 import AuthenticationServices
 
-/// Optional first-run onboarding. Authentication is offered as a convenience;
-/// dismissing the card leaves the entire local editor available.
+/// Native macOS split-column Welcome screen for MicroCode CoWork Studio.
+/// Local-first by default: users can jump straight into their workspace or optionally sign in.
 struct FirstLaunchWelcomeView: View {
     @EnvironmentObject private var appState: AppState
 
@@ -13,173 +14,293 @@ struct FirstLaunchWelcomeView: View {
     @State private var password = ""
     @State private var statusMessage = ""
     @State private var isWorking = false
+    @State private var isLocalHovered = false
+    @State private var isGoogleHovered = false
 
     var body: some View {
         ZStack {
-            Color.black.opacity(appState.appTheme.isGlass ? 0.62 : 0.72)
-                .ignoresSafeArea()
+            // Native macOS studio surface (no radial nebula or dot-matrix)
+            LinearGradient(
+                colors: [
+                    Color(red: 0.085, green: 0.090, blue: 0.102),
+                    Color(red: 0.062, green: 0.066, blue: 0.076)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
 
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Welcome to MicroCode")
-                            .font(.system(size: 25, weight: .semibold))
-                        Text("An agent-first workspace for understanding, changing, and shipping code.")
-                            .font(.system(size: 13))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+            // Top-right close affordance
+            VStack {
+                HStack {
                     Spacer()
-                    Button {
-                        onComplete()
-                    } label: {
+                    Button(action: onComplete) {
                         Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(.secondary)
-                            .padding(6)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.48))
+                            .frame(width: 28, height: 28)
+                            .background(Color.white.opacity(0.06))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Dismiss Welcome Screen")
+                    .help("Skip and open MicroCode")
                 }
-                .padding(.bottom, 22)
+                .padding(.top, 18)
+                .padding(.trailing, 20)
+                Spacer()
+            }
 
-                VStack(alignment: .leading, spacing: 10) {
-                    welcomeRow("Work with the AI Agent as your primary workspace")
-                    welcomeRow("Open and edit code whenever you need direct control")
-                    welcomeRow("Projects and local editing work without an account")
-                }
-                .padding(.bottom, 24)
-
-                Divider()
-                    .padding(.bottom, 18)
-
-                Text("SIGN IN — OPTIONAL")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(.secondary)
-                    .padding(.bottom, 10)
-
-                VStack(spacing: 9) {
-                    Button(action: startGoogleSignIn) {
-                        HStack(spacing: 9) {
-                            Text("G")
-                                .font(.system(size: 13, weight: .bold))
-                                .frame(width: 18)
-                            Text(isWorking && !showingDotminiID ? "Opening Google…" : "Continue with Google")
-                                .font(.system(size: 12, weight: .medium))
-                            Spacer()
+            // Two-column MicroCode Studio Welcome Layout
+            HStack(spacing: 44) {
+                // Left column: Product identity & CoWork pillars
+                VStack(alignment: .leading, spacing: 22) {
+                    HStack(spacing: 12) {
+                        welcomeEmblem
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("MicroCode")
+                                .font(.system(size: 20, weight: .bold))
+                                .foregroundColor(.white.opacity(0.96))
+                            Text("Native macOS CoWork Studio")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.white.opacity(0.55))
                         }
-                        .frame(height: 38)
-                        .padding(.horizontal, 12)
-                        .background(buttonBackground)
+                    }
+
+                    Text("Think, chat, and build\nin one fast workspace.")
+                        .font(.system(size: 30, weight: .semibold))
+                        .tracking(-0.6)
+                        .lineSpacing(3)
+                        .foregroundColor(.white.opacity(0.96))
+
+                    VStack(alignment: .leading, spacing: 14) {
+                        pillarRow(
+                            icon: "bubble.left.and.text.bubble.right",
+                            tint: Color.white.opacity(0.82),
+                            title: "Chat & CoWork Together",
+                            subtitle: "Review changes, plan features, edit files, and run tools side by side."
+                        )
+                        pillarRow(
+                            icon: "person.2",
+                            tint: Color.white.opacity(0.82),
+                            title: "Parallel Sub-Agents & ACP",
+                            subtitle: "Connect Claude Code, Codex, Gemini CLI, OpenCode, or native sub-agents."
+                        )
+                        pillarRow(
+                            icon: "cpu",
+                            tint: Color.white.opacity(0.82),
+                            title: "Local-First Native Speed",
+                            subtitle: "Pure Swift & Metal with your own subscriptions, API keys, or local models."
+                        )
+                    }
+                    .padding(.top, 4)
+                }
+                .frame(maxWidth: 380, alignment: .leading)
+
+                // Right column: Local-first entry & optional account sync card
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Start Working")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.95))
+                        Text("Jump straight into your projects, or sign in to sync settings.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.58))
+                    }
+                    .padding(.bottom, 4)
+
+                    // Primary Local-First CTA (Crisp monochrome executive button)
+                    Button(action: onComplete) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Text("Start Locally")
+                                .font(.system(size: 13.5, weight: .semibold))
+                        }
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.white.opacity(isLocalHovered ? 1.0 : 0.92))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { isLocalHovered = $0 }
+
+                    HStack(spacing: 10) {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.10))
+                            .frame(height: 1)
+                        Text("optional account sync")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.white.opacity(0.42))
+                            .fixedSize()
+                        Rectangle()
+                            .fill(Color.white.opacity(0.10))
+                            .frame(height: 1)
+                    }
+                    .padding(.vertical, 4)
+
+                    // Optional Google OAuth
+                    Button(action: startGoogleSignIn) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text(isWorking && !showingDotminiID ? "Opening Google…" : "Continue with Google")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundColor(.white.opacity(0.90))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.white.opacity(isGoogleHovered ? 0.11 : 0.065))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(Color.white.opacity(0.10), lineWidth: 0.75)
+                        )
                     }
                     .buttonStyle(.plain)
                     .disabled(isWorking)
+                    .onHover { isGoogleHovered = $0 }
 
+                    // Optional Dotmini ID toggle
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             showingDotminiID.toggle()
                             statusMessage = ""
                         }
                     } label: {
-                        HStack {
-                            Text("Dotmini ID")
-                                .font(.system(size: 12, weight: .medium))
-                            Spacer()
-                            Text(showingDotminiID ? "Hide" : "Sign in")
-                                .font(.system(size: 10))
-                                .foregroundColor(.secondary)
+                        HStack(spacing: 6) {
+                            Image(systemName: "person.crop.circle")
+                                .font(.system(size: 12.5))
+                            Text(showingDotminiID ? "Hide Dotmini ID" : "Sign in with Dotmini ID")
+                                .font(.system(size: 12.5, weight: .medium))
                         }
-                        .frame(height: 38)
-                        .padding(.horizontal, 12)
-                        .background(buttonBackground)
+                        .foregroundColor(.white.opacity(0.76))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.white.opacity(0.04))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 0.75)
+                        )
                     }
                     .buttonStyle(.plain)
-                }
 
-                if showingDotminiID {
-                    VStack(spacing: 9) {
-                        TextField("Email", text: $email)
-                            .textFieldStyle(.plain)
-                            .padding(.horizontal, 11)
-                            .frame(height: 36)
-                            .background(fieldBackground)
+                    if showingDotminiID {
+                        VStack(spacing: 8) {
+                            TextField("Email", text: $email)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                                .background(fieldBackground)
 
-                        SecureField("Password", text: $password)
-                            .textFieldStyle(.plain)
-                            .padding(.horizontal, 11)
-                            .frame(height: 36)
-                            .background(fieldBackground)
+                            SecureField("Password", text: $password)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                                .background(fieldBackground)
 
-                        Button(isWorking ? "Signing in…" : "Sign in with Dotmini ID") {
-                            Task { await signInWithDotminiID() }
+                            Button {
+                                Task { await signInWithDotminiID() }
+                            } label: {
+                                Text(isWorking ? "Signing in…" : "Sign in")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 35)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .fill(Color.accentColor.opacity(email.isEmpty || password.isEmpty || isWorking ? 0.35 : 0.92))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(email.isEmpty || password.isEmpty || isWorking)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .disabled(email.isEmpty || password.isEmpty || isWorking)
+                        .padding(.top, 2)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
-                    .padding(.top, 10)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
 
-                if !statusMessage.isEmpty {
-                    Text(statusMessage)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                        .padding(.top, 10)
+                    if !statusMessage.isEmpty {
+                        Text(statusMessage)
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.68))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-
-                HStack {
-                    Text("You can sign in later from Settings.")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    Button("Continue without signing in") { onComplete() }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .padding(.top, 20)
+                .padding(22)
+                .frame(width: 336)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.white.opacity(0.045))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.09), lineWidth: 0.8)
+                )
             }
-            .padding(28)
-            .frame(width: 500)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(nsColor: appState.appTheme.elevatedBackground))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(Color.primary.opacity(0.12), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(0.4), radius: 28, y: 12)
-            )
-            .padding(30)
+            .padding(.horizontal, 44)
         }
+        .preferredColorScheme(.dark)
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("MicroCodeAccountLoggedIn"))) { _ in
             onComplete()
         }
     }
 
-    private var buttonBackground: some View {
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
-            .fill(Color(nsColor: appState.appTheme.panelBackground))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.12)))
+    private func pillarRow(icon: String, tint: Color, title: String, subtitle: String) -> some View {
+        HStack(alignment: .top, spacing: 11) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(tint)
+                .frame(width: 26, height: 26)
+                .background(tint.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.92))
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white.opacity(0.56))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var welcomeEmblem: some View {
+        if let appIcon = NSApp.applicationIconImage {
+            Image(nsImage: appIcon)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        } else {
+            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundColor(.accentColor)
+                .frame(width: 44, height: 44)
+        }
     }
 
     private var fieldBackground: some View {
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
-            .fill(Color(nsColor: appState.appTheme.workspaceBackground))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.12)))
-    }
-
-    private func welcomeRow(_ text: String) -> some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(Color.secondary.opacity(0.45))
-                .frame(width: 5, height: 5)
-            Text(text)
-                .font(.system(size: 12))
-                .foregroundColor(.primary.opacity(0.9))
-        }
+        RoundedRectangle(cornerRadius: 9, style: .continuous)
+            .fill(Color.white.opacity(0.06))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(Color.white.opacity(0.11), lineWidth: 0.8)
+            )
     }
 
     private func startGoogleSignIn() {
@@ -188,7 +309,7 @@ struct FirstLaunchWelcomeView: View {
         Task { @MainActor in
             do {
                 try await SupabaseAuthService.shared.startOAuth(provider: "google")
-                        isWorking = false
+                isWorking = false
             } catch {
                 isWorking = false
                 statusMessage = error.localizedDescription

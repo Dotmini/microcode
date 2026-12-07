@@ -76,6 +76,7 @@ build/
 !runpod-worker/requirements.txt
 !Welcome.rtf
 logs/
+mono_crash.*.json
 
 # ----- IDE & Editors -----
 .idea/

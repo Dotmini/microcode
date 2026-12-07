@@ -137,6 +137,38 @@ impl McpGatewayState {
 
 // MARK: - Handlers
 
+/// Guard stream that automatically removes the SSE session from `sse_sessions` on client disconnect.
+struct CleanupSseStream {
+    inner: ReceiverStream<Event>,
+    sessions: Arc<RwLock<HashMap<String, mpsc::Sender<Event>>>>,
+    session_id: String,
+}
+
+impl futures::Stream for CleanupSseStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.inner)
+            .poll_next(cx)
+            .map(|opt| opt.map(Ok))
+    }
+}
+
+impl Drop for CleanupSseStream {
+    fn drop(&mut self) {
+        let sessions = Arc::clone(&self.sessions);
+        let session_id = self.session_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                sessions.write().await.remove(&session_id);
+            });
+        }
+    }
+}
+
 /// GET /v1/mcp/sse or GET /v1/mcp
 /// Establishes Server-Sent Events stream for Gemini Spark / Claude
 pub async fn mcp_sse_handler(
@@ -156,7 +188,11 @@ pub async fn mcp_sse_handler(
 
     info!("[MCP Gateway] SSE connection established");
 
-    let stream = ReceiverStream::new(rx).map(Ok);
+    let stream = CleanupSseStream {
+        inner: ReceiverStream::new(rx),
+        sessions: Arc::clone(&gateway.sse_sessions),
+        session_id,
+    };
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
 }
 

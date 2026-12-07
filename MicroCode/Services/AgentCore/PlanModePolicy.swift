@@ -18,9 +18,66 @@ final class PlanModeGate: @unchecked Sendable {
 }
 
 enum PlanModePolicy {
-    /// Marker inserted by the `/plan` slash command (SlashCommandService).
+    /// Marker inserted by the `/plan` slash command or raw `/plan` user input.
     static func isPlanModePrompt(_ content: String) -> Bool {
-        content.contains("[PLAN MODE")
+        if content.contains("[PLAN MODE") { return true }
+        let lower = content.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "/plan" || lower.hasPrefix("/plan ") || lower.hasPrefix("/plan\n")
+    }
+
+    /// Extracts the clean user-visible message from either `/plan <objective>` or legacy expanded `[PLAN MODE ...]` prompts.
+    static func cleanDisplayText(from raw: String) -> (isPlan: Bool, displayText: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower == "/plan" {
+            return (true, "Create an implementation plan")
+        }
+        if lower.hasPrefix("/plan ") || lower.hasPrefix("/plan\n") {
+            let body = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (true, body.isEmpty ? "Create an implementation plan" : body)
+        }
+        if trimmed.hasPrefix("[PLAN MODE") {
+            // Extract `Objective: ...` line before `\n\nEXECUTION INSTRUCTIONS:`
+            var extracted = trimmed
+            if let execRange = extracted.range(of: "\n\nEXECUTION INSTRUCTIONS:") ?? extracted.range(of: "\nEXECUTION INSTRUCTIONS:") {
+                extracted = String(extracted[..<execRange.lowerBound])
+            }
+            if let objRange = extracted.range(of: "Objective:") {
+                extracted = String(extracted[objRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                let lines = extracted.components(separatedBy: .newlines).dropFirst()
+                extracted = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return (true, extracted.isEmpty ? "Plan mode" : extracted)
+        }
+        return (false, raw)
+    }
+
+    /// Expands a compact `/plan <objective>` turn into the full read-only deep-analysis instructions sent ONLY to the AI model.
+    static func modelPromptExpansion(for content: String) -> String {
+        guard isPlanModePrompt(content) else { return content }
+        if content.contains("EXECUTION INSTRUCTIONS:") { return content }
+        let cleaned = cleanDisplayText(from: content).displayText
+        let objective = cleaned.isEmpty ? "the requested task" : cleaned
+        return """
+        [PLAN MODE — MANDATORY DEEP ANALYSIS BEFORE PLANNING (ห้ามมั่วเด็ดขาด)]:
+        Objective: \(objective)
+
+        EXECUTION INSTRUCTIONS:
+        1. PHASE 1: THOROUGH RESEARCH & EXPLORATION FIRST:
+           - You MUST inspect and read the actual workspace codebase using read tools (`list_directory_tree`, `file_read`, `grep_search`, `find_symbol`, `git_status`) to understand existing architecture, dependencies, data models, and logic flow.
+           - NEVER invent file paths or write generic boilerplate steps (such as "Phase 1: Baseline Analysis", "1.1 Inspect files").
+           - The plan MUST be grounded in REAL files, REAL functions, and REAL changes discovered during research.
+        2. PHASE 2: STRUCTURED & CONCRETE IMPLEMENTATION PLAN:
+           - Formulate a detailed plan referencing exact file paths with explicit tags: `[NEW]`, `[MODIFY]`, or `[DELETE]`.
+           - Detail specific methods, structs, and logic changes.
+           - Specify Open Questions & architectural risks.
+           - Specify exact verification commands (e.g. `xcodebuild`, `cargo test`, `swift test`).
+        3. PHASE 3: PRESENT FOR USER APPROVAL:
+           - Present the plan using `create_plan(title: ..., markdown: ...)` and WAIT for user approval.
+        4. ABSOLUTE ZERO CODE MUTATION:
+           - STRICTLY DO NOT edit or modify any files until the user explicitly clicks Approve.
+        """
     }
 
     /// Tools that only read, search, or present the plan.

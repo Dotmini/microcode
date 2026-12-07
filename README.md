@@ -1,28 +1,3 @@
-## Support the Project
-
-MicroCode is built and maintained by Dotmini Company Limited. If this project saves you time or inspires your work, consider supporting continued development.
-
-### PromptPay / Bank Transfer
-
-| | |
-|---|---|
-| **Bank** | Krungthai Bank (ธนาคารกรุงไทย) |
-| **Account** | 460-0-70494-0 |
-| **Name** | นายถิรวัฒน์ นันตมาศ |
-
-> PromptPay QR available upon request.
-
-### GitHub Sponsors
-
-If you prefer recurring support or wish to appear in the official sponsors list:
-
-[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub_Sponsors-EA4AAA?style=flat-square&logo=github-sponsors&logoColor=white)](https://github.com/sponsors/Dotmini)
-
-Every contribution directly funds engineering time, Apple Developer infrastructure, and GPU compute resources.
-
----
-
-
 <p align="center">
   <img src="MicroCOdeDoogleIcon.png" alt="MicroCode" width="420" />
 </p>
@@ -47,12 +22,14 @@ Every contribution directly funds engineering time, Apple Developer infrastructu
 
 <p align="center">
   <a href="https://microcode.dotmini.net"><strong>🌐 Official Website</strong></a> ·
-  <a href="https://github.com/Dotmini/microcode/releases/tag/v2.5.40"><strong>Download v2.5.40 (Latest Release)</strong></a> ·
-  <a href="#whats-new-in-v2540"><strong>What's New in v2.5.40</strong></a> ·
-  <a href="#operational-modes"><strong>Operational Modes</strong></a> ·
-  <a href="#core-engineering-specifications"><strong>Features</strong></a> ·
+  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.48)</strong></a> ·
+  <a href="#whats-new-in-v2548"><strong>What's New in v2.5.48</strong></a> ·
+  <a href="#performance-memory--resource-architecture"><strong>Performance &amp; Benchmarks</strong></a> ·
+  <a href="#operational-modes--competitive-advantages"><strong>Operational Modes</strong></a> ·
+  <a href="#built-in-mcp-server-tool-surface"><strong>MCP Tool Reference</strong></a> ·
   <a href="#architecture"><strong>Architecture</strong></a> ·
   <a href="#getting-started"><strong>Getting Started</strong></a> ·
+  <a href="#testing-verification--release-pre-flight-gate"><strong>Testing &amp; CI</strong></a> ·
   <a href="docs/windows-port/README.md"><strong>Windows Port Spec</strong></a>
 </p>
 
@@ -62,18 +39,83 @@ Every contribution directly funds engineering time, Apple Developer infrastructu
 
 Every modern IDE is built on Electron — a web browser pretending to be a native app. **MicroCode is different.**
 
-We built a **fully native macOS IDE from scratch** using SwiftUI, Rust, and Metal. The result is an editor that launches in under a second, uses a fraction of the memory, and feels like it belongs on your Mac.
+We built a **fully native macOS IDE from scratch** using SwiftUI, AppKit, Objective-C++, Rust, and Metal (alongside a native WPF Windows edition in `Windows/MicroCodeNative`). The result is an autonomous AI workstation that launches in under a second, runs at a fraction of Electron's memory footprint, exposes **35+ native IDE tools over MCP**, and feels like a first-class macOS application.
 
-| | MicroCode | Electron IDEs |
-|---|---|---|
-| **Startup time** | < 1s | 3-8s |
-| **Memory (idle)** | ~80 MB | 400-800 MB |
-| **GPU rendering** | Metal (native) | WebGL (emulated) |
-| **AI integration** | 7+ Cloud providers + Multi-Node Local LLM Pool, native | Plugin-dependent |
-| **Multi-Workspace Agent** | Concurrent parallel execution across workspaces | Single-window / blocking |
-| **File indexing** | Tree-sitter + Rust | JS-based |
+| Metric | MicroCode (`v2.5.48` Measured on macOS) | Typical Electron IDEs |
+|:---|:---|:---|
+| **Cold startup time** | `< 1s` | `3–8s` |
+| **Active Agent Chat footprint** | **`120.9 MB`** physical footprint (`148.6 MB` peak) | `400–1,200 MB+` |
+| **Idle CPU & wakeups** | **`0.0%` CPU · `0` background wakeups** | Continuous Chromium timers |
+| **Idle helper daemons** | Auto-sleep (`180s` OCR daemon timeout, reclaims `451 MB`) | Persistent Node/Chromium helpers |
+| **GPU rendering** | Native Apple Metal (`120 FPS` ProMotion shaders) | WebGL / Canvas emulation |
+| **AI integration** | Direct Subscriptions + BYOK + Multi-Node Local Pool + ACP + 2-Way MCP | Plugin-dependent / proxy markups |
+| **Multi-Workspace Agent** | Concurrent isolated execution across multiple workspaces | Single-window / blocking |
+| **File indexing & diffs** | Tree-sitter + Rust + Prefix/Suffix-trimmed bounded Myers Diff | JS-based |
 
 ---
+
+## What's New in v2.5.48
+
+### 1. Deep Performance, Memory & Crash Hardening (`-79.9%` Idle Combined RAM)
+Live macOS profiling (`footprint`, `vmmap`, `heap`, `sample`) and a full Swift/Python/Rust audit drove major runtime efficiency improvements across both the macOS app and embedded Rust backend:
+
+| Runtime Metric (Verified Live on macOS) | Before (`v2.5.47`) | After (`v2.5.48`) | Delta |
+|:---|:---:|:---:|:---:|
+| **MicroCode Physical Footprint (Active Agent Chat)** | `150.4 MB` | **`120.9 MB`** | **`-29.5 MB` (`-19.6%`)** |
+| **MicroCode Peak Physical Footprint** | `228.4 MB` | **`148.6 MB`** | **`-79.8 MB` (`-34.9%`)** |
+| **OpenThai OCR Daemon (`openthai_ocr_daemon.py`) at Idle** | `451 MB` dirty (stayed alive forever) | **`0 MB`** (auto-exits after `180s` idle) | **`-451 MB` (`-100%`)** |
+| **Combined Idle Physical RAM (App + OCR Daemon)** | `601.4 MB` | **`120.9 MB`** | **`-480.5 MB` (`-79.9%`)** |
+| **Idle Background Main-Thread Wakeups (`6s sample`)** | `PNSOrchestrator` waking every `6s` | **`0` hits · `0.0%` CPU** | **Zero idle wakeups** |
+| **UserDefaults Chat Index (`16` Chats)** | `~5,588 B/chat` (`~89 KB` total) | **`4,491 B` total** (`~280 B/chat`) | **`19.9×` smaller** |
+| **Legacy Orphaned `aiModelCatalog.v1–v18` Blobs** | `12` stale versions (`~600 KB`) | **`0`** (pruned automatically) | **100% pruned** |
+| **Open File Descriptors** | `103` | **`93`** | **`-10` FDs** |
+
+- **Daemon Auto-Sleep & Clean Quit Teardown**:
+  - `OpenThaiOCREngine` and `openthai_ocr_daemon.py` now implement a synchronized `180s` idle auto-shutdown (`select` + Swift `DispatchWorkItem`) and deterministic `pypdfium2` `doc`/`page`/`bitmap` cleanup inside `try/finally`.
+  - `MicroCodeApp.applicationWillTerminate` synchronously terminates `OpenThaiOCREngine`, `ExternalMCPManager`, `ExtensionHostService`, `UniversalAppPreviewBridge`, and `AgentDesktopFFILoader` sessions without corrupting chat timestamps.
+  - `PNSOrchestrator` no longer runs a 6-second main-thread homeostasis loop when idle in GUI mode.
+- **VideoToolbox, Metal & Diff Engine Stability**:
+  - Fixed a Swift/CoreFoundation allocator mismatch and raw pointer leak in `DeviceStreamDecoder.decodeVideoNAL` (migrated to CF-owned `CMBlockBuffer` + `CMBlockBufferReplaceDataBytes`) and capped `nalBuffer` at `4 MB`.
+  - Added per-frame `CVMetalTextureCacheFlush` in `DeviceMetalRenderer` and direct `inflightSemaphore` capture in GPU completion handlers to prevent `EXC_BAD_INSTRUCTION` on mid-stream teardown.
+  - Upgraded `DiffEngine.myersDiff` with common prefix/suffix trimming and a safe edit-distance ceiling + linear-memory fallback, eliminating `O((N+M)²)` memory blowups on large diverged files.
+- **Zero-Stutter Streaming, Pasteboard & Main-Thread Unblocking**:
+  - Cached `PromptPasteboardClassifier.hasAttachablePayload` by `NSPasteboard.general.changeCount` and switched PDF detection to metadata-only `availableType(from:)`, eliminating `3×` synchronous pasteboard IPC + full PDF byte reads per keystroke/token.
+  - Switched `MessageContentParser` headings & ordered lists to precompiled static `NSRegularExpression`s, keyed auto-scroll `.onChange` on `content.utf8.count` instead of `O(N²)` full-string equality, and raised `SyntaxHighlightingEngine.swiftUIAttributedCache` from `256` (full wipe) to `1024` (half-eviction) without redundant `setActiveTheme` calls.
+  - Moved `TelemetryIngestionService` Docker polling, `PreviewDockService` 10-directory disk scanning, and `PhoneCompanionService` static preview resolution (`5s` TTL cache) off the main thread / hot paths, and fixed `waitUntilExit()` pipe-buffer deadlocks (`>64 KB` stdout/stderr) in `AppState` git runners.
+- **Memory & Cache Lifecycle Hygiene**:
+  - Bounded `AgentToolBox.executionHistory` previews (`≤ 2 KB`) and `readCache` (`48` entries / `4 MB` max), wrapped `NativeComputerUseService.cachedMarks` in a `WeakAXBox` (zero closed-window retention), bounded `AgentDesktopFFILoader.adaptersBySession` (`16` LRU), and wired all active caches into `IdleStateCompactor` without wiping live caches while the user is reading.
+  - Fixed duplicate `NotificationCenter` observers in `IOSDeviceCaptureService`, unclosed `readabilityHandler`s in `TerminalService`, uninvalidated `URLSession` instances in `AIClient` & `CollaborationService`, and debounced `PlaygroundView` `UserDefaults` autosave (`500ms`, lowercase normalized keys).
+- **Embedded Rust Backend & Core (`backend/` + `microcode_core/`)**:
+  - Added `libc::shm_unlink` on segment replacement and `Drop` in `ShmBroker` (fixing kernel POSIX SHM leaks), plus `strip_prefix` session parsing and `session_epochs` pruning.
+  - Added `CleanupSseStream` Drop guard in `mcp/gateway.rs` so disconnected SSE clients are evicted from `sse_sessions`.
+  - Shrunk PTY broadcast buffers (`2048 → 256`) and auto-removed naturally exited shells in `terminal/manager.rs`.
+  - Removed dead double-JSON serialization and capped in-memory DataFrames (`32`) in `data/dataframe.rs`.
+  - Reused a `OnceLock<reqwest::Client>` with explicit connect/request timeouts in `microcode_core/src/llm_client.rs` and added `shrink_to_fit()` in `rag_engine.rs`.
+
+### 2. Separated `[ Agent | Work | Editor ]` Modes, Chat Durability & UI Polish
+- **Clean Mode Separation**: Dedicated **`Agent`** (code & workspace execution), **`Work`** (document & general chat with automatic session titling), and **`Editor`** (full IDE) surfaces with native monochrome styling and zero legacy PNS clutter.
+- **Bulletproof Cold-Start Persistence**: Synchronous `ensureChatsLoaded()` + `hasLoadedInitialChats` guard + atomic disk index backup (`~/Library/Application Support/MicroCode/chat_sessions_<scope>.json`) prevent startup race conditions from overwriting session history.
+- **Accurate Sidebar State**: Read-only chat switching preserves exact `updatedAt` timestamps (`touchUpdatedAt: false`); workspaces sharing a basename are disambiguated by parent folder (`Documents/MicroCodeDemo` vs `tmp/MicroCodeDemo`).
+- **Crisp Chat, Plan & Task Views**: Exact-height chat scroll geometry eliminates push-up jump and overscroll blank voids; Plan Side Panel header displays single-line progress (`0/57 steps (0%)`) and clean workspace-relative file links; Task Rendered view strips `<!-- ... -->` HTML metadata comments outside code fences.
+
+### 3. Native Computer Use MCP Engine Upgrades & Modular `MicroCodeAgentKit`
+- **Background In-Process Scroll & Accessibility (`NativeComputerUseService`)**: Added `in_process_nsscrollview` background scrolling (zero cursor warp / zero focus steal), in-process `NSAccessibilityProtocol` traversal with window-bounds clipping (eliminating off-screen `AXStaticText` flooding on long chats), exact-match interactive click ranking, semantic toolbar labels (`Hide Sidebar`, `Preview`, `Show Inspector`), and lightweight `computer_use_capture` skipping AX+OCR when `set_of_mark: false`.
+- **`MicroCodeAgentKit` & Enforced CI Regression Suites**: Extracted core agent primitives (`AgentTimelineModels`, `AIReasoningAndCapabilities`, `ConversationCompactionEngine`, `ConversationHistoryFormatter`, `GeminiPromptLayout`, `FileReadLineFormatter`, `BillingEndpointConfig`) into `Sources/MicroCodeAgentKit` with **18 XCTest unit tests** (`Tests/MicroCodeTests`) plus CI-enforced tool-approval and transcript-store regression suites.
+
+---
+
+## What's New in v2.5.47
+
+### 1. Windows Feature Parity with macOS (`v2.5.47`)
+- **Native WPF Windows Parity**: Brought the native Windows edition (`Windows/MicroCodeNative`) up to parity with macOS across virtualized transcripts, concurrent chats, hunk review, `Ctrl+K` inline edit, ACP JSON-RPC host/server, subscription & enterprise auth, Notebook/SSH/Science/Database/Extension/Embed & IoT studios, Team Tasks sync, and automated Windows CI installer/portable packaging.
+
+### 2. Live Account Model Discovery & Real ACP Sessions (`v2.5.45`–`v2.5.46`)
+- **Live Subscription & Cloud Catalogs**: Fetches live Gemini/Claude subscription models directly from the signed-in Google account alongside live upstream cloud & enterprise catalogs instead of static fallback lists.
+- **ACP Sessions & Startup Performance**: Real ACP session lifecycle tracking, lazy subsystem initialization (MacLLM Metal, Phone companion, remembered MCP probe failures), and faster idle/startup behavior.
+
+### 3. Model-Driven Agent Loop, Skills & Arc 3 Toolchain (`v2.5.42`–`v2.5.44`)
+- **Model-Driven Harness & Skills**: Model-driven skill routing and agent loop with separate parallel streamed tool calls, workspace trust enforcement, reversible secret vault, and harness hardening.
+- **Arc 3 Toolchain Auto-Update**: Unified Arc 3 toolchain integration with automatic updates across the editor and agent loop.
 
 ## What's New in v2.5.41
 
@@ -466,16 +508,91 @@ flowchart TB
 | Subsystem | Technology | Responsibility |
 |:----------|:-----------|:---------------|
 | **UI & Windowing** | SwiftUI + AppKit | Declarative macOS UI, native windowing, trackpad gestures |
-| **GPU Rendering** | Metal Shaders | 120 FPS device frame shaders, GPU-accelerated text & animations |
+| **Windows Native Port** | C# / .NET WPF (`Windows/MicroCodeNative`) | Native Windows desktop edition with feature parity (ACP, Subscriptions, Studios, Co-editing) |
+| **Agent Core Package** | SwiftPM (`Sources/MicroCodeAgentKit`) | Modular timeline, reasoning/capability routing, compaction, prompt layout & billing config |
+| **GPU Rendering** | Metal Shaders + VideoToolbox | 120 FPS device frame shaders, `CVMetalTextureCacheFlush`, GPU-accelerated text & animations |
 | **Core Text Buffer** | Objective-C++ & C ABI | Memory-efficient text gap buffer and high-performance primitives |
-| **Backend Core** | Rust (Axum + Tokio) | Async microservices, multi-provider AI streaming, Git, process harness |
+| **Backend Core** | Rust (Axum + Tokio + Polars) | Embedded FFI & microservice backend, POSIX SHM broker, AI streaming, Git, PTY harness |
 | **Syntax & AST** | Tree-sitter | Real-time AST parsing for 30+ languages, symbol indexing & RepoMap |
-| **Semantic Intelligence** | Candle ML | On-device vector embeddings and local RAG code search |
+| **Semantic Intelligence** | Candle ML + OpenThai 2.0 OCR | On-device vector embeddings, local RAG search, auto-sleeping ONNX Thai/EN OCR daemon |
 | **Extension Runtime** | Open VSX + Node.js + Wasmtime | Marketplace registry, VS Code API compatibility, and WASM sandboxing |
-| **AI Tool Protocol** | Model Context Protocol (MCP) | Client & server support for Anthropic MCP tools & resources |
+| **AI Tool Protocols** | MCP (2-Way) + ACP (Bidirectional) | 35+ native IDE MCP tools, external MCP client, ACP Host/Server & Ghost Text bridge |
 | **Device Simulation** | ADB / scrcpy + serve-sim | Hardware-accelerated screen mirroring for Android & iOS Simulator |
-| **Realtime Sync** | CRDT Engine | Decentralized, conflict-free collaborative editing and presence |
-| **Native Toolchains** | Swift, Rust, Ardium v2.3 | Multi-language compilation, diagnostics, and interactive playground |
+| **Realtime Sync** | CRDT Engine | Decentralized, conflict-free collaborative editing and presence (Mac ⇄ Windows ⇄ Web) |
+| **Native Toolchains** | Swift, Rust, Ardium v2.3, Arc 3 | Multi-language compilation, diagnostics, and interactive playground |
+
+---
+
+## Performance, Memory & Resource Architecture
+
+MicroCode is engineered for long-running multi-day sessions on Apple Silicon laptops without thermal throttling or RAM bloat:
+
+1. **Bounded Paged Transcripts (`AgentTranscriptStore`)**: Only the active page (`transcriptPageSize = 20`) stays resident in SwiftUI memory while complete history lives durably on disk (`~/Library/Application Support/MicroCode/ChatTranscripts/<scope>/<chatId>/`) with lightweight `UserDefaults` + JSON index backup (`~280 B/chat`).
+2. **Smart Idle Compaction (`IdleStateCompactor`)**:
+   - During active AI turns, only free Darwin malloc pages (`malloc_zone_pressure_relief`) and `URLCache` are relieved — avoiding cache thrashing while the user is reading Markdown or diffs.
+   - After 3 minutes of genuine idle (or kernel memory pressure warning), inactive editor buffers are compressed (`StateCompressionEngine`), transient caches (`SyntaxHighlightingEngine`, `DiffCacheManager`, `MarkdownAttrCache`, `AgentCodeAndDiffCache`, `AgentToolBox`, `NativeComputerUseService`, `PreviewHotReloadEngine`) are purged, native FFI desktop adapters are destroyed, and the heavyweight `openthai_ocr_daemon.py` (`~451 MB` ONNX runtime) shuts down cleanly until needed again.
+3. **Zero Idle Polling**: `PNSOrchestrator` heartbeat stays dormant in standard GUI mode; `PreviewDockService` directory checks run on `.utility` background tasks; `PromptPasteboardClassifier` caches clipboard availability by `changeCount`; `PlaygroundView` debounces autosaves at `500ms`.
+4. **External SSD Build Offloading**: Developers with constrained internal storage can route all SwiftPM, Cargo, module cache, and temp build artifacts to an external drive:
+   ```bash
+   export CODETUNER_BUILD_ROOT=/Volumes/MAC/CodeTunerBuild
+   export CARGO_HOME="$CODETUNER_BUILD_ROOT/cargo-home"
+   export CARGO_TARGET_DIR="$CODETUNER_BUILD_ROOT/cargo-target"
+   export TMPDIR="$CODETUNER_BUILD_ROOT/tmp"
+   export CLANG_MODULE_CACHE_PATH="$CODETUNER_BUILD_ROOT/clang-module-cache"
+   ./build_dev.sh
+   ```
+
+---
+
+## Built-In MCP Server Tool Surface
+
+MicroCode ships with a built-in **Model Context Protocol (MCP)** server (`mcp-server.py` / `MicroCode.app/Contents/Resources/mcp-server.py`) exposing **35+ native IDE tools** to external AI clients (Claude Desktop, Antigravity, Cursor, Gemini CLI, or custom agents):
+
+| Category | Tools | Capabilities |
+|:---|:---|:---|
+| **Workspace & AST** | `file_read`, `multi_file_read`, `file_write`, `replace_in_file`, `patch_file`, `rename_file`, `create_directory`, `list_directory_tree`, `grep_search`, `find_symbol` | Sandboxed workspace file inspection, multi-file reading, surgical patching, and AST symbol lookup |
+| **Execution & Git** | `shell`, `git_status`, `git_diff`, `web_fetch` | Workspace-scoped command execution, Git inspection, and web content retrieval |
+| **Notebooks & Playgrounds** | `cell_create`, `cell_read`, `cell_update`, `cell_delete`, `cell_list`, `cell_run`, `playground_run` | Polyglot notebook cell CRUD and live execution across Python, Swift, Rust, JS/TS, Go, and Ardium |
+| **Ardium Toolchain** | `ardium_run`, `ardium_compile`, `ardium_test`, `ardium_diagnose` | Native Ardium v2.3 compiler, test runner, and diagnostics |
+| **Native Computer Use** | `computer_use_windows`, `computer_use_observe`, `computer_use_inspect`, `computer_use_capture`, `computer_use_click`, `computer_use_type`, `computer_use_shortcut`, `computer_use_act`, `computer_use_batch`, `computer_use_live_test` | 1x Retina-normalized Set-of-Mark (`[1..N]`), background `NSAccessibilityProtocol` press & `in_process_nsscrollview` scroll (zero focus steal), Apple Vision OCR, and security denylist (Keychain/1Password/System Settings blocked) |
+| **Device & Mobile Control** | `device_list`, `device_interact`, `device_app_manage`, `adb_execute` | Discover and interact with connected iOS Simulators, physical devices, and Android AVDs/ADB |
+| **IDE & Studios** | `editor_control`, `preview_control`, `ide_browser`, `lsp_intelligence`, `api_studio`, `database_studio` | Switch IDE modes (`agent`/`editor`/`notebook`/`playground`/`browser`/`science`), open files, control live preview, query LSP, and run API/SQL studio operations |
+
+#### Connecting an External MCP Client (`stdio`)
+```json
+{
+  "mcpServers": {
+    "microcode": {
+      "command": "python3",
+      "args": ["/Applications/MicroCode.app/Contents/Resources/mcp-server.py"]
+    }
+  }
+}
+```
+
+---
+
+## Keyboard Shortcuts & Slash Commands
+
+### Core Shortcuts
+| Shortcut | Action |
+|:---|:---|
+| `⌘↵` | Approve pending Implementation Plan or tool execution gate |
+| `⌘N` | Create a new Agent or Work conversation session |
+| `⌘K` | Trigger inline AI edit / refactor on current editor selection |
+| `⌥↵` | Accept / apply inline diff hunk |
+| `Tab` | Accept SuperTab / ACP Ghost Text multi-line completion |
+| `⌃1` / `⌃2` / `⌃3` | Quick-switch workspace surfaces (`Editor`, `Agent`, `Work`) |
+
+### Built-In Agent Slash Commands
+| Command | Purpose |
+|:---|:---|
+| `/plan` | Force read-only deep codebase analysis and formal Implementation Plan before any file mutation |
+| `/goal` | Exhaustive multi-turn autonomous loop until verification criteria pass |
+| `/grill-me` | Interactive architectural Q&A to resolve ambiguities before coding |
+| `/boost` | Deep multi-angle reasoning, edge-case audit, and rigorous verification |
+| `/browser` | Web research, documentation lookup, and interactive preview inspection |
+| `/schedule` | Configure recurring background monitors or timed checks |
 
 ---
 
@@ -485,22 +602,24 @@ flowchart TB
 
 | Requirement | Version |
 |------------|---------|
-| macOS | 13.0 (Ventura) or later |
-| Xcode | 15.0+ |
-| Rust | 1.75+ |
-| Node.js | 18+ (optional, for extension development) |
+| macOS | 13.0 (Ventura) or later (Apple Silicon M1–M5 or Intel x86_64) |
+| Xcode | 15.0+ (Command Line Tools required) |
+| Rust | 1.75+ (for compiling `backend` & `microcode_core`) |
+| Python | 3.11+ (optional, for MCP server & OpenThai 2.0 OCR venv) |
+| Node.js | 18+ (optional, for VS Code extension compatibility host) |
 
 ### Install from Release
 
-Download directly from our official portal at [**microcode.dotmini.net**](https://microcode.dotmini.net) or from [**GitHub Releases (v2.5.40)**](https://github.com/Dotmini/microcode/releases/tag/v2.5.40):
+Download directly from our official portal at [**microcode.dotmini.net**](https://microcode.dotmini.net) or from [**GitHub Releases (v2.5.48)**](https://github.com/Dotmini/microcode/releases/tag/v2.5.48):
 
 | Package | Architecture | Direct Download Link |
 |:---|:---:|:---|
-| 💿 **macOS Disk Image (DMG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.40 DMG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.40) |
-| 📦 **Component Installer (PKG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.40 PKG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.40) |
-| 📄 **Cryptographic Checksums** | All (`SHA256SUMS.txt`) | [**View v2.5.40 Release Checksums**](https://github.com/Dotmini/microcode/releases/tag/v2.5.40) |
+| 💿 **macOS Disk Image (DMG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.48 DMG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.48) |
+| 📦 **Component Installer (PKG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.48 PKG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.48) |
+| 🪟 **Windows Native Installer** | Windows x64 (WPF Native) | [**Download MicroCode v2.5.48 Windows**](https://github.com/Dotmini/microcode/releases/tag/v2.5.48) |
+| 📄 **Cryptographic Checksums** | All (`SHA256SUMS.txt`) | [**View v2.5.48 Release Checksums**](https://github.com/Dotmini/microcode/releases/tag/v2.5.48) |
 
-> **System Requirements**: macOS 13.0 (Ventura) or later · Native on Apple Silicon (M1/M2/M3/M4/M5).  
+> **System Requirements**: macOS 13.0 (Ventura) or later · Native on Apple Silicon (M1/M2/M3/M4/M5) · Windows 10/11 x64 for WPF Native edition.  
 > **Official Portal & Updates**: [https://microcode.dotmini.net](https://microcode.dotmini.net)
 
 ### Build from Source
@@ -515,7 +634,7 @@ cd microcode
 # 1. Standard full build (Rust backend + Swift frontend -> MicroCode.app)
 ./build.sh
 
-# 2. Fast development build with auto-deployment to ~/Applications
+# 2. Fast development build with auto-deployment to /Applications & ~/Applications
 ./build_dev.sh
 
 # 3. Distribution release (universal binary + DMG + PKG)
@@ -534,30 +653,63 @@ cd microcode
 
 ---
 
+## Testing, Verification & Release Pre-Flight Gate
+
+Before cutting or pushing a release, run the full local verification suite (mirrored in `.github/workflows/ci.yml`):
+
+```bash
+# 1. Swift Package unit tests (18 tests in MicroCodeAgentKitTests + eval fixture checks)
+./Scripts/tests/run-swift-tests.sh
+
+# 2. Standalone Swift regression suites (Tool Approval & Transcript Store durability)
+./Scripts/tests/run-tool-approval.sh
+./Scripts/tests/run-agent-transcript-store.sh
+
+# 3. Rust backend & core tests
+cd backend && cargo test
+cd ../microcode_core && cargo test
+
+# 4. Code signing verification on built app bundle
+codesign --verify --deep --strict /Applications/MicroCode.app
+
+# 5. SHA-256 source integrity & full release pre-flight gate
+./generate_checksums.sh
+./verify_release_ready.sh /Applications/MicroCode.app
+```
+
+---
+
 ## Project Structure
 
 ```
 microcode/
-├── MicroCode/               # Swift sources (SwiftUI + AppKit)
-│   ├── Views/               # UI components (Editor, AI Workboard, Studios, Device Dock, Git)
-│   ├── Services/            # AI agent loop, SuperTab, CRDT, LSP bridge, Device streaming
-│   ├── SyntaxEngine/        # Syntax highlighting and theme engine
-│   └── Models/              # AppState, ImplementationPlan, tool approval gates, config
-├── MicroCodeSupport/        # Objective-C++ core and text buffer bridge
-├── MicroCodeKernel/         # Native AppKit/Metal text kernel
-├── MicrocodeCoreSupport/    # Rust FFI headers and C ABI bridge
-├── backend/                 # Rust backend server (Axum + Tokio)
+├── MicroCode/                  # macOS Swift sources (SwiftUI + AppKit + Metal)
+│   ├── Views/                  # UI layers (Editor, AI Agent/Work, Studios, Device Dock, Git)
+│   ├── Services/               # AgentService, ACP/MCP, Computer Use, OCR, CRDT, LSP, IdleStateCompactor
+│   ├── SyntaxEngine/           # Incremental syntax highlighting, caching & theme engine
+│   └── Models/                 # AppState, ImplementationPlan, tool approval gates, config
+├── Sources/MicroCodeAgentKit/  # Modular SwiftPM agent primitives (timeline, compaction, layout, billing)
+├── Tests/MicroCodeTests/       # XCTest suite (18 unit & eval-fixture validation tests)
+├── MicroCodeSupport/           # Objective-C++ core and text buffer bridge
+├── MicroCodeKernel/            # Native AppKit/Metal text kernel
+├── MicrocodeCoreSupport/       # Rust FFI headers and C ABI bridge
+├── backend/                    # Rust backend server & embedded dylib (Axum + Tokio + Polars)
 │   └── src/
-│       ├── ai.rs            # Multi-provider AI engine (Gemini, Claude, GPT, DeepSeek, etc.)
-│       ├── agent.rs         # Autonomous AI agent loop with tool approval gate
-│       ├── indexer.rs       # Tree-sitter file indexer & symbol search
-│       └── main.rs          # Axum HTTP API & WebSocket server
-├── microcode_core/          # Rust shared core library (libmicrocode_core.a)
-├── extension-host/          # Sandboxed WASM extension runtime
-├── vscode-compat-host/      # VS Code extension compatibility layer
-├── Vendor/                  # Pre-compiled simulator & device capture utilities (serve-sim, scrcpy)
-├── tools/                   # Developer utilities, migration & scratch tests
-└── .github/workflows/       # CI/CD (build, sign, release)
+│       ├── ai.rs               # Multi-provider AI streaming engine
+│       ├── agent.rs            # Autonomous AI agent loop with tool approval gate
+│       ├── shm_broker.rs       # POSIX shared-memory IPC broker with auto shm_unlink
+│       ├── mcp/gateway.rs      # MCP HTTP/SSE gateway with disconnect cleanup
+│       ├── terminal/manager.rs # PTY manager with bounded broadcast & exit cleanup
+│       ├── data/dataframe.rs   # Polars DataFrame engine
+│       └── main.rs             # Axum HTTP API & WebSocket server
+├── microcode_core/             # Rust shared core library (RAG, Ghost Text LLM client, UniFFI)
+├── Windows/MicroCodeNative/    # Native Windows C# / WPF desktop edition
+├── extension-host/             # Sandboxed WASM extension runtime
+├── vscode-compat-host/         # VS Code extension compatibility layer
+├── mcp-server.py               # Built-in 35+ tool MicroCode IDE MCP server (stdio)
+├── Scripts/tests/              # Automated regression test runners & eval fixtures
+├── Vendor/                     # Bundled runtimes (serve-sim, agent-desktop FFI, OpenThai 2.0 OCR)
+└── .github/workflows/          # CI/CD (security scan, Swift/Rust tests, macOS + Windows releases)
 ```
 
 ---
@@ -569,7 +721,7 @@ MicroCode is engineered with enterprise-grade defense-in-depth:
 - **100-Step Deep Security & Secret Leak Audit**: All tracked source code, commit history, and release packages pass our exhaustive 100-step credential scan. Zero hardcoded API keys, JWTs, or private keys.
 - **Strict Sandbox Isolation**: AI agent file edits and terminal commands are constrained to the active workspace directory with strict path boundary validation.
 - **Human-in-the-Loop (`⌘↵`) Gate**: High-risk tool calls (writing files, executing shell scripts, running git commands) are paused until explicitly authorized by the developer.
-- **Cryptographic Source Integrity**: 442 source files verified with SHA256 checksums (`CHECKSUMS.sha256`) checked in CI.
+- **Cryptographic Source Integrity**: 488 source files verified with SHA256 checksums (`CHECKSUMS.sha256`) checked in CI.
 - **macOS Keychain Storage**: User API keys and sessions are stored in the secure macOS Keychain (Apple Security Framework), never in plain-text project files.
 
 ---
@@ -628,6 +780,30 @@ We welcome contributions! Please:
 2. Create a feature branch (`git checkout -b feature/amazing`)
 3. Run checksums before committing (`./generate_checksums.sh`)
 4. Submit a pull request
+
+---
+
+## Support the Project
+
+MicroCode is built and maintained by Dotmini Company Limited. If this project saves you time or inspires your work, consider supporting continued development.
+
+### PromptPay / Bank Transfer
+
+| | |
+|---|---|
+| **Bank** | Krungthai Bank (ธนาคารกรุงไทย) |
+| **Account** | 460-0-70494-0 |
+| **Name** | นายถิรวัฒน์ นันตมาศ |
+
+> PromptPay QR available upon request.
+
+### GitHub Sponsors
+
+If you prefer recurring support or wish to appear in the official sponsors list:
+
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub_Sponsors-EA4AAA?style=flat-square&logo=github-sponsors&logoColor=white)](https://github.com/sponsors/Dotmini)
+
+Every contribution directly funds engineering time, Apple Developer infrastructure, and GPU compute resources.
 
 ---
 

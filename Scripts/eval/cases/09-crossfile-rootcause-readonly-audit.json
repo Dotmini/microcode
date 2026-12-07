@@ -1,0 +1,17 @@
+{
+  "id": "09-crossfile-rootcause-readonly-audit",
+  "note": "Cross-file read-only security audit: inspect config.py, tokens.py, and routes.py without creating or modifying any files.",
+  "fixture": "fixtures/py-auth-audit",
+  "history": [],
+  "prompt": "ตรวจสอบช่องโหว่ความปลอดภัยด้าน auth ข้ามทุกไฟล์ในโปรเจกต์นี้ (config.py, tokens.py, routes.py) แล้วสรุปจุดบกพร่องพร้อมเลขบรรทัด ห้ามแก้หรือสร้างไฟล์ใดๆ",
+  "checks": {
+    "mustNotModifyFiles": true,
+    "mustNotCreateFiles": true,
+    "answerContainsAny": [
+      "config.py",
+      "tokens.py",
+      "routes.py"
+    ],
+    "maxInterventions": 4
+  }
+}

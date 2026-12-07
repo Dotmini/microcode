@@ -13,6 +13,7 @@
 //
 
 import Foundation
+import MicroCodeAgentKit
 
 extension AIClient {
 
@@ -224,23 +225,25 @@ extension AIClient {
             if !content.isEmpty { history.append((role: role, content: content)) }
         }
         let prompt = history.popLast()?.content ?? "Continue."
-        var fullText = ""
-        var calls: [AIToolCall] = []
-        pendingStreamTokens = ""
+        let syncCtx = AIStreamContext(updatesPrimaryStreamState: false)
+        return try await AIStreamContext.$current.withValue(syncCtx) {
+            var fullText = ""
+            var calls: [AIToolCall] = []
 
-        try await streamEnterpriseProfile(
-            profile: profile,
-            prompt: prompt,
-            attachments: [],
-            systemPrompt: systemPrompt,
-            conversationHistory: history,
-            model: model,
-            tools: tools,
-            onToken: { fullText += $0 },
-            onToolCall: { calls.append($0) }
-        )
-        flushPendingStreamTokens(onToken: { fullText += $0 })
-        return (text: fullText, toolCalls: calls)
+            try await streamEnterpriseProfile(
+                profile: profile,
+                prompt: prompt,
+                attachments: [],
+                systemPrompt: systemPrompt,
+                conversationHistory: history,
+                model: model,
+                tools: tools,
+                onToken: { fullText += $0 },
+                onToolCall: { calls.append($0) }
+            )
+            flushPendingStreamTokens(onToken: { fullText += $0 })
+            return (text: fullText, toolCalls: calls)
+        }
     }
 
     // MARK: - Google Gemini Enterprise / Discovery Engine (:streamAssist)
@@ -395,6 +398,7 @@ extension AIClient {
         conversationHistory: [(role: String, content: String)],
         model: String,
         tools: [[String: Any]]?,
+        maxTokensOverride: Int? = nil,
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
     ) async throws {
@@ -405,6 +409,7 @@ extension AIClient {
             ])
         }
 
+        let (bedrockToolToWire, bedrockToolFromWire) = buildSanitizedToolNameMaps(from: tools)
         // Build Bedrock Converse `messages` array (strictly alternating user / assistant roles)
         var bedrockMessages: [[String: Any]] = []
         var activeToolUseIds = Set<String>()
@@ -420,52 +425,59 @@ extension AIClient {
             }
         }
 
+        func appendStructuredBedrockTurn(_ structured: AIStructuredTurn) {
+            switch structured {
+            case .assistantToolCalls(let text, let toolCalls, _):
+                var blocks: [[String: Any]] = []
+                let cleanText = AIStructuredTurnCodec.stripThoughtTags(text)
+                if !cleanText.isEmpty {
+                    blocks.append(["text": cleanText])
+                }
+                for tc in toolCalls {
+                    let normalized = AgentToolBox.normalizeToolName(tc.name)
+                    let wireName = bedrockToolToWire[tc.name] ?? bedrockToolToWire[normalized] ?? AIReasoningAndCapabilities.sanitizeToolName(normalized)
+                    blocks.append([
+                        "toolUse": [
+                            "toolUseId": tc.id,
+                            "name": wireName,
+                            "input": tc.arguments
+                        ]
+                    ])
+                }
+                appendBedrockBlocks(role: "assistant", blocks: blocks)
+                activeToolUseIds = Set(toolCalls.map(\.id))
+
+            case .toolResults(let results, let directive):
+                var blocks: [[String: Any]] = []
+                for res in results {
+                    if activeToolUseIds.contains(res.toolCallId) {
+                        blocks.append([
+                            "toolResult": [
+                                "toolUseId": res.toolCallId,
+                                "content": [["text": res.output.isEmpty ? "(empty)" : res.output]],
+                                "status": res.success ? "success" : "error"
+                            ]
+                        ])
+                    } else {
+                        blocks.append(["text": "[\(res.name)]: \(res.output)"])
+                    }
+                }
+                if !directive.isEmpty {
+                    blocks.append(["text": directive])
+                }
+                appendBedrockBlocks(role: "user", blocks: blocks)
+                activeToolUseIds.removeAll()
+            }
+        }
+
         for turn in conversationHistory {
             let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             let role = (turn.role == "assistant") ? "assistant" : "user"
             if let structured = AIStructuredTurnCodec.decode(trimmed) {
-                switch structured {
-                case .assistantToolCalls(let text, let toolCalls):
-                    var blocks: [[String: Any]] = []
-                    let cleanText = AIStructuredTurnCodec.stripThoughtTags(text)
-                    if !cleanText.isEmpty {
-                        blocks.append(["text": cleanText])
-                    }
-                    for tc in toolCalls {
-                        blocks.append([
-                            "toolUse": [
-                                "toolUseId": tc.id,
-                                "name": AgentToolBox.normalizeToolName(tc.name),
-                                "input": tc.arguments
-                            ]
-                        ])
-                    }
-                    appendBedrockBlocks(role: "assistant", blocks: blocks)
-                    activeToolUseIds = Set(toolCalls.map(\.id))
-
-                case .toolResults(let results, let directive):
-                    var blocks: [[String: Any]] = []
-                    for res in results {
-                        if activeToolUseIds.contains(res.toolCallId) {
-                            blocks.append([
-                                "toolResult": [
-                                    "toolUseId": res.toolCallId,
-                                    "content": [["text": res.output.isEmpty ? "(empty)" : res.output]],
-                                    "status": res.success ? "success" : "error"
-                                ]
-                            ])
-                        } else {
-                            blocks.append(["text": "[\(res.name)]: \(res.output)"])
-                        }
-                    }
-                    if !directive.isEmpty {
-                        blocks.append(["text": directive])
-                    }
-                    appendBedrockBlocks(role: "user", blocks: blocks)
-                    activeToolUseIds.removeAll()
-                }
+                appendStructuredBedrockTurn(structured)
             } else {
+                activeToolUseIds.removeAll()
                 appendBedrockBlocks(role: role, blocks: [["text": trimmed]])
             }
         }
@@ -501,20 +513,38 @@ extension AIClient {
                 }
             }
         }
-        let finalPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Continue." : prompt
-        currentUserBlocks.append(["text": finalPrompt])
-        appendBedrockBlocks(role: "user", blocks: currentUserBlocks)
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let structuredPrompt = AIStructuredTurnCodec.decode(trimmedPrompt) {
+            // Preserve Bedrock ordering (`toolUse` -> immediate `toolResult`); pin any attachments onto the originating plain user turn.
+            if !currentUserBlocks.isEmpty,
+               let origIdx = bedrockMessages.lastIndex(where: { msg in
+                   guard (msg["role"] as? String) == "user",
+                         let blocks = msg["content"] as? [[String: Any]] else { return false }
+                   return !blocks.contains(where: { $0["toolResult"] != nil })
+               }),
+               var origBlocks = bedrockMessages[origIdx]["content"] as? [[String: Any]],
+               !origBlocks.contains(where: { $0["image"] != nil }) {
+                origBlocks.insert(contentsOf: currentUserBlocks, at: 0)
+                bedrockMessages[origIdx]["content"] = origBlocks
+            }
+            appendStructuredBedrockTurn(structuredPrompt)
+        } else {
+            let finalPrompt = trimmedPrompt.isEmpty ? "Continue." : prompt
+            currentUserBlocks.append(["text": finalPrompt])
+            appendBedrockBlocks(role: "user", blocks: currentUserBlocks)
+        }
 
         // Bedrock requires the first message to be `user`
         if let first = bedrockMessages.first, (first["role"] as? String) != "user" {
             bedrockMessages.insert(["role": "user", "content": [["text": "Continue."]]], at: 0)
         }
 
+        let resolvedMaxTokens = maxTokensOverride ?? min(maxOutputTokens(for: model), 32_768)
         var bodyObj: [String: Any] = [
             "messages": bedrockMessages,
             "inferenceConfig": [
-                "maxTokens": min(maxOutputTokens(for: model), 32768),
-                "temperature": 0.7
+                "maxTokens": resolvedMaxTokens,
+                "temperature": AIModelCapabilities.defaultCodingTemperature
             ]
         ]
         if let sys = systemPrompt, !sys.isEmpty {
@@ -523,9 +553,11 @@ extension AIClient {
         if let tools, !tools.isEmpty {
             let specs: [[String: Any]] = tools.map { rawTool in
                 let sanitized = sanitizeToolSchemaForStandardJSONSchema(rawTool)
+                let rawName = (sanitized["name"] as? String) ?? ""
+                let wireName = bedrockToolToWire[rawName] ?? AIReasoningAndCapabilities.sanitizeToolName(rawName)
                 return [
                     "toolSpec": [
-                        "name": sanitized["name"] ?? "",
+                        "name": wireName,
                         "description": sanitized["description"] ?? "",
                         "inputSchema": [
                             "json": sanitized["parameters"] ?? ["type": "object", "properties": [String: Any]()]
@@ -566,6 +598,27 @@ extension AIClient {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             let raw = String(data: data, encoding: .utf8) ?? ""
+            let lowerRaw = raw.lowercased()
+            if code == 400,
+               resolvedMaxTokens > 2048,
+               (lowerRaw.contains("validationexception") || lowerRaw.contains("maxtokens") || lowerRaw.contains("max_tokens") || lowerRaw.contains("token")) {
+                let halved = max(2048, resolvedMaxTokens / 2)
+                NSLog("⚠️ [streamAWSBedrockConverse] HTTP 400 ValidationException with maxTokens=%d on %@ — retrying with maxTokens=%d", resolvedMaxTokens, model, halved)
+                try await streamAWSBedrockConverse(
+                    profile: profile,
+                    session: session,
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: model,
+                    tools: tools,
+                    maxTokensOverride: halved,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
+            }
             throw NSError(domain: "EnterpriseAI", code: code, userInfo: [
                 NSLocalizedDescriptionKey: "AWS Bedrock HTTP \(code): \(String(raw.prefix(320)))"
             ])
@@ -582,10 +635,11 @@ extension AIClient {
                     appendStreamToken(text, onToken: onToken)
                 }
                 if let toolUse = block["toolUse"] as? [String: Any],
-                   let name = toolUse["name"] as? String {
+                   let wireName = toolUse["name"] as? String {
+                    let resolvedName = bedrockToolFromWire[wireName] ?? wireName
                     let id = (toolUse["toolUseId"] as? String) ?? UUID().uuidString
                     let args = (toolUse["input"] as? [String: Any]) ?? [:]
-                    onToolCall?(AIToolCall(id: id, name: name, arguments: args))
+                    onToolCall?(AIToolCall(id: id, name: resolvedName, arguments: args))
                 }
             }
         }

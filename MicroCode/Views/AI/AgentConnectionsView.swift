@@ -1502,6 +1502,10 @@ public struct AgentSetupWizardView: View {
         
         if let acpType = target.acpType {
             if let _ = acpHost.quickConnect(acpType, effort: effortParam) {
+                let prevMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? ""
+                if !prevMode.isEmpty && prevMode != "acp" {
+                    UserDefaults.standard.set(prevMode, forKey: "lastNativeKeyMode")
+                }
                 UserDefaults.standard.set("acp", forKey: "aiKeyMode")
                 let engId = acpType.engineId
                 appState.aiProvider = engId
@@ -1522,14 +1526,34 @@ public struct AgentSetupWizardView: View {
         switch target {
         case .microcodeNative:
             acpHost.activeAgentId = nil
-            appState.aiProvider = "gemini"
-            appState.aiModel = AIModelCatalog.shared.provider("gemini")?.models.first?.id ?? ""
+            if SubscriptionAuthManager.shared.isConnected(.gemini) {
+                UserDefaults.standard.set("subscription", forKey: "aiKeyMode")
+                UserDefaults.standard.set("subscription", forKey: "lastNativeKeyMode")
+                SubscriptionAuthManager.shared.activeProvider = .gemini
+                UserDefaults.standard.set(SubscriptionProviderType.gemini.rawValue, forKey: "subscriptionActiveProvider")
+                appState.aiProvider = SubscriptionProviderType.gemini.aiProviderID
+                appState.aiModel = SubscriptionProviderType.gemini.modelInfos.first?.modelID ?? SubscriptionProviderType.gemini.defaultModel
+            } else if !AIModelCatalog.resolveKey("gemini").isEmpty {
+                UserDefaults.standard.set("direct", forKey: "aiKeyMode")
+                UserDefaults.standard.set("direct", forKey: "lastNativeKeyMode")
+                appState.aiProvider = "gemini"
+                appState.aiModel = AIModelCatalog.shared.provider("gemini")?.models.first?.id ?? StreamableAIProvider.gemini.defaultModel
+            } else {
+                UserDefaults.standard.set("cloud", forKey: "aiKeyMode")
+                UserDefaults.standard.set("cloud", forKey: "lastNativeKeyMode")
+                appState.aiProvider = "gemini"
+                appState.aiModel = AIModelCatalog.shared.provider("gemini")?.models.first?.id ?? StreamableAIProvider.gemini.defaultModel
+            }
             appState.saveSettings()
             onConnected()
             
         case .freeModel:
             if let openCode = discovery.engines.first(where: { $0.id == "opencode" && $0.isInstalled }) {
                 _ = acpHost.quickConnect(.openCode, effort: effortParam)
+                let prevMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? ""
+                if !prevMode.isEmpty && prevMode != "acp" {
+                    UserDefaults.standard.set(prevMode, forKey: "lastNativeKeyMode")
+                }
                 UserDefaults.standard.set("acp", forKey: "aiKeyMode")
                 appState.aiProvider = "opencode"
                 appState.aiModel = ACPAgentSession.resolveOpenCodeModel(

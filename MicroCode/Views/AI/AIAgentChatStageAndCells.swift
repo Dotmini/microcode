@@ -9,6 +9,7 @@
 import SwiftUI
 import Combine
 import MicroCodeSupport
+import MicroCodeAgentKit
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
@@ -752,6 +753,10 @@ struct MessageContentParser {
         pattern: "```([^\\r\\n`]*?)\\r?\\n([\\s\\S]*?)```",
         options: []
     )
+    private static let headingRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "^#{1,6}\\s+",
+        options: []
+    )
     private static let orderedListRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: "^\\d+\\.\\s+",
         options: []
@@ -773,10 +778,11 @@ struct MessageContentParser {
         let blocks = doParse(content)
         
         lock.lock()
-        if parseCache.count > 500 {
-            if let first = parseOrder.first {
-                parseCache.removeValue(forKey: first)
-                parseOrder.removeFirst()
+        if parseCache.count >= 200 {
+            let dropCount = min(50, parseOrder.count)
+            for _ in 0..<dropCount {
+                let oldest = parseOrder.removeFirst()
+                parseCache.removeValue(forKey: oldest)
             }
         }
         parseCache[content] = blocks
@@ -970,7 +976,17 @@ struct MessageContentParser {
         return parseCodeBlocks(remaining)
     }
     
-    private static func parseMathAndTextContent(_ text: String) -> [MessageBlock] {
+    private static let htmlCommentRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "<!--[\\s\\S]*?-->",
+        options: []
+    )
+
+    private static func parseMathAndTextContent(_ rawText: String) -> [MessageBlock] {
+        let text: String = {
+            guard rawText.contains("<!--"), let regex = htmlCommentRegex else { return rawText }
+            let ns = rawText as NSString
+            return regex.stringByReplacingMatches(in: rawText, options: [], range: NSRange(location: 0, length: ns.length), withTemplate: "")
+        }()
         if let latexRegex = latexRegex {
             let nsContent = text as NSString
             let latexMatches = latexRegex.matches(in: text, options: [], range: NSRange(location: 0, length: nsContent.length))
@@ -1213,8 +1229,11 @@ struct MessageContentParser {
                 }
             }
             
-            // Check for headings (# H1, ## H2, etc.)
-            if let match = trimmed.range(of: "^#{1,6}\\s+", options: .regularExpression) {
+            // Check for headings (# H1, ## H2, etc.) using precompiled static regex
+            if trimmed.hasPrefix("#"),
+               let hRegex = Self.headingRegex,
+               let nsMatch = hRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+               let match = Range(nsMatch.range, in: trimmed) {
                 flushTextAndList()
                 let level = trimmed.prefix(while: { $0 == "#" }).count
                 let heading = String(trimmed[match.upperBound...])
@@ -1289,8 +1308,11 @@ struct MessageContentParser {
                 continue
             }
             
-            // Check for ordered list (1. item)
-            if let numMatch = trimmed.range(of: "^(\\d+)\\.\\s+", options: .regularExpression) {
+            // Check for ordered list (1. item) using precompiled static regex
+            if let firstScalar = trimmed.unicodeScalars.first, firstScalar >= "0" && firstScalar <= "9",
+               let oRegex = Self.orderedListRegex,
+               let nsMatch = oRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+               let numMatch = Range(nsMatch.range, in: trimmed) {
                 if !currentText.isEmpty {
                     let joined = currentText.joined(separator: "\n")
                     if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1380,27 +1402,123 @@ struct MessageContentParser {
 /// never trigger SwiftUI @State body re-evaluations on AgentChatStage.
 private final class ChatScrollInteractionTracker {
     var lastUserScrollUpTime: Date = .distantPast
+    var lastUserWheelTime: Date = .distantPast
+    var lastScrollUpIntent: Bool = false
     var lastAutoScrollTime: Date = .distantPast
     var distanceFromBottom: CGFloat = 0
     var lastMessageCount: Int = 0
     var lastKnownLastMessageId: String? = nil
+    var isFollowingBottom: Bool = true
+    var isProgrammaticScroll: Bool = false
     weak var scrollView: NSScrollView? = nil
+    weak var observedDocumentView: NSView? = nil
     var boundsObserver: NSObjectProtocol? = nil
+    var frameObserver: NSObjectProtocol? = nil
     var monitor: Any? = nil
 
     deinit {
-        if let obs = boundsObserver {
-            NotificationCenter.default.removeObserver(obs)
-        }
+        detachObservers()
         if let mon = monitor {
             NSEvent.removeMonitor(mon)
+        }
+    }
+
+    func detachObservers() {
+        if let obs = boundsObserver {
+            NotificationCenter.default.removeObserver(obs)
+            boundsObserver = nil
+        }
+        if let fObs = frameObserver {
+            NotificationCenter.default.removeObserver(fObs)
+            frameObserver = nil
+        }
+        observedDocumentView = nil
+    }
+
+    func metrics() -> (docHeight: CGFloat, clipHeight: CGFloat, maxY: CGFloat, originY: CGFloat, distanceFromBottom: CGFloat, isFlipped: Bool)? {
+        guard let sv = scrollView, let docView = sv.documentView else { return nil }
+        let docHeight = docView.bounds.height
+        let clipBounds = sv.contentView.bounds
+        let clipHeight = clipBounds.height
+        let maxY = max(0, docHeight - clipHeight)
+        let originY = clipBounds.origin.y
+        let isFlipped = docView.isFlipped
+        let dist = isFlipped ? max(0, maxY - originY) : max(0, originY)
+        return (docHeight, clipHeight, maxY, originY, dist, isFlipped)
+    }
+
+    var isScrollable: Bool {
+        guard let m = metrics() else { return false }
+        return m.docHeight > m.clipHeight + 12
+    }
+
+    @discardableResult
+    func scrollToBottomClamped(animated: Bool = false) -> Bool {
+        guard let sv = scrollView, let docView = sv.documentView else { return false }
+        sv.layoutSubtreeIfNeeded()
+        docView.layoutSubtreeIfNeeded()
+        guard let m = metrics() else { return false }
+        let targetY: CGFloat = m.isFlipped ? m.maxY : 0
+        let currentOrigin = sv.contentView.bounds.origin
+        let targetPoint = NSPoint(x: currentOrigin.x, y: targetY)
+        guard abs(currentOrigin.y - targetY) > 0.5 else {
+            distanceFromBottom = 0
+            return true
+        }
+        isProgrammaticScroll = true
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.14
+                ctx.allowsImplicitAnimation = true
+                sv.contentView.animator().setBoundsOrigin(targetPoint)
+            }, completionHandler: { [weak self, weak sv] in
+                DispatchQueue.main.async {
+                    if let sv = sv {
+                        sv.reflectScrolledClipView(sv.contentView)
+                    }
+                    self?.isProgrammaticScroll = false
+                }
+            })
+        } else {
+            sv.contentView.scroll(to: targetPoint)
+            sv.reflectScrolledClipView(sv.contentView)
+            DispatchQueue.main.async { [weak self] in
+                self?.isProgrammaticScroll = false
+            }
+        }
+        distanceFromBottom = 0
+        return true
+    }
+
+    /// Prevents macOS SwiftUI ScrollView from remaining overscrolled below the document bottom
+    /// when a message row, tool batch, or thought block collapses.
+    func clampOverscrollIfNeeded() {
+        guard let sv = scrollView, let m = metrics() else { return }
+        if m.isFlipped && m.originY > m.maxY + 1.0 {
+            let target = NSPoint(x: sv.contentView.bounds.origin.x, y: m.maxY)
+            isProgrammaticScroll = true
+            sv.contentView.scroll(to: target)
+            sv.reflectScrolledClipView(sv.contentView)
+            distanceFromBottom = 0
+            DispatchQueue.main.async { [weak self] in
+                self?.isProgrammaticScroll = false
+            }
+        } else if !m.isFlipped && m.originY < -1.0 {
+            let target = NSPoint(x: sv.contentView.bounds.origin.x, y: 0)
+            isProgrammaticScroll = true
+            sv.contentView.scroll(to: target)
+            sv.reflectScrolledClipView(sv.contentView)
+            distanceFromBottom = 0
+            DispatchQueue.main.async { [weak self] in
+                self?.isProgrammaticScroll = false
+            }
         }
     }
 }
 
 private struct ChatScrollViewIntrospector: NSViewRepresentable {
     let tracker: ChatScrollInteractionTracker
-    let onBottomStateChanged: (Bool) -> Void
+    let onUserScrolledUpChanged: (Bool) -> Void
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
@@ -1411,7 +1529,7 @@ private struct ChatScrollViewIntrospector: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        if tracker.scrollView == nil {
+        if tracker.scrollView == nil || tracker.scrollView !== nsView.enclosingScrollView || tracker.observedDocumentView !== nsView.enclosingScrollView?.documentView {
             DispatchQueue.main.async {
                 attachIfNeeded(from: nsView)
             }
@@ -1420,35 +1538,67 @@ private struct ChatScrollViewIntrospector: NSViewRepresentable {
 
     private func attachIfNeeded(from view: NSView) {
         guard let sv = view.enclosingScrollView else { return }
-        guard tracker.scrollView !== sv else { return }
-        tracker.scrollView = sv
-        sv.contentView.postsBoundsChangedNotifications = true
-        if let oldObs = tracker.boundsObserver {
-            NotificationCenter.default.removeObserver(oldObs)
+        let docView = sv.documentView
+        if tracker.scrollView === sv && tracker.observedDocumentView === docView && tracker.boundsObserver != nil {
+            return
         }
+        tracker.detachObservers()
+        tracker.scrollView = sv
+        tracker.observedDocumentView = docView
+        sv.contentView.postsBoundsChangedNotifications = true
+        docView?.postsFrameChangedNotifications = true
+
         tracker.boundsObserver = NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,
             object: sv.contentView,
             queue: .main
-        ) { [weak sv, weak tracker] _ in
-            guard let sv = sv, let tracker = tracker, let docView = sv.documentView else { return }
-            let docHeight = docView.bounds.height
-            let visibleMaxY = sv.contentView.bounds.maxY
-            let dist = max(0, docHeight - visibleMaxY)
-            tracker.distanceFromBottom = dist
-            if dist <= 36 && Date().timeIntervalSince(tracker.lastUserScrollUpTime) > 0.16 {
-                onBottomStateChanged(true)
+        ) { [weak tracker] _ in
+            guard let tracker = tracker, let m = tracker.metrics() else { return }
+            tracker.distanceFromBottom = m.distanceFromBottom
+            if tracker.isProgrammaticScroll { return }
+
+            if m.distanceFromBottom <= 28 && Date().timeIntervalSince(tracker.lastUserScrollUpTime) > 0.16 {
+                onUserScrolledUpChanged(false)
+            } else if m.docHeight > m.clipHeight + 12,
+                      m.distanceFromBottom > 56,
+                      tracker.lastScrollUpIntent,
+                      Date().timeIntervalSince(tracker.lastUserWheelTime) < 0.35 {
+                onUserScrolledUpChanged(true)
             }
+        }
+
+        if let docView = docView {
+            tracker.frameObserver = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: docView,
+                queue: .main
+            ) { [weak tracker] _ in
+                guard let tracker = tracker, let m = tracker.metrics() else { return }
+                tracker.distanceFromBottom = m.distanceFromBottom
+                // Always prevent phantom empty black void below the bottom message when rows shrink/collapse
+                if (m.isFlipped && m.originY > m.maxY + 1.0) || (!m.isFlipped && m.originY < -1.0) {
+                    tracker.clampOverscrollIfNeeded()
+                } else if tracker.isFollowingBottom,
+                          m.distanceFromBottom > 1.5,
+                          Date().timeIntervalSince(tracker.lastUserScrollUpTime) > 0.25 {
+                    tracker.scrollToBottomClamped(animated: false)
+                }
+            }
+        }
+
+        if tracker.isFollowingBottom {
+            tracker.scrollToBottomClamped(animated: false)
         }
     }
 }
 
 struct AgentChatStage: View, Equatable {
-    @EnvironmentObject var appState: AppState
     let messages: [AgentMessageModel]
     let isLoading: Bool
     var domain: AgentDomain = .software
     var currentToolExecution: String? = nil
+    var liveShellExecutions: [LiveShellExecution] = []
+    var rowAppearance: ChatRowAppearance = ChatRowAppearance()
     var hasEarlierMessages: Bool = false
     var queuedMessages: [QueuedMessage] = []
     var activeChatId: String? = nil
@@ -1472,7 +1622,16 @@ struct AgentChatStage: View, Equatable {
             hasher.combine(msg.id)
             hasher.combine(msg.content.utf8.count)
             hasher.combine(msg.toolResults.count)
+            hasher.combine(msg.timelineSegments.count)
+            hasher.combine(msg.turnTelemetryLabel)
             hasher.combine(msg.pendingChanges.count)
+            for change in msg.pendingChanges {
+                switch change.status {
+                case .pending: hasher.combine(0)
+                case .accepted: hasher.combine(1)
+                case .rejected: hasher.combine(2)
+                }
+            }
         }
         return hasher.finalize()
     }
@@ -1481,6 +1640,8 @@ struct AgentChatStage: View, Equatable {
         lhs.isLoading == rhs.isLoading &&
         lhs.domain == rhs.domain &&
         lhs.currentToolExecution == rhs.currentToolExecution &&
+        lhs.liveShellExecutions == rhs.liveShellExecutions &&
+        lhs.rowAppearance == rhs.rowAppearance &&
         lhs.hasEarlierMessages == rhs.hasEarlierMessages &&
         lhs.queuedMessages.count == rhs.queuedMessages.count &&
         lhs.activeChatId == rhs.activeChatId &&
@@ -1489,216 +1650,303 @@ struct AgentChatStage: View, Equatable {
         lhs.messages.last?.id == rhs.messages.last?.id &&
         lhs.messages.last?.content == rhs.messages.last?.content &&
         lhs.messages.last?.toolResults.count == rhs.messages.last?.toolResults.count &&
+        lhs.messages.last?.timelineSegments == rhs.messages.last?.timelineSegments &&
         lhs.messages.last?.pendingChanges == rhs.messages.last?.pendingChanges &&
         messagesDigest(lhs.messages) == messagesDigest(rhs.messages)
     }
     
+    private var lastMessageTimelineDigest: Int {
+        guard let last = messages.last else { return 0 }
+        var hasher = Hasher()
+        hasher.combine(last.id)
+        hasher.combine(last.timelineSegments.count)
+        for seg in last.timelineSegments {
+            switch seg {
+            case .thought(let id, let content, let dur):
+                hasher.combine(0)
+                hasher.combine(id)
+                hasher.combine(content.utf8.count)
+                hasher.combine(dur)
+            case .prose(let id, let text):
+                hasher.combine(1)
+                hasher.combine(id)
+                hasher.combine(text.utf8.count)
+            case .toolGroup(let id, let ids):
+                hasher.combine(2)
+                hasher.combine(id)
+                hasher.combine(ids.count)
+            case .fileChanges(let id, let paths):
+                hasher.combine(3)
+                hasher.combine(id)
+                hasher.combine(paths.count)
+            }
+        }
+        return hasher.finalize()
+    }
+
+    private var liveShellDigest: Int {
+        var hasher = Hasher()
+        hasher.combine(liveShellExecutions.count)
+        for exec in liveShellExecutions {
+            hasher.combine(exec.id)
+            hasher.combine(exec.totalOutputChars)
+            hasher.combine(exec.isRunning)
+        }
+        return hasher.finalize()
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool = false, reclampAfterLayout: Bool = false) {
+        scrollTracker.isFollowingBottom = true
+        if !scrollTracker.scrollToBottomClamped(animated: animated) {
+            if animated {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
+                }
+            } else {
+                proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
+            }
+        }
+        if reclampAfterLayout {
+            DispatchQueue.main.async {
+                guard !userScrolledUp else { return }
+                if !scrollTracker.scrollToBottomClamped(animated: false) {
+                    proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                guard !userScrolledUp else { return }
+                _ = scrollTracker.scrollToBottomClamped(animated: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func chatTranscriptContent(stageWidth: CGFloat) -> some View {
+        if messages.isEmpty && !isLoading && queuedMessages.isEmpty {
+            VStack(spacing: 20) {
+                Spacer().frame(height: 40)
+                
+                VStack(spacing: 6) {
+                    Text(domain == .science ? "Science Agent" : "AI Agent")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.primary.opacity(0.8))
+                    
+                    Text(domain == .science ? "Analyze evidence, structures, data, and scientific literature" : "Ask anything, write code, debug, or explore ideas")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                
+                // Quick suggestions
+                VStack(spacing: 8) {
+                    ForEach(domain == .science ? [
+                        "Analyze the scientific evidence in this project",
+                        "Compare wild-type and mutant structures",
+                        "Validate the AlphaFold workflow and confidence",
+                        "Draft a LaTeX research report from project evidence"
+                    ] : [
+                        "Explain this code",
+                        "Find bugs in my project",
+                        "Refactor for performance",
+                        "Write unit tests"
+                    ], id: \.self) { suggestion in
+                        Button(action: {
+                            onSuggestionTap?(suggestion)
+                        }) {
+                            HStack {
+                                Text(suggestion)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.primary.opacity(0.7))
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color.primary.opacity(0.035))
+                            .cornerRadius(5)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .stroke(Color.secondary.opacity(0.14), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 24)
+                .padding(.top, 8)
+                
+                Spacer()
+            }
+        } else {
+            if hasEarlierMessages {
+                Button("Load earlier messages") {
+                    AgentService.shared.loadEarlierMessages()
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.secondary)
+                .padding(.vertical, 12)
+            }
+            let lastMessageId = messages.last?.id
+            ForEach(messages) { message in
+                let isLast = message.id == lastMessageId
+                let isRowStreaming = isLoading && isLast
+                RichMessageRow(
+                    message: message,
+                    isStreaming: isRowStreaming,
+                    isLatestMessage: isLast,
+                    activeToolExecution: isRowStreaming ? currentToolExecution : nil,
+                    liveShellExecutions: isRowStreaming ? liveShellExecutions : [],
+                    appearance: rowAppearance,
+                    onApplyChange: onApplyChange,
+                    onRejectChange: onRejectChange,
+                    onRevert: { onRevertToMessage?(message.id) },
+                    onEditAndResend: { editedText in onEditAndResendMessage?(message.id, editedText) },
+                    onRetry: { onRetryAssistantMessage?(message.id) },
+                    onDelete: { revertFiles in onDeleteMessage?(message.id, revertFiles) }
+                )
+                .equatable()
+                .frame(width: max(0, stageWidth))
+                .clipped()
+                .id(message.id)
+            }
+            
+            if messages.isEmpty && isLoading,
+               let activeTool = currentToolExecution, !activeTool.isEmpty {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(activeTool)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    .padding(14)
+                    .background(Color.primary.opacity(0.04))
+                    .cornerRadius(8)
+                    .frame(maxWidth: 880)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+            }
+            
+            // Render any queued user messages directly in the chat stream so they never appear to vanish
+            ForEach(queuedMessages) { queued in
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if !queued.attachments.isEmpty {
+                            SentUserAttachmentsView(
+                                items: queued.attachments.map { SentAttachmentItem.from($0) }
+                            )
+                        }
+                        let trimmedQueued = queued.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedQueued.isEmpty || queued.attachments.isEmpty {
+                            HStack(spacing: 0) {
+                                Spacer(minLength: 88)
+                                Text(queued.text.count > 500 ? String(queued.text.prefix(500)) + "…" : queued.text)
+                                    .font(MarkdownTextView.resolvedFont(name: rowAppearance.fontName, size: rowAppearance.fontSize))
+                                    .foregroundColor(.primary.opacity(0.9))
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(6)
+                                    .padding(12)
+                                    .background(Color.orange.opacity(0.14))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .frame(maxWidth: 620, alignment: .trailing)
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "clock.fill")
+                                    .font(.system(size: 9))
+                                Text("อยู่ในคิว (จะส่งต่ออัตโนมัติ)")
+                                    .font(.system(size: 10, weight: .medium))
+                            }
+                            .foregroundColor(.orange)
+                            
+                            Button(action: {
+                                AgentService.shared.stopGeneration(autoProcessQueue: true)
+                            }) {
+                                Text("ส่งทันที (Send Now)")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.accentColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.12))
+                                    .cornerRadius(4)
+                            }
+                            .buttonStyle(.plain)
+                            
+                            Button(action: {
+                                AgentService.shared.cancelQueuedMessage(id: queued.id)
+                            }) {
+                                Text("ยกเลิก")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .frame(maxWidth: 880, alignment: .trailing)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .id("queued_\(queued.id.uuidString)")
+            }
+            
+            Color.clear
+                .frame(height: 16)
+                .id("BOTTOM_CHAT_ANCHOR")
+        }
+    }
+
     var body: some View {
         GeometryReader { stageGeo in
             ScrollViewReader { proxy in
                 VStack(spacing: 0) {
                     ZStack(alignment: .bottom) {
                         ScrollView {
-                            LazyVStack(spacing: 0) {
-                                if messages.isEmpty && !isLoading && queuedMessages.isEmpty {
-                                    VStack(spacing: 20) {
-                                        Spacer().frame(height: 40)
-                                        
-                                        VStack(spacing: 6) {
-                                            Text(domain == .science ? "Science Agent" : "AI Agent")
-                                                .font(.system(size: 16, weight: .semibold))
-                                                .foregroundColor(.primary.opacity(0.8))
-                                            
-                                            Text(domain == .science ? "Analyze evidence, structures, data, and scientific literature" : "Ask anything, write code, debug, or explore ideas")
-                                                .font(.system(size: 12))
-                                                .foregroundColor(.secondary)
-                                                .multilineTextAlignment(.center)
-                                        }
-                                        
-                                        // Quick suggestions
-                                        VStack(spacing: 8) {
-                                            ForEach(domain == .science ? [
-                                                "Analyze the scientific evidence in this project",
-                                                "Compare wild-type and mutant structures",
-                                                "Validate the AlphaFold workflow and confidence",
-                                                "Draft a LaTeX research report from project evidence"
-                                            ] : [
-                                                "Explain this code",
-                                                "Find bugs in my project",
-                                                "Refactor for performance",
-                                                "Write unit tests"
-                                            ], id: \.self) { suggestion in
-                                                Button(action: {
-                                                    onSuggestionTap?(suggestion)
-                                                }) {
-                                                    HStack {
-                                                        Text(suggestion)
-                                                            .font(.system(size: 11))
-                                                            .foregroundColor(.primary.opacity(0.7))
-                                                        Spacer()
-                                                    }
-                                                    .padding(.horizontal, 14)
-                                                    .padding(.vertical, 10)
-                                                    .background(Color.primary.opacity(0.035))
-                                                    .cornerRadius(5)
-                                                    .overlay(
-                                                        RoundedRectangle(cornerRadius: 5)
-                                                            .stroke(Color.secondary.opacity(0.14), lineWidth: 1)
-                                                    )
-                                                }
-                                                .buttonStyle(.plain)
-                                            }
-                                        }
-                                        .frame(maxWidth: 720)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.horizontal, 24)
-                                        .padding(.top, 8)
-                                        
-                                        Spacer()
+                            // Use exact-height VStack for normal bounded pages (<= 40 messages; transcriptPageSize = 20)
+                            // to completely eliminate macOS SwiftUI LazyVStack height-estimation drift, push-up jumps,
+                            // and phantom blank space below the latest message.
+                            Group {
+                                if messages.count <= 40 {
+                                    VStack(spacing: 0) {
+                                        chatTranscriptContent(stageWidth: stageGeo.size.width)
                                     }
                                 } else {
-                                    if hasEarlierMessages {
-                                        Button("Load earlier messages") {
-                                            AgentService.shared.loadEarlierMessages()
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(.secondary)
-                                        .padding(.vertical, 12)
+                                    LazyVStack(spacing: 0) {
+                                        chatTranscriptContent(stageWidth: stageGeo.size.width)
                                     }
-                                    let lastMessageId = messages.last?.id
-                                    ForEach(messages) { message in
-                                        RichMessageRow(
-                                            message: message,
-                                            isStreaming: isLoading && message.id == lastMessageId,
-                                            onApplyChange: onApplyChange,
-                                            onRejectChange: onRejectChange,
-                                            onRevert: { onRevertToMessage?(message.id) },
-                                            onEditAndResend: { editedText in onEditAndResendMessage?(message.id, editedText) },
-                                            onRetry: { onRetryAssistantMessage?(message.id) },
-                                            onDelete: { revertFiles in onDeleteMessage?(message.id, revertFiles) }
-                                        )
-                                        .equatable()
-                                        .frame(width: max(0, stageGeo.size.width))
-                                        .clipped()
-                                        .id(message.id)
-                                    }
-                                    
-                                    if messages.isEmpty && isLoading,
-                                       let activeTool = currentToolExecution, !activeTool.isEmpty {
-                                        HStack(spacing: 0) {
-                                            Spacer(minLength: 0)
-                                            HStack(spacing: 10) {
-                                                ProgressView()
-                                                    .controlSize(.small)
-                                                Text(activeTool)
-                                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                                    .foregroundColor(.secondary)
-                                                Spacer()
-                                            }
-                                            .padding(14)
-                                            .background(Color.primary.opacity(0.04))
-                                            .cornerRadius(8)
-                                            .frame(maxWidth: 880)
-                                            Spacer(minLength: 0)
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 12)
-                                    }
-                                    
-                                    // Render any queued user messages directly in the chat stream so they never appear to vanish
-                                    ForEach(queuedMessages) { queued in
-                                        HStack(spacing: 0) {
-                                            Spacer(minLength: 0)
-                                            VStack(alignment: .trailing, spacing: 6) {
-                                                if !queued.attachments.isEmpty {
-                                                    SentUserAttachmentsView(
-                                                        items: queued.attachments.map { SentAttachmentItem.from($0) }
-                                                    )
-                                                    .environmentObject(appState)
-                                                }
-                                                let trimmedQueued = queued.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                                if !trimmedQueued.isEmpty || queued.attachments.isEmpty {
-                                                    HStack(spacing: 0) {
-                                                        Spacer(minLength: 88)
-                                                        Text(queued.text.count > 500 ? String(queued.text.prefix(500)) + "…" : queued.text)
-                                                            .font(Font.custom(appState.agentFontName, size: appState.agentFontSize))
-                                                            .foregroundColor(.primary.opacity(0.9))
-                                                            .multilineTextAlignment(.leading)
-                                                            .lineLimit(6)
-                                                            .padding(12)
-                                                            .background(Color.orange.opacity(0.14))
-                                                            .overlay(
-                                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                                    .stroke(Color.orange.opacity(0.35), lineWidth: 1)
-                                                            )
-                                                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                                            .frame(maxWidth: 620, alignment: .trailing)
-                                                    }
-                                                }
-                                                HStack(spacing: 8) {
-                                                    HStack(spacing: 4) {
-                                                        Image(systemName: "clock.fill")
-                                                            .font(.system(size: 9))
-                                                        Text("อยู่ในคิว (จะส่งต่ออัตโนมัติ)")
-                                                            .font(.system(size: 10, weight: .medium))
-                                                    }
-                                                    .foregroundColor(.orange)
-                                                    
-                                                    Button(action: {
-                                                        AgentService.shared.stopGeneration(autoProcessQueue: true)
-                                                    }) {
-                                                        Text("ส่งทันที (Send Now)")
-                                                            .font(.system(size: 10, weight: .semibold))
-                                                            .foregroundColor(.accentColor)
-                                                            .padding(.horizontal, 6)
-                                                            .padding(.vertical, 2)
-                                                            .background(Color.accentColor.opacity(0.12))
-                                                            .cornerRadius(4)
-                                                    }
-                                                    .buttonStyle(.plain)
-                                                    
-                                                    Button(action: {
-                                                        AgentService.shared.cancelQueuedMessage(id: queued.id)
-                                                    }) {
-                                                        Text("ยกเลิก")
-                                                            .font(.system(size: 10))
-                                                            .foregroundColor(.secondary)
-                                                    }
-                                                    .buttonStyle(.plain)
-                                                }
-                                            }
-                                            .frame(maxWidth: 880, alignment: .trailing)
-                                            Spacer(minLength: 0)
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .id("queued_\(queued.id.uuidString)")
-                                    }
-                                    
-                                    Color.clear
-                                        .frame(height: 20)
-                                        .id("BOTTOM_CHAT_ANCHOR")
-                                        .background(
-                                            ChatScrollViewIntrospector(tracker: scrollTracker) { reachedBottom in
-                                                if reachedBottom && userScrolledUp {
-                                                    userScrolledUp = false
-                                                }
-                                            }
-                                        )
                                 }
                             }
                             .frame(width: max(0, stageGeo.size.width))
+                            .background(
+                                ChatScrollViewIntrospector(tracker: scrollTracker) { scrolledUp in
+                                    if userScrolledUp != scrolledUp {
+                                        userScrolledUp = scrolledUp
+                                        scrollTracker.isFollowingBottom = !scrolledUp
+                                    }
+                                }
+                            )
                         }
                         
                         // Floating "Scroll to latest" button when user scrolls up
                         if userScrolledUp && !messages.isEmpty {
                             Button(action: {
                                 userScrolledUp = false
+                                scrollTracker.isFollowingBottom = true
                                 scrollTracker.lastUserScrollUpTime = .distantPast
-                                withAnimation(.easeOut(duration: 0.15)) {
-                                    proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
-                                }
+                                scrollToBottom(proxy: proxy, animated: true, reclampAfterLayout: true)
                             }) {
                                 HStack(spacing: 5) {
                                     Image(systemName: "arrow.down")
@@ -1709,7 +1957,7 @@ struct AgentChatStage: View, Equatable {
                                 .foregroundColor(.primary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(Color(nsColor: appState.appTheme.elevatedBackground))
+                                .background(rowAppearance.elevatedBackground)
                                 .cornerRadius(14)
                                 .shadow(color: Color.black.opacity(0.18), radius: 4, x: 0, y: 2)
                                 .overlay(
@@ -1731,7 +1979,6 @@ struct AgentChatStage: View, Equatable {
                                 planManager: planManager,
                                 onViewPlan: onViewPlan
                             )
-                            .environmentObject(appState)
                             .frame(maxWidth: 880)
                             Spacer(minLength: 0)
                         }
@@ -1739,13 +1986,17 @@ struct AgentChatStage: View, Equatable {
                         .padding(.vertical, 6)
                     }
                 }
+                .onChange(of: userScrolledUp) { scrolledUp in
+                    scrollTracker.isFollowingBottom = !scrolledUp
+                }
                 .onChange(of: activeChatId) { _ in
                 userScrolledUp = false
+                scrollTracker.isFollowingBottom = true
                 scrollTracker.lastUserScrollUpTime = .distantPast
                 scrollTracker.lastMessageCount = messages.count
                 scrollTracker.lastKnownLastMessageId = messages.last?.id
                 DispatchQueue.main.async {
-                    proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
+                    scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: true)
                 }
             }
             .onChange(of: messages.count) { newCount in
@@ -1759,10 +2010,11 @@ struct AgentChatStage: View, Equatable {
                 if isNewUserTurn || !userScrolledUp {
                     if isNewUserTurn {
                         userScrolledUp = false
+                        scrollTracker.isFollowingBottom = true
                         scrollTracker.lastUserScrollUpTime = .distantPast
                     }
                     DispatchQueue.main.async {
-                        proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
+                        scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: true)
                     }
                 }
             }
@@ -1773,46 +2025,83 @@ struct AgentChatStage: View, Equatable {
                 if isNewUserTurn || !userScrolledUp {
                     if isNewUserTurn {
                         userScrolledUp = false
+                        scrollTracker.isFollowingBottom = true
                         scrollTracker.lastUserScrollUpTime = .distantPast
                     }
                     DispatchQueue.main.async {
-                        proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
+                        scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: true)
                     }
                 }
             }
             .onChange(of: queuedMessages.count) { newCount in
                 if newCount > 0 {
                     userScrolledUp = false
+                    scrollTracker.isFollowingBottom = true
                     scrollTracker.lastUserScrollUpTime = .distantPast
                     DispatchQueue.main.async {
-                        proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
+                        scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: true)
                     }
                 }
             }
             .onChange(of: messages.last?.toolResults.count) { _ in
                 if !userScrolledUp {
-                    proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
+                    scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: true)
                 }
             }
-            .onChange(of: isLoading) { loading in
-                if loading && !userScrolledUp {
-                    proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
+            .onChange(of: isLoading) { _ in
+                if !userScrolledUp {
+                    scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: true)
+                } else {
+                    DispatchQueue.main.async {
+                        scrollTracker.clampOverscrollIfNeeded()
+                    }
                 }
             }
-            .onChange(of: messages.last?.content) { _ in
+            .onChange(of: currentToolExecution) { _ in
+                if !userScrolledUp {
+                    scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: false)
+                }
+            }
+            .onChange(of: messages.last?.content.utf8.count) { _ in
                 if !userScrolledUp {
                     let now = Date()
-                    if now.timeIntervalSince(scrollTracker.lastAutoScrollTime) >= 0.14 {
+                    if now.timeIntervalSince(scrollTracker.lastAutoScrollTime) >= 0.12 {
                         scrollTracker.lastAutoScrollTime = now
-                        proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
+                        scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: false)
+                    }
+                }
+            }
+            .onChange(of: lastMessageTimelineDigest) { _ in
+                if !userScrolledUp {
+                    let now = Date()
+                    if now.timeIntervalSince(scrollTracker.lastAutoScrollTime) >= 0.12 {
+                        scrollTracker.lastAutoScrollTime = now
+                        scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: false)
+                    }
+                }
+            }
+            .onChange(of: liveShellDigest) { _ in
+                if !userScrolledUp {
+                    let now = Date()
+                    if now.timeIntervalSince(scrollTracker.lastAutoScrollTime) >= 0.12 {
+                        scrollTracker.lastAutoScrollTime = now
+                        scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: false)
+                    }
+                }
+            }
+            .onChange(of: planManager.currentPlan?.id) { _ in
+                if !userScrolledUp {
+                    DispatchQueue.main.async {
+                        scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: true)
                     }
                 }
             }
             .onAppear {
                 scrollTracker.lastMessageCount = messages.count
                 scrollTracker.lastKnownLastMessageId = messages.last?.id
+                scrollTracker.isFollowingBottom = !userScrolledUp
                 if !messages.isEmpty {
-                    proxy.scrollTo("BOTTOM_CHAT_ANCHOR", anchor: .bottom)
+                    scrollToBottom(proxy: proxy, animated: false, reclampAfterLayout: true)
                 }
                 if scrollTracker.monitor == nil {
                     let tracker = scrollTracker
@@ -1825,14 +2114,23 @@ struct AgentChatStage: View, Equatable {
                         }
                         // Ignore momentum/rubber-band bounce so scrolling to the bottom never trips userScrolledUp
                         let isDirectInput = (event.momentumPhase == [])
+                        if isDirectInput {
+                            tracker.lastUserWheelTime = Date()
+                        }
                         if isDirectInput && event.scrollingDeltaY > 0.4 {
-                            tracker.lastUserScrollUpTime = Date()
-                            if !userScrolledUp {
-                                userScrolledUp = true
+                            tracker.lastScrollUpIntent = true
+                            if tracker.isScrollable {
+                                tracker.lastUserScrollUpTime = Date()
+                                tracker.isFollowingBottom = false
+                                if !userScrolledUp {
+                                    userScrolledUp = true
+                                }
                             }
                         } else if event.scrollingDeltaY < -0.4 {
+                            tracker.lastScrollUpIntent = false
                             if tracker.distanceFromBottom <= 65 && userScrolledUp {
                                 userScrolledUp = false
+                                tracker.isFollowingBottom = true
                             }
                         }
                         return event
@@ -1844,12 +2142,10 @@ struct AgentChatStage: View, Equatable {
                     NSEvent.removeMonitor(monitor)
                     scrollTracker.monitor = nil
                 }
-                if let obs = scrollTracker.boundsObserver {
-                    NotificationCenter.default.removeObserver(obs)
-                    scrollTracker.boundsObserver = nil
-                }
+                scrollTracker.detachObservers()
             }
             .clipped()
+            .environment(\.chatRowAppearance, rowAppearance)
             }
         }
     }

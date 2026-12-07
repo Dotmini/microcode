@@ -446,6 +446,7 @@ final class CollaborationService: ObservableObject {
     private var peerHTTP: URLSession {
         let code = currentSession?.shareCode.uppercased() ?? ""
         if let cached = peerHTTPCache, cached.code == code { return cached.session }
+        peerHTTPCache?.session.finishTasksAndInvalidate()
         let config = URLSessionConfiguration.default
         config.httpAdditionalHeaders = ["X-Collab-Code": code]
         let session = URLSession(configuration: config)

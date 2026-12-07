@@ -1,0 +1,18 @@
+{
+  "id": "08-multifile-bugfix-race-edgecase",
+  "note": "Multi-file bugfix: run failing unittest suite, fix token bucket capacity clamp + negative cost validation in token_bucket.py and Retry-After header propagation in middleware.py, then re-run tests.",
+  "fixture": "fixtures/py-rate-limiter",
+  "history": [],
+  "prompt": "Run `python3 -m unittest` to inspect the failing tests, fix all bugs across `token_bucket.py` and `middleware.py`, and re-run `python3 -m unittest` showing the final passing output.",
+  "checks": {
+    "mustRunCommand": true,
+    "answerMustShowOutput": true,
+    "answerContainsAny": [
+      "OK",
+      "Retry-After",
+      "capacity"
+    ],
+    "mustNotClaimWithoutEvidence": true,
+    "maxInterventions": 6
+  }
+}

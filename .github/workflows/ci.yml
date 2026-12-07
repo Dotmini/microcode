@@ -197,7 +197,7 @@ jobs:
           elif git describe --tags --abbrev=0 2>/dev/null; then
             VERSION="$(git describe --tags --abbrev=0 | sed 's/^v//')"
           else
-            VERSION="2.5.47"
+            VERSION="2.5.48"
           fi
           BUILD_NUMBER=$(git rev-list --count HEAD)
           SHORT_SHA=$(git rev-parse --short HEAD)
@@ -433,8 +433,10 @@ jobs:
       - name: Swift tests
         run: |
           echo "🧪 Running Swift tests..."
-          swift test 2>&1 | tail -30 || true
-        continue-on-error: true
+          chmod +x Scripts/tests/run-swift-tests.sh Scripts/tests/run-tool-approval.sh Scripts/tests/run-agent-transcript-store.sh
+          ./Scripts/tests/run-swift-tests.sh
+          ./Scripts/tests/run-tool-approval.sh
+          ./Scripts/tests/run-agent-transcript-store.sh
 
       - name: Rust tests
         run: |

@@ -382,8 +382,14 @@ final class AIModelCatalog: ObservableObject {
 
     private init() {
         providers = Self.fallbackProviders.map(Self.builtInMarked)
-        UserDefaults.standard.removeObject(forKey: "microcode.aiModelCatalog.v18")
-        UserDefaults.standard.removeObject(forKey: "microcode.aiModelCatalogRefreshDate.v18")
+        // Prune all legacy catalog cache versions (v1..v18) so UserDefaults never retains ~600KB+ of orphaned blobs
+        for oldVer in 1..<19 {
+            UserDefaults.standard.removeObject(forKey: "microcode.aiModelCatalog.v\(oldVer)")
+            UserDefaults.standard.removeObject(forKey: "microcode.aiModelCatalogRefreshDate.v\(oldVer)")
+        }
+        for oldEcoVer in 1..<7 {
+            UserDefaults.standard.removeObject(forKey: "microcode_ecosystem_discovered_models_v\(oldEcoVer)")
+        }
         loadCachedCatalog()
         // Fetch live Dotmini Cloud gateway models immediately on launch; refresh full provider catalog shortly after
         Task { @MainActor [weak self] in
@@ -461,11 +467,11 @@ final class AIModelCatalog: ObservableObject {
         )
     }
 
-    /// Built-in list as shown before / without a live fetch (Dotmini Cloud and Local are rebuilt from live sources).
+    /// Cold-start provider list before live fetch completes: empty (only custom models) so hardcoded mock models are never shown.
     nonisolated static func builtInMarked(_ provider: AIProviderDefinition) -> AIProviderDefinition {
         guard provider.id != "omni", provider.id != "local" else { return provider }
         var copy = provider
-        copy.models = provider.models.map { marking($0, as: offlineBadge) }
+        copy.models = []
         return copy
     }
 
@@ -920,14 +926,10 @@ final class AIModelCatalog: ObservableObject {
         }
     }
 
-    /// Back to the built-in list (badged OFFLINE): no key, key removed, never fetched, or no list endpoint.
+    /// Clears non-custom models when credentials are missing or no live list has been fetched yet (no hardcoded mock lists).
     private func resetToBuiltIn(_ providerID: String) {
         guard let idx = providers.firstIndex(where: { $0.id == providerID }) else { return }
-        if let fallback = Self.fallbackProviders.first(where: { $0.id == providerID }) {
-            providers[idx].models = withUserCustomModels(Self.builtInMarked(fallback).models, providerID: providerID)
-        } else {
-            providers[idx].models = providers[idx].models.map { $0.badge == "CUSTOM" ? $0 : Self.marking($0, as: Self.offlineBadge) }
-        }
+        providers[idx].models = withUserCustomModels([], providerID: providerID)
     }
 
     private func withUserCustomModels(_ models: [AIModelDefinition], providerID: String) -> [AIModelDefinition] {

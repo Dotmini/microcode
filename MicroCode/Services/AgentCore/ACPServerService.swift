@@ -370,11 +370,14 @@ class ACPServerService: ObservableObject {
     private var configuredProviderId: String {
         let keyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
         let subscriptionProvider = UserDefaults.standard.string(forKey: "subscriptionActiveProvider") ?? ""
-        if keyMode == "subscription" && (subscriptionProvider == "aipass" || subscriptionProvider == "thai_gemini_enterprise") {
-            return "aipass"
-        }
-        if keyMode == "subscription" && subscriptionProvider == "tokenme" {
-            return "tokenme"
+        if keyMode == "subscription" {
+            let subType = SubscriptionProviderType(rawValue: subscriptionProvider)
+            if subType == .aipass || subType == .thai_gemini_enterprise || subscriptionProvider == "aipass" {
+                return "aipass"
+            }
+            if subType == .tokenme {
+                return "tokenme"
+            }
         }
         return UserDefaults.standard.string(forKey: "aiProvider") ?? "gemini"
     }
@@ -419,6 +422,7 @@ class ACPServerService: ObservableObject {
                     history.append([("_role", "assistant"), ("text", arenaReport)])
                     self.sessionHistory[sessionId] = history
                     self.activePromptTasks.removeValue(forKey: sessionId)
+                    self.recordTurn(sessionId: sessionId, prompt: promptText)
                     self.writeNDJSON([
                         "jsonrpc": "2.0",
                         "id": requestId,

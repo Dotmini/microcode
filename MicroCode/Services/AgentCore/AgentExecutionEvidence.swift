@@ -38,7 +38,12 @@ struct AgentExecutionEvidence {
         return verification >= mutation
     }
 
-    func satisfies(requiresMutation: Bool, requiresExecution: Bool = false, requiresLaunch: Bool = false) -> Bool {
+    func satisfies(
+        requiresMutation: Bool,
+        requiresExecution: Bool = false,
+        requiresLaunch: Bool = false,
+        allowSubstantiveAdvisory: Bool = false
+    ) -> Bool {
         if requiresMutation {
             guard hasMutation && hasVerifiedMutation else { return false }
         }
@@ -47,6 +52,9 @@ struct AgentExecutionEvidence {
         }
         if requiresLaunch {
             guard latestLaunch != nil || latestExecution != nil else { return false }
+        }
+        if !requiresMutation && !requiresExecution && !requiresLaunch && allowSubstantiveAdvisory {
+            return true
         }
         return successfulTools > 0 || (latestObservation ?? 0) > 0
     }

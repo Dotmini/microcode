@@ -11,6 +11,7 @@ import Combine
 import Foundation
 import MicroCodeSupport
 import MicroCodeKernel
+import MicroCodeAgentKit
 import AppKit
 import CryptoKit
 
@@ -1155,6 +1156,18 @@ class AppState: ObservableObject {
     // AI Settings
     @Published var aiProvider: String = "gemini"
     @Published var aiModel: String = "gemini-2.5-flash"
+    @Published var aiKeyMode: String = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct" {
+        didSet {
+            if UserDefaults.standard.string(forKey: "aiKeyMode") != aiKeyMode {
+                UserDefaults.standard.set(aiKeyMode, forKey: "aiKeyMode")
+            }
+        }
+    }
+    @Published var aiReasoningEffort: AIReasoningEffort = AIReasoningEffort.current {
+        didSet {
+            AIReasoningEffort.save(aiReasoningEffort)
+        }
+    }
     @Published var mixMode: Bool = false  // Use multiple AI providers
     @Published var autoFormatOnSave: Bool = false
     @Published var apiKeys: [String: String] = [:]
@@ -1235,7 +1248,7 @@ class AppState: ObservableObject {
         if ACPHostService.shared.activeAgentId != nil {
             return true
         }
-        let keyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "cloud"
+        let keyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? self.aiKeyMode
         if keyMode == "enterprise" {
             return EnterpriseAIAuthService.shared.activeProfile != nil
         }
@@ -1244,7 +1257,16 @@ class AppState: ObservableObject {
                 || LocalEcosystemDiscovery.shared.engines.contains(where: { $0.id == aiProvider && $0.isInstalled })
         }
         if keyMode == "subscription" {
-            return SubscriptionAuthManager.shared.hasAnyConnected
+            let subAuth = SubscriptionAuthManager.shared
+            if let savedSub = UserDefaults.standard.string(forKey: "subscriptionActiveProvider"),
+               let selectedSub = SubscriptionProviderType(rawValue: savedSub) {
+                return subAuth.isConnected(selectedSub)
+            }
+            if let streamProv = StreamableAIProvider(rawValue: aiProvider),
+               let mappedSub = AIClient.mapToSubscriptionProvider(streamProv) {
+                return subAuth.isConnected(mappedSub)
+            }
+            return subAuth.isConnected(subAuth.activeProvider)
         }
         if keyMode == "local" || aiProvider == "local" {
             return LocalLLMService.shared.activeServer?.isOnline == true
@@ -1297,6 +1319,18 @@ class AppState: ObservableObject {
            savedTheme != .transparent {
             self.appTheme = savedTheme
         }
+
+        // Keep reactive `@Published var aiKeyMode` synchronized with any external `UserDefaults.standard.set(..., forKey: "aiKeyMode")` write
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                let latest = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
+                if self.aiKeyMode != latest {
+                    self.aiKeyMode = latest
+                }
+            }
+            .store(in: &cancellables)
 
         // Parallel Cold-Start Pipeline: resolve CLI targets (or lastWorkspacePath)
         // before Frame 0 so SwiftUI mounts the active workspace directly without
@@ -1608,55 +1642,76 @@ class AppState: ObservableObject {
                 ?? ""
         }
 
-        if let savedProvider = savedProvider, !(apiKeys[savedProvider]?.isEmpty ?? true) {
-            aiProvider = savedProvider
-            aiModel = savedModel ?? topModelFor(savedProvider)
-        } else if hasGemini {
-            aiProvider = "gemini"
-            aiModel = (savedModel?.contains("gemini") == true) ? savedModel! : topModelFor("gemini")
-            defaults.set("gemini", forKey: "aiProvider")
-            defaults.set(aiModel, forKey: "aiModel")
-        } else if hasDeepSeek {
-            aiProvider = "deepseek"
-            aiModel = (savedModel?.contains("deepseek") == true) ? savedModel! : topModelFor("deepseek")
-            defaults.set("deepseek", forKey: "aiProvider")
-            defaults.set(aiModel, forKey: "aiModel")
-        } else if hasOpenAI {
-            aiProvider = "openai"
-            aiModel = (savedModel?.contains("gpt") == true || savedModel?.contains("o1") == true || savedModel?.contains("o3") == true) ? savedModel! : topModelFor("openai")
-            defaults.set("openai", forKey: "aiProvider")
-            defaults.set(aiModel, forKey: "aiModel")
-        } else if hasAnthropic {
-            aiProvider = "anthropic"
-            aiModel = (savedModel?.contains("claude") == true) ? savedModel! : topModelFor("anthropic")
-            defaults.set("anthropic", forKey: "aiProvider")
-            defaults.set(aiModel, forKey: "aiModel")
+        // Determine / initialize active aiKeyMode BEFORE resolving provider & model so non-BYOK modes are never clobbered.
+        let keyMode: String
+        if let savedKeyMode = defaults.string(forKey: "aiKeyMode"), !savedKeyMode.isEmpty {
+            keyMode = savedKeyMode
         } else {
-            aiProvider = savedProvider ?? "gemini"
-            aiModel = savedModel ?? topModelFor(aiProvider)
-        }
-
-        let normalizedAI = AIModelCatalog.shared.normalizedSelection(provider: aiProvider, model: aiModel)
-        aiProvider = normalizedAI.provider
-        aiModel = normalizedAI.model
-        defaults.set(aiProvider, forKey: "aiProvider")
-        defaults.set(aiModel, forKey: "aiModel")
-
-        // Set default aiKeyMode when not yet configured; preserve explicit "cloud" (Dotmini Cloud Subscription) selection across all cloud-routed models
-        let savedKeyMode = defaults.string(forKey: "aiKeyMode")
-        if savedKeyMode == nil {
+            let inferredMode: String
             if SupabaseAuthService.shared.session != nil {
-                defaults.set("cloud", forKey: "aiKeyMode")
+                inferredMode = "cloud"
             } else {
-                let hasDirectKeyForActive = !(apiKeys[aiProvider]?.isEmpty ?? true)
-                if hasDirectKeyForActive || hasGemini || hasDeepSeek || hasOpenAI || hasAnthropic {
-                    defaults.set("direct", forKey: "aiKeyMode")
+                let hasDirectKeyForSaved = savedProvider.map { !(apiKeys[$0]?.isEmpty ?? true) } ?? false
+                if hasDirectKeyForSaved || hasGemini || hasDeepSeek || hasOpenAI || hasAnthropic {
+                    inferredMode = "direct"
                 } else if SubscriptionAuthManager.shared.hasAnyConnected {
-                    defaults.set("subscription", forKey: "aiKeyMode")
+                    inferredMode = "subscription"
                 } else {
-                    defaults.set("direct", forKey: "aiKeyMode")
+                    inferredMode = "direct"
                 }
             }
+            defaults.set(inferredMode, forKey: "aiKeyMode")
+            keyMode = inferredMode
+        }
+        if self.aiKeyMode != keyMode {
+            self.aiKeyMode = keyMode
+        }
+
+        let nonDirectModes: Set<String> = ["subscription", "local", "cloud", "enterprise", "acp"]
+        if nonDirectModes.contains(keyMode) {
+            // Preserve non-BYOK provider & model verbatim; NEVER fall through to BYOK apiKeys auto-selection.
+            if let savedProvider = savedProvider, !savedProvider.isEmpty {
+                aiProvider = savedProvider
+            }
+            if let savedModel = savedModel, !savedModel.isEmpty {
+                aiModel = savedModel
+            } else if aiModel.isEmpty {
+                aiModel = topModelFor(aiProvider)
+            }
+        } else {
+            if let savedProvider = savedProvider, !(apiKeys[savedProvider]?.isEmpty ?? true) {
+                aiProvider = savedProvider
+                aiModel = savedModel ?? topModelFor(savedProvider)
+            } else if hasGemini {
+                aiProvider = "gemini"
+                aiModel = (savedModel?.contains("gemini") == true) ? savedModel! : topModelFor("gemini")
+                defaults.set("gemini", forKey: "aiProvider")
+                defaults.set(aiModel, forKey: "aiModel")
+            } else if hasDeepSeek {
+                aiProvider = "deepseek"
+                aiModel = (savedModel?.contains("deepseek") == true) ? savedModel! : topModelFor("deepseek")
+                defaults.set("deepseek", forKey: "aiProvider")
+                defaults.set(aiModel, forKey: "aiModel")
+            } else if hasOpenAI {
+                aiProvider = "openai"
+                aiModel = (savedModel?.contains("gpt") == true || savedModel?.contains("o1") == true || savedModel?.contains("o3") == true || savedModel?.contains("o4") == true || savedModel?.contains("codex") == true) ? savedModel! : topModelFor("openai")
+                defaults.set("openai", forKey: "aiProvider")
+                defaults.set(aiModel, forKey: "aiModel")
+            } else if hasAnthropic {
+                aiProvider = "anthropic"
+                aiModel = (savedModel?.contains("claude") == true) ? savedModel! : topModelFor("anthropic")
+                defaults.set("anthropic", forKey: "aiProvider")
+                defaults.set(aiModel, forKey: "aiModel")
+            } else {
+                aiProvider = savedProvider ?? "gemini"
+                aiModel = savedModel ?? topModelFor(aiProvider)
+            }
+
+            let normalizedAI = AIModelCatalog.shared.normalizedSelection(provider: aiProvider, model: aiModel)
+            aiProvider = normalizedAI.provider
+            aiModel = normalizedAI.model
+            defaults.set(aiProvider, forKey: "aiProvider")
+            defaults.set(aiModel, forKey: "aiModel")
         }
 
         defaults.removeObject(forKey: "microRentToken")
@@ -4929,11 +4984,12 @@ class AppState: ObservableObject {
             process.arguments = args
             process.currentDirectoryURL = folder
             process.standardOutput = pipe
-            process.standardError = Pipe()
+            process.standardError = FileHandle.nullDevice
             do {
                 try process.run()
-                process.waitUntilExit()
+                // Drain stdout BEFORE waitUntilExit() to prevent 64KB pipe deadlock on large diffs/logs
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
                 return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             } catch {
                 return ""
@@ -4955,9 +5011,24 @@ class AppState: ObservableObject {
             process.standardError = errPipe
             do {
                 try process.run()
+                // Drain both pipes concurrently BEFORE waitUntilExit() to avoid 64KB pipe deadlock
+                var outData = Data()
+                var errData = Data()
+                let group = DispatchGroup()
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                group.wait()
                 process.waitUntilExit()
-                let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let out = String(data: outData, encoding: .utf8) ?? ""
+                let err = String(data: errData, encoding: .utf8) ?? ""
                 return (out + err, process.terminationStatus)
             } catch {
                 return (error.localizedDescription, -1)

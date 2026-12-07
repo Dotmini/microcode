@@ -105,14 +105,23 @@ done
 BUILD_START_MARKER="$BUILD_ROOT/tmp/.build_start_marker"
 touch "$BUILD_START_MARKER"
 
+SWIFT_BUILD_SYSTEM_FLAGS=()
 SWIFT_RELEASE_FLAGS=()
 if [ "$SWIFT_CONFIG" = "release" ]; then
     # Compile every file with full -O LLVM optimization in bounded per-batch jobs (-j 4)
     # so monolithic 340-file WMO never exhausts macOS VM swap space on constrained disks.
+    # Swift 6.4's default `swiftbuild` plans a WMO OutputFileMap expecting `*-primary.d` and
+    # errors when `-no-whole-module-optimization` is passed; `native` handles non-WMO `-O` cleanly.
+    if swift build --help 2>&1 | grep -q -- '--build-system'; then
+        SWIFT_BUILD_SYSTEM_FLAGS+=("--build-system" "native")
+    fi
     SWIFT_RELEASE_FLAGS+=("-j" "4" "-Xswiftc" "-no-whole-module-optimization")
 fi
 
-if ! swift build -c "$SWIFT_CONFIG" --scratch-path "$SWIFT_SCRATCH_PATH" \
+EXPECTED_BIN_DIR="$(swift build -c "$SWIFT_CONFIG" "${SWIFT_BUILD_SYSTEM_FLAGS[@]}" --scratch-path "$SWIFT_SCRATCH_PATH" --show-bin-path 2>/dev/null || echo "$SWIFT_SCRATCH_PATH/out/Products/$SWIFT_PRODUCT_DIR")"
+EXPECTED_BIN_PATH="$EXPECTED_BIN_DIR/MicroCode"
+
+if ! swift build -c "$SWIFT_CONFIG" "${SWIFT_BUILD_SYSTEM_FLAGS[@]}" --product MicroCode --scratch-path "$SWIFT_SCRATCH_PATH" \
     -Xswiftc -module-cache-path -Xswiftc "$BUILD_ROOT/swift-module-cache" \
     -Xcc "-fmodules-cache-path=$CLANG_MODULE_CACHE_PATH" \
     "${SWIFT_RELEASE_FLAGS[@]}" \
@@ -127,8 +136,11 @@ if ! swift build -c "$SWIFT_CONFIG" --scratch-path "$SWIFT_SCRATCH_PATH" \
     -Xlinker -framework -Xlinker Security \
     -Xlinker -framework -Xlinker CoreFoundation \
     -Xlinker -headerpad_max_install_names; then
-    if [ -f "$SWIFT_SCRATCH_PATH/out/Products/$SWIFT_PRODUCT_DIR/MicroCode" ] && [ "$SWIFT_SCRATCH_PATH/out/Products/$SWIFT_PRODUCT_DIR/MicroCode" -nt "$BUILD_START_MARKER" ]; then
-        echo "ℹ️  Swift linker produced fresh $SWIFT_SCRATCH_PATH/out/Products/$SWIFT_PRODUCT_DIR/MicroCode (ignoring ExFAT codesign warning during scratch build; final bundle will be signed on APFS)"
+    if [ -f "$EXPECTED_BIN_PATH" ] && [ "$EXPECTED_BIN_PATH" -nt "$BUILD_START_MARKER" ]; then
+        echo "ℹ️  Swift linker produced fresh $EXPECTED_BIN_PATH (ignoring ExFAT codesign warning during scratch build; final bundle will be signed on APFS)"
+    elif [ -f "$SWIFT_SCRATCH_PATH/out/Products/$SWIFT_PRODUCT_DIR/MicroCode" ] && [ "$SWIFT_SCRATCH_PATH/out/Products/$SWIFT_PRODUCT_DIR/MicroCode" -nt "$BUILD_START_MARKER" ]; then
+        EXPECTED_BIN_PATH="$SWIFT_SCRATCH_PATH/out/Products/$SWIFT_PRODUCT_DIR/MicroCode"
+        echo "ℹ️  Swift linker produced fresh $EXPECTED_BIN_PATH (ignoring ExFAT codesign warning during scratch build; final bundle will be signed on APFS)"
     else
         echo "❌ Swift build failed to produce a fresh binary."
         exit 1
@@ -152,9 +164,12 @@ mkdir -p "$BUNDLE_NAME/Contents/MacOS"
 mkdir -p "$BUNDLE_NAME/Contents/Resources"
 
 # 3. Copy Binary
-BINARY_PATH="$SWIFT_SCRATCH_PATH/out/Products/$SWIFT_PRODUCT_DIR/MicroCode"
+BINARY_PATH="$EXPECTED_BIN_PATH"
 if [ ! -f "$BINARY_PATH" ]; then
-    BINARY_PATH="$(swift build -c "$SWIFT_CONFIG" --scratch-path "$SWIFT_SCRATCH_PATH" --show-bin-path)/MicroCode"
+    BINARY_PATH="$SWIFT_SCRATCH_PATH/out/Products/$SWIFT_PRODUCT_DIR/MicroCode"
+fi
+if [ ! -f "$BINARY_PATH" ]; then
+    BINARY_PATH="$(swift build -c "$SWIFT_CONFIG" "${SWIFT_BUILD_SYSTEM_FLAGS[@]}" --scratch-path "$SWIFT_SCRATCH_PATH" --show-bin-path)/MicroCode"
 fi
 if [ ! -f "$BINARY_PATH" ]; then
     BINARY_PATH=$(find "$SWIFT_SCRATCH_PATH" -name "MicroCode" -type f ! -path "*.dSYM*" 2>/dev/null | head -n 1)
@@ -208,9 +223,9 @@ cat > "$BUNDLE_NAME/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key>
     <string>MicroCode</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.5.47</string>
+    <string>2.5.48</string>
     <key>CFBundleVersion</key>
-    <string>44</string>
+    <string>45</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleIconFile</key>

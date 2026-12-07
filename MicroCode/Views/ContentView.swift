@@ -252,6 +252,7 @@ struct WorkspaceSidebarToggleButton: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
+        .accessibilityLabel(sidebarState.isVisible ? "Hide Sidebar" : "Show Sidebar")
         .onHover { hovering in
             isHovered = hovering
         }
@@ -791,29 +792,50 @@ struct AgenticEditorWorkspace: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(SidebarAdaptiveBackground())
                 } mainContent: {
-                    HStack(spacing: 0) {
-                        VStack(spacing: 0) {
-                            WorkspaceUnifiedHeaderBar(
-                                surface: surface,
-                                modeHasOwnSidebar: modeHasOwnSidebar
-                            )
+                    let useInsetCanvas = appState.appTheme.isDark && !appState.appTheme.isGlass
+                    let canvasBg: Color = useInsetCanvas
+                        ? Color(nsColor: appState.appTheme.workspaceBackground)
+                        : Color.clear
+                    let outerFrameBg: Color = useInsetCanvas
+                        ? Color(nsColor: appState.appTheme.panelBackground)
+                        : Color.clear
 
-                            if surface == .agent || AppEdition.isStandaloneAI {
-                                AIAgentView(allowsChatSidebar: false, usesUnifiedWindowToolbar: true)
-                                    .environmentObject(appState)
-                            } else {
-                                activeEditorSurface
+                    VStack(spacing: 0) {
+                        WorkspaceUnifiedHeaderBar(
+                            surface: surface,
+                            modeHasOwnSidebar: modeHasOwnSidebar
+                        )
+
+                        HStack(spacing: 0) {
+                            Group {
+                                if surface == .agent || AppEdition.isStandaloneAI {
+                                    AIAgentView(allowsChatSidebar: false, usesUnifiedWindowToolbar: true)
+                                        .environmentObject(appState)
+                                } else {
+                                    activeEditorSurface
+                                }
+                            }
+                            .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                            .background(canvasBg)
+                            .clipShape(RoundedRectangle(cornerRadius: useInsetCanvas ? 10 : 0, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: useInsetCanvas ? 10 : 0, style: .continuous)
+                                    .stroke(useInsetCanvas ? Color.primary.opacity(0.085) : Color.clear, lineWidth: 0.75)
+                            )
+                            .padding(.leading, useInsetCanvas ? (modeHasOwnSidebar ? 6 : 2) : 0)
+                            .padding(.trailing, useInsetCanvas ? 6 : 0)
+                            .padding(.bottom, useInsetCanvas ? 6 : 0)
+                            .layoutPriority(0)
+
+                            if appState.agenticContextVisible {
+                                AgenticContextInspector(surface: $surface)
+                                    .layoutPriority(1)
                             }
                         }
-                        .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
-                        .layoutPriority(0)
-
-                        if appState.agenticContextVisible {
-                            AgenticContextInspector(surface: $surface)
-                                .layoutPriority(1)
-                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(outerFrameBg)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(
@@ -836,8 +858,11 @@ struct AgenticEditorWorkspace: View {
         .onAppear {
             surface = (appState.editorMode == .aiAgent) ? .agent : .editor
             installFastShortcutMonitorIfNeeded()
-            if surface == .agent, let workspace = appState.workspaceFolder {
-                AgentService.shared.setWorkspace(workspace.path)
+            if surface == .agent {
+                if let workspace = appState.workspaceFolder {
+                    AgentService.shared.setWorkspace(workspace.path)
+                }
+                AgentService.shared.switchToWorkspaceKind(AgentWorkspaceBarState.shared.workspaceKind.rawValue)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak appState] in
                 guard let appState else { return }
@@ -1298,6 +1323,7 @@ private struct HeaderCollapsedSettingsButton: View {
 
 private struct WorkspaceUnifiedHeaderBar: View {
     @EnvironmentObject var appState: AppState
+    @ObservedObject private var barState = AgentWorkspaceBarState.shared
     let surface: AgenticWorkspaceSurface
     let modeHasOwnSidebar: Bool
 
@@ -1308,16 +1334,22 @@ private struct WorkspaceUnifiedHeaderBar: View {
         let isTightHeader = (widthBucket == .tight || widthBucket == .ultraTight)
         let isUltraTightHeader = (widthBucket == .ultraTight)
         let isAgentSurface = (surface == .agent || appState.editorMode == .aiAgent)
+        let isWorkActive = isAgentSurface && barState.workspaceKind == .work
+        let isCodeAgentActive = isAgentSurface && barState.workspaceKind == .code
 
         HStack(spacing: 0) {
             HeaderLeadingSpacer(modeHasOwnSidebar: modeHasOwnSidebar)
                 .frame(height: 1)
 
             HStack(spacing: isTightHeader ? 4 : (isCompactHeader ? 5 : 8)) {
-                // Sidebar Toggle + New Chat (when sidebar is hidden in Agent Mode) — pinned at top priority so [◧] never clips
+                // Sidebar Toggle + Conversation Back/Forward + New Chat (when sidebar is hidden in Agent Mode)
                 if !modeHasOwnSidebar {
                     HStack(spacing: isCompactHeader ? 4 : 6) {
                         WorkspaceSidebarToggleButton()
+
+                        if isAgentSurface && !isUltraTightHeader {
+                            HeaderChatHistoryNavButtons()
+                        }
 
                         if isAgentSurface {
                             HeaderCollapsedNewChatButton()
@@ -1344,18 +1376,18 @@ private struct WorkspaceUnifiedHeaderBar: View {
                     .layoutPriority(-1)
 
                 if isAgentSurface {
-                    HStack(spacing: isCompactHeader ? 4 : 6) {
-                        UnifiedAgentModePillsView(veryCompact: isTightHeader)
-                            .environmentObject(appState)
+                    // Agent mode gets full Chat | Plan | Task | More + Preview; Work mode stays ultra-clean
+                    if isCodeAgentActive {
+                        HStack(spacing: isCompactHeader ? 4 : 6) {
+                            UnifiedAgentModePillsView(veryCompact: isTightHeader)
+                                .environmentObject(appState)
 
-                        UnifiedWorkspacePreviewMenu(isIconOnly: isTightHeader)
-                            .environmentObject(appState)
-
-                        UnifiedAgentActionsMenu(isCompact: isCompactHeader)
-                            .environmentObject(appState)
+                            UnifiedWorkspacePreviewMenu(isIconOnly: isCompactHeader)
+                                .environmentObject(appState)
+                        }
+                        .fixedSize()
+                        .layoutPriority(2)
                     }
-                    .fixedSize()
-                    .layoutPriority(2)
                 } else if surface == .editor && appState.editorMode == .code {
                     // In Code Editor mode, provide Run, Build, Unified Preview, Console quick action pills
                     HStack(spacing: isTightHeader ? 4 : 5) {
@@ -1433,25 +1465,46 @@ private struct WorkspaceUnifiedHeaderBar: View {
                         .layoutPriority(1)
                 }
 
-                // Surface Toggle (Agent vs Code Editor vs More Mode) — hidden in Standalone MicroCode AI
+                // Surface Toggle: cleanly separated Agent (Autonomous Coding Agent) | Work (Chat & Docs) | Editor (IDE)
                 if !AppEdition.isStandaloneAI {
                     let isMoreSurfaceActive = surface == .editor && appState.editorMode != .code && appState.editorMode != .aiAgent
                     HStack(spacing: 2) {
                         Button {
+                            barState.workspaceKind = .code
+                            AgentService.shared.switchToWorkspaceKind("code")
                             appState.switchToMode(.aiAgent)
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: "brain")
+                                Image(systemName: "sparkles")
                                     .font(.system(size: 10))
                                 if !isUltraTightHeader {
                                     Text("Agent")
-                                        .font(.system(size: 11, weight: isAgentSurface ? .semibold : .medium))
+                                        .font(.system(size: 11, weight: isCodeAgentActive ? .semibold : .medium))
                                         .lineLimit(1)
                                 }
                             }
                         }
-                        .agenticTabStyle(active: isAgentSurface, compact: isCompactHeader)
-                        .help("Agent Mode")
+                        .agenticTabStyle(active: isCodeAgentActive, compact: isCompactHeader)
+                        .help("Agent — Autonomous AI Coding Agent, Tools, Git, Terminal & ACP")
+
+                        Button {
+                            barState.workspaceKind = .work
+                            barState.selectChatMode()
+                            AgentService.shared.switchToWorkspaceKind("work")
+                            appState.switchToMode(.aiAgent)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "bubble.left.and.text.bubble.right")
+                                    .font(.system(size: 10))
+                                if !isUltraTightHeader {
+                                    Text("Work")
+                                        .font(.system(size: 11, weight: isWorkActive ? .semibold : .medium))
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .agenticTabStyle(active: isWorkActive, compact: isCompactHeader)
+                        .help("Work — General Chat, Q&A & Document Tasks")
 
                         Button {
                             appState.switchToMode(.code)
@@ -1460,68 +1513,37 @@ private struct WorkspaceUnifiedHeaderBar: View {
                                 Image(systemName: "curlybraces")
                                     .font(.system(size: 10))
                                 if !isUltraTightHeader {
-                                    Text(isCompactHeader ? "Editor" : "Code Editor")
+                                    Text("Editor")
                                         .font(.system(size: 11, weight: (surface == .editor && appState.editorMode == .code) ? .semibold : .medium))
                                         .lineLimit(1)
                                 }
                             }
                         }
                         .agenticTabStyle(active: surface == .editor && appState.editorMode == .code, compact: isCompactHeader)
-                        .help("Code Editor Mode")
+                        .help("Code Editor")
 
-                        Menu {
-                            Button("Playground Mode") {
-                                appState.switchToMode(.playground)
-                            }
-                            Button("Cell Mode (Notebook)") {
-                                appState.switchToMode(.notebook)
-                            }
-                            Button("SSH Remote Browser") {
-                                appState.switchToMode(.remoteX)
-                            }
-                            Button("Science Mode") {
-                                appState.switchToMode(.science)
-                            }
-                            Button("IDE Web Browser") {
-                                appState.switchToMode(.browser)
-                            }
-                            Button("Embed & IoT Studio") {
-                                appState.switchToMode(.embedded)
-                            }
-                            Button("API Studio") {
-                                appState.openAPIStudio()
-                            }
-                            Button("Extension Studio") {
-                                appState.openExtensionStudio()
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "square.grid.2x2")
-                                    .font(.system(size: 10))
-                                if !isUltraTightHeader && (isMoreSurfaceActive || !isCompactHeader) {
-                                    Text(isMoreSurfaceActive ? appState.editorMode.displayName : "More Mode")
-                                        .font(.system(size: 11, weight: isMoreSurfaceActive ? .semibold : .medium))
-                                        .lineLimit(1)
-                                }
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 7, weight: .bold))
-                            }
+                        if isMoreSurfaceActive {
+                            Text(appState.editorMode.displayName)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.primary.opacity(0.10))
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .lineLimit(1)
                         }
-                        .agenticTabStyle(active: isMoreSurfaceActive, compact: isCompactHeader)
-                        .help("More Modes (Playground, Notebook, Science, SSH, Browser, IoT, API)")
                     }
                     .padding(2)
-                    .background(Color.primary.opacity(0.04))
-                    .cornerRadius(6)
+                    .background(Color.primary.opacity(0.045))
+                    .cornerRadius(7)
                     .fixedSize()
                     .layoutPriority(3)
                 }
 
-                // Trailing window/panel controls — pinned at top priority so [...] and [◨] are never pushed off-screen
+                // Trailing window/panel controls — formal single [•••] menu + [◨] Inspector
                 HStack(spacing: isCompactHeader ? 4 : 6) {
-                    if !AppEdition.isStandaloneAI {
-                        // Overflow Layout Menu [...]
-                        AgenticLayoutMenu()
+                    if !AppEdition.isStandaloneAI || isAgentSurface {
+                        AgenticLayoutMenu(isAgentSurface: isAgentSurface)
                             .environmentObject(appState)
                             .fixedSize()
                     }
@@ -1556,7 +1578,46 @@ private struct WorkspaceUnifiedHeaderBar: View {
         .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
         .clipped()
         .background(HeaderWidthBucketObserver(bucket: $widthBucket))
-        .background(appState.appTheme.isGlass ? Color.clear : Color(nsColor: appState.appTheme.workspaceBackground))
+        .background(
+            appState.appTheme.isGlass
+                ? Color.clear
+                : Color(nsColor: appState.appTheme.isDark ? appState.appTheme.panelBackground : appState.appTheme.workspaceBackground)
+        )
+    }
+}
+
+private struct HeaderChatHistoryNavButtons: View {
+    @ObservedObject private var sessionSummary = AgentSessionSummaryStore.shared
+    private var agent: AgentService { AgentService.shared }
+
+    var body: some View {
+        let _ = sessionSummary.revision
+        let canBack = agent.canNavigateChatBack
+        let canForward = agent.canNavigateChatForward
+        HStack(spacing: 1) {
+            Button(action: { agent.navigateChatBack() }) {
+                Image(systemName: "arrow.left")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(canBack ? .secondary : .secondary.opacity(0.32))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canBack)
+            .help("Previous Conversation")
+
+            Button(action: { agent.navigateChatForward() }) {
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(canForward ? .secondary : .secondary.opacity(0.32))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canForward)
+            .help("Next Conversation")
+        }
+        .fixedSize()
     }
 }
 
@@ -1565,16 +1626,21 @@ private struct WorkspaceUnifiedHeaderBar: View {
 private struct UnifiedHeaderBreadcrumbView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var sessionSummary = AgentSessionSummaryStore.shared
+    @ObservedObject private var barState = AgentWorkspaceBarState.shared
     private var agent: AgentService { AgentService.shared }
     let surface: AgenticWorkspaceSurface
     let showDetailSegment: Bool
     let maxBreadcrumbWidth: CGFloat
 
+    private var isWorkMode: Bool {
+        (surface == .agent || appState.editorMode == .aiAgent) && barState.workspaceKind == .work
+    }
+
     private var activeTaskTitle: String {
         if let currentChat = agent.chatSessions.first(where: { $0.id == agent.activeChatId }) {
             return currentChat.name
         }
-        return "New Task"
+        return isWorkMode ? "New Chat" : "New Session"
     }
 
     private var activeProjectName: String {
@@ -1589,28 +1655,40 @@ private struct UnifiedHeaderBreadcrumbView: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            Image(systemName: "folder")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-                .fixedSize()
-            Text(activeProjectName)
-                .font(.system(size: 12, weight: .semibold))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .layoutPriority(1)
-            if showDetailSegment {
-                Text("/")
-                    .foregroundColor(.secondary.opacity(0.6))
+            if isWorkMode {
+                Image(systemName: "bubble.left")
                     .font(.system(size: 11))
+                    .foregroundColor(.secondary)
                     .fixedSize()
-                Text((surface == .agent || appState.editorMode == .aiAgent)
-                     ? activeTaskTitle
-                     : (appState.currentFile?.name ?? (appState.editorMode == .code ? "Editor" : appState.editorMode.displayName)))
+                Text(activeTaskTitle)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.primary.opacity(0.85))
+                    .foregroundColor(.primary.opacity(0.9))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .layoutPriority(0)
+            } else {
+                Image(systemName: "folder")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .fixedSize()
+                Text(activeProjectName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
+                if showDetailSegment {
+                    Text("/")
+                        .foregroundColor(.secondary.opacity(0.6))
+                        .font(.system(size: 11))
+                        .fixedSize()
+                    Text((surface == .agent || appState.editorMode == .aiAgent)
+                         ? activeTaskTitle
+                         : (appState.currentFile?.name ?? (appState.editorMode == .code ? "Editor" : appState.editorMode.displayName)))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.primary.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(0)
+                }
             }
         }
         .frame(minWidth: 0, maxWidth: maxBreadcrumbWidth, alignment: .leading)
@@ -1646,6 +1724,7 @@ private struct UnifiedRightInspectorToggleButton: View {
         .buttonStyle(.plain)
         .keyboardShortcut("i", modifiers: [.command])
         .fixedSize()
+        .accessibilityLabel(isRightPaneOpen ? "Hide Inspector" : "Show Inspector")
         .help("Toggle Preview & Context Inspector (⌘I)")
     }
 }
@@ -1679,7 +1758,6 @@ private struct UnifiedAgentModePillsView: View {
             case 4: return "Cost"
             case 5: return "Audit"
             case 6: return "Verify"
-            case 7: return "Background"
             default: break
             }
         }
@@ -1722,12 +1800,6 @@ private struct UnifiedAgentModePillsView: View {
                 Divider()
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { barState.selectTaskTab(7) }
-                } label: {
-                    Label("Background Worktree Agents", systemImage: "arrow.triangle.branch")
-                }
-
-                Button {
                     withAnimation(.easeInOut(duration: 0.18)) { barState.selectTaskTab(4) }
                 } label: {
                     Label("Token & Cost Usage", systemImage: "chart.bar.xaxis")
@@ -1739,16 +1811,22 @@ private struct UnifiedAgentModePillsView: View {
                     Label("Diagnostic Logs", systemImage: "terminal")
                 }
 
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { barState.selectTaskTab(5) }
-                } label: {
-                    Label("Audit Log (Flight Recorder)", systemImage: "shield.checkered")
-                }
+                Divider()
 
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { barState.selectTaskTab(6) }
+                Menu {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { barState.selectTaskTab(5) }
+                    } label: {
+                        Label("Audit Log (Flight Recorder)", systemImage: "shield.checkered")
+                    }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { barState.selectTaskTab(6) }
+                    } label: {
+                        Label("Consensus Engine", systemImage: "checkmark.shield")
+                    }
                 } label: {
-                    Label("Consensus Engine", systemImage: "checkmark.shield")
+                    Label("Advanced & Experimental", systemImage: "flask")
                 }
             } label: {
                 HStack(spacing: 3) {
@@ -1826,29 +1904,38 @@ private struct UnifiedWorkspacePreviewMenu: View {
 
     var body: some View {
         Button(action: { isPopoverPresented.toggle() }) {
-            HStack(spacing: 3.5) {
+            if isIconOnly {
                 Image(systemName: (isPreviewActive && deviceRuntime.showingEmbeddedAppleDock) ? "iphone" : "rectangle.split.2x1")
-                    .font(.system(size: 9.5))
-                if !isIconOnly {
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(isPreviewActive ? .primary : .secondary)
+                    .frame(width: 26, height: 26)
+                    .background(isPreviewActive ? Color.primary.opacity(0.11) : Color.clear)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .contentShape(Rectangle())
+            } else {
+                HStack(spacing: 3.5) {
+                    Image(systemName: (isPreviewActive && deviceRuntime.showingEmbeddedAppleDock) ? "iphone" : "rectangle.split.2x1")
+                        .font(.system(size: 9.5))
                     Text("Preview")
                         .font(.system(size: 11, weight: isPreviewActive ? .semibold : .medium))
                         .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7, weight: .semibold))
+                        .foregroundColor(.secondary)
                 }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 7, weight: .semibold))
-                    .foregroundColor(.secondary)
+                .foregroundColor(isPreviewActive ? .primary : .primary.opacity(0.82))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(isPreviewActive ? Color.primary.opacity(0.12) : Color.primary.opacity(0.05))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isPreviewActive ? Color.primary.opacity(0.20) : Color.primary.opacity(0.08), lineWidth: 0.8)
+                )
+                .cornerRadius(6)
+                .contentShape(Rectangle())
             }
-            .foregroundColor(isPreviewActive ? .primary : .primary.opacity(0.82))
-            .padding(.horizontal, isIconOnly ? 6 : 8)
-            .padding(.vertical, 4)
-            .background(isPreviewActive ? Color.primary.opacity(0.12) : Color.primary.opacity(0.05))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(isPreviewActive ? Color.primary.opacity(0.20) : Color.primary.opacity(0.08), lineWidth: 0.8)
-            )
-            .cornerRadius(6)
-            .contentShape(Rectangle())
         }
+        .accessibilityLabel("Preview")
         .buttonStyle(.plain)
         .fixedSize()
         .help("Live Multi-Platform Preview (Web, iOS Simulator, Android Emulator & USB Devices)")
@@ -1867,7 +1954,9 @@ private struct PreviewCategoryCardsPopover: View {
 
     @State private var expandedAppleFamily: AppleSimulatorFamily? = nil
     @State private var isAndroidListExpanded: Bool = false
+    @State private var isAllDevicesExpanded: Bool = false
     @State private var simulatorSearchText: String = ""
+    @State private var hoveredRowID: String? = nil
 
     private var isPreviewActive: Bool {
         previewDock.isDockVisible ||
@@ -1894,21 +1983,16 @@ private struct PreviewCategoryCardsPopover: View {
             $0.state.localizedCaseInsensitiveContains("online") ||
             $0.state.localizedCaseInsensitiveContains("device")
         }
-        return physicalAppleDevices + bootedSims + bootedAndroid
+        return bootedSims + bootedAndroid + physicalAppleDevices
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Top Header: Title + Dock Toggle + Refresh
+        VStack(alignment: .leading, spacing: 0) {
+            // Top Header: Quiet Monochrome Title + Dock Toggle + Refresh
             HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "apps.iphone")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.accentColor)
-                    Text("Live Preview")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(.primary)
-                }
+                Text("Preview")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.primary.opacity(0.94))
 
                 Spacer()
 
@@ -1923,20 +2007,27 @@ private struct PreviewCategoryCardsPopover: View {
                     }
                     isPresented = false
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Circle()
-                            .fill(isPreviewActive ? Color.green : Color.secondary.opacity(0.5))
-                            .frame(width: 5.5, height: 5.5)
+                            .fill(isPreviewActive ? Color(red: 0.24, green: 0.78, blue: 0.56) : Color.secondary.opacity(0.45))
+                            .frame(width: 5, height: 5)
                         Text(isPreviewActive ? "Hide Dock" : "Show Dock")
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.primary.opacity(0.86))
                         Text("⌥⌘P")
                             .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundColor(.secondary)
+                            .foregroundColor(.secondary.opacity(0.75))
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(isPreviewActive ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
-                    .cornerRadius(6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(isPreviewActive ? 0.10 : 0.055))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Color.primary.opacity(0.10), lineWidth: 0.6)
+                    )
                 }
                 .buttonStyle(.plain)
 
@@ -1954,99 +2045,143 @@ private struct PreviewCategoryCardsPopover: View {
                     }
                     .foregroundColor(.secondary)
                     .frame(width: 24, height: 24)
-                    .background(Color.primary.opacity(0.06))
-                    .cornerRadius(6)
+                    .background(Color.primary.opacity(hoveredRowID == "refresh" ? 0.08 : 0.0))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Refresh Connected Devices & Simulators")
-            }
-
-            // CARD 1 (Big Category): Web & Browser
-            previewCardContainer {
-                VStack(alignment: .leading, spacing: 7) {
-                    categoryCardHeader(icon: "globe", iconColor: .blue, title: "Web & Localhost")
-
-                    HStack(spacing: 6) {
-                        subActionTile(
-                            icon: "rectangle.righthalf.inset.filled",
-                            title: "Localhost Dock",
-                            subtitle: "Side-by-side web"
-                        ) {
-                            deviceRuntime.embeddedDockMode = .web
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                appState.showPreviewInspector(tab: "web")
-                            }
-                            isPresented = false
-                        }
-
-                        subActionTile(
-                            icon: "safari",
-                            title: "Full Browser",
-                            subtitle: "IDE web workspace"
-                        ) {
-                            appState.switchToMode(.browser)
-                            isPresented = false
-                        }
-                    }
+                .onHover { hovering in
+                    if hovering { hoveredRowID = "refresh" } else if hoveredRowID == "refresh" { hoveredRowID = nil }
                 }
+                .help("Refresh Devices & Simulators")
             }
+            .padding(.horizontal, 12)
+            .frame(height: 38)
 
-            // CARD 2 (Big Category): Physical USB & Active Runtimes
-            previewCardContainer {
-                VStack(alignment: .leading, spacing: 7) {
-                    categoryCardHeader(
-                        icon: "cable.connector",
-                        iconColor: .green,
-                        title: "Connected & Active",
-                        badgeCount: activeOrPhysicalDevices.isEmpty ? nil : activeOrPhysicalDevices.count
-                    )
+            Divider().opacity(0.14)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    // Section 1: Web & Localhost
+                    sectionHeader("WEB")
+                    actionRow(
+                        rowID: "web-dock",
+                        icon: "rectangle.righthalf.inset.filled",
+                        title: "Localhost Dock",
+                        trailing: "Side panel"
+                    ) {
+                        deviceRuntime.embeddedDockMode = .web
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            appState.showPreviewInspector(tab: "web")
+                        }
+                        isPresented = false
+                    }
+                    actionRow(
+                        rowID: "web-browser",
+                        icon: "safari",
+                        title: "Full Browser",
+                        trailing: "Workspace"
+                    ) {
+                        appState.switchToMode(.browser)
+                        isPresented = false
+                    }
+
+                    Divider().opacity(0.12).padding(.vertical, 6)
+
+                    // Section 2: Connected & Physical USB Devices (compact by default — never a 9-row spam wall!)
+                    HStack(spacing: 6) {
+                        sectionHeader("DEVICES")
+                        if !activeOrPhysicalDevices.isEmpty {
+                            Text("\(activeOrPhysicalDevices.count)")
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundColor(.secondary.opacity(0.7))
+                                .padding(.top, 6)
+                        }
+                        Spacer()
+                    }
 
                     if !activeOrPhysicalDevices.isEmpty {
-                        VStack(spacing: 3) {
-                            ForEach(activeOrPhysicalDevices) { device in
-                                deviceRowButton(device, highlightActive: true)
+                        let visibleDevices = isAllDevicesExpanded
+                            ? activeOrPhysicalDevices
+                            : Array(activeOrPhysicalDevices.prefix(2))
+                        VStack(spacing: 1) {
+                            ForEach(visibleDevices) { device in
+                                deviceRowButton(device)
+                            }
+                        }
+
+                        if activeOrPhysicalDevices.count > 2 {
+                            let hiddenCount = activeOrPhysicalDevices.count - 2
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.15)) {
+                                    isAllDevicesExpanded.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: isAllDevicesExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                    Text(isAllDevicesExpanded ? "Show fewer devices" : "Show \(hiddenCount) more paired")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                    Spacer()
+                                }
+                                .foregroundColor(.secondary.opacity(0.82))
+                                .padding(.horizontal, 10)
+                                .frame(height: 24)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(hoveredRowID == "more-dev" ? Color.primary.opacity(0.05) : Color.clear)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { hovering in
+                                if hovering { hoveredRowID = "more-dev" } else if hoveredRowID == "more-dev" { hoveredRowID = nil }
                             }
                         }
                     }
 
                     HStack(spacing: 6) {
-                        subActionTile(
-                            icon: "iphone.gen3",
-                            title: "iPhone USB",
-                            subtitle: "Physical iOS/iPadOS"
-                        ) {
+                        compactToolbarAction(rowID: "usb-ios", icon: "iphone", title: "iPhone USB") {
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 appState.showPreviewInspector(tab: "ios-physical")
                             }
                             isPresented = false
                         }
-
-                        subActionTile(
-                            icon: "flipphone",
-                            title: "Android USB",
-                            subtitle: "Physical ADB device"
-                        ) {
+                        compactToolbarAction(rowID: "usb-android", icon: "candybarphone", title: "Android USB") {
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 appState.showPreviewInspector(tab: "android-physical")
                             }
                             isPresented = false
                         }
                     }
-                }
-            }
+                    .padding(.horizontal, 6)
+                    .padding(.top, activeOrPhysicalDevices.isEmpty ? 2 : 5)
 
-            // CARD 3 (Big Category -> Subcategory Family Chips -> Individual Simulators): Apple Simulators
-            previewCardContainer {
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack {
-                        categoryCardHeader(
-                            icon: "apple.logo",
-                            iconColor: .primary,
-                            title: "Apple Simulators",
-                            badgeCount: appleSimulators.isEmpty ? nil : appleSimulators.count
-                        )
+                    Divider().opacity(0.12).padding(.vertical, 6)
+
+                    // Section 3: Simulators & Emulators
+                    sectionHeader("SIMULATORS & EMULATORS")
+
+                    // Apple Simulators Row
+                    HStack(spacing: 8) {
+                        Image(systemName: "apple.logo")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .frame(width: 14)
+                        Text("iOS Simulator")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.primary.opacity(0.9))
+                        if !appleSimulators.isEmpty {
+                            Text("\(appleSimulators.count)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.secondary.opacity(0.75))
+                        } else {
+                            Text("Not installed")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary.opacity(0.6))
+                        }
                         Spacer()
-                        quickDockPill(title: "Open iOS Dock") {
+                        subtleRowAction(rowID: "open-ios-dock", title: "Open Dock") {
                             deviceRuntime.embeddedDockMode = .ios
                             deviceRuntime.showingEmbeddedAppleDock = true
                             withAnimation(.easeInOut(duration: 0.16)) {
@@ -2055,61 +2190,50 @@ private struct PreviewCategoryCardsPopover: View {
                             isPresented = false
                         }
                     }
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
 
                     let availableFamilies = AppleSimulatorFamily.previewOrder.filter { fam in
                         appleSimulators.contains(where: { $0.appleSimulatorFamily == fam })
                     }
-
-                    if availableFamilies.isEmpty {
-                        Text("No Xcode Simulators detected")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-                    } else {
-                        // Medium Level: Subcategory Family Chips (iPhone, iPad, Watch, TV, Vision)
+                    if !availableFamilies.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 4) {
                                 ForEach(availableFamilies) { family in
                                     let count = appleSimulators.filter { $0.appleSimulatorFamily == family }.count
                                     let isExpanded = (expandedAppleFamily == family)
                                     Button {
-                                        withAnimation(.easeInOut(duration: 0.16)) {
-                                            if expandedAppleFamily == family {
-                                                expandedAppleFamily = nil
-                                                simulatorSearchText = ""
-                                            } else {
-                                                expandedAppleFamily = family
-                                                simulatorSearchText = ""
-                                            }
+                                        withAnimation(.easeInOut(duration: 0.15)) {
+                                            expandedAppleFamily = isExpanded ? nil : family
+                                            simulatorSearchText = ""
                                         }
                                     } label: {
                                         HStack(spacing: 4) {
-                                            Image(systemName: family.symbolName)
-                                                .font(.system(size: 9.5))
                                             Text(shortFamilyName(family))
                                                 .font(.system(size: 10.5, weight: isExpanded ? .semibold : .medium))
                                             Text("\(count)")
                                                 .font(.system(size: 9.5, design: .monospaced))
-                                                .foregroundColor(isExpanded ? .accentColor : .secondary)
-                                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                                .font(.system(size: 7, weight: .bold))
                                                 .foregroundColor(.secondary)
                                         }
-                                        .foregroundColor(isExpanded ? .accentColor : .primary.opacity(0.85))
+                                        .foregroundColor(isExpanded ? .primary : .primary.opacity(0.76))
                                         .padding(.horizontal, 8)
-                                        .padding(.vertical, 4.5)
-                                        .background(isExpanded ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .stroke(isExpanded ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.06), lineWidth: 1)
+                                        .padding(.vertical, 3.5)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .fill(Color.primary.opacity(isExpanded ? 0.12 : 0.05))
                                         )
-                                        .cornerRadius(6)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .stroke(Color.primary.opacity(isExpanded ? 0.22 : 0.08), lineWidth: 0.6)
+                                        )
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
+                            .padding(.horizontal, 10)
                         }
+                        .padding(.bottom, 4)
 
-                        // Small Level: Specific Simulator Models for the selected Subcategory
                         if let selectedFamily = expandedAppleFamily {
                             let familyDevices = sortedDevices(
                                 appleSimulators.filter { $0.appleSimulatorFamily == selectedFamily }
@@ -2118,50 +2242,67 @@ private struct PreviewCategoryCardsPopover: View {
                                 ? familyDevices
                                 : familyDevices.filter { $0.name.localizedCaseInsensitiveContains(simulatorSearchText) }
 
-                            VStack(alignment: .leading, spacing: 5) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 if familyDevices.count > 6 {
                                     HStack(spacing: 5) {
                                         Image(systemName: "magnifyingglass")
                                             .font(.system(size: 9.5))
                                             .foregroundColor(.secondary)
-                                        TextField("Filter \(shortFamilyName(selectedFamily)) models…", text: $simulatorSearchText)
+                                        TextField("Filter \(shortFamilyName(selectedFamily))…", text: $simulatorSearchText)
                                             .textFieldStyle(.plain)
-                                            .font(.system(size: 10.5))
+                                            .font(.system(size: 11))
                                     }
-                                    .padding(.horizontal, 7)
+                                    .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
                                     .background(Color.primary.opacity(0.05))
-                                    .cornerRadius(5)
+                                    .cornerRadius(6)
+                                    .padding(.horizontal, 8)
                                 }
 
-                                ScrollView {
-                                    VStack(spacing: 2) {
-                                        ForEach(filteredDevices) { device in
-                                            deviceRowButton(device, highlightActive: false)
-                                        }
+                                VStack(spacing: 1) {
+                                    ForEach(filteredDevices) { device in
+                                        deviceRowButton(device)
                                     }
                                 }
-                                .frame(maxHeight: 156)
                             }
-                            .padding(.top, 2)
-                            .transition(.opacity.combined(with: .move(edge: .top)))
+                            .padding(.bottom, 4)
                         }
                     }
-                }
-            }
 
-            // CARD 4 (Big Category -> Sub-list): Android Emulator
-            previewCardContainer {
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack {
-                        categoryCardHeader(
-                            icon: "cpu",
-                            iconColor: .mint,
-                            title: "Android Emulator",
-                            badgeCount: androidDevices.isEmpty ? nil : androidDevices.count
-                        )
+                    // Android Emulator Row
+                    HStack(spacing: 8) {
+                        Image(systemName: "cpu")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .frame(width: 14)
+                        Button {
+                            guard !androidDevices.isEmpty else { return }
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                isAndroidListExpanded.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("Android Emulator")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.primary.opacity(0.9))
+                                if !androidDevices.isEmpty {
+                                    Text("\(androidDevices.count)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundColor(.secondary.opacity(0.75))
+                                    Image(systemName: isAndroidListExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 8, weight: .semibold))
+                                        .foregroundColor(.secondary.opacity(0.7))
+                                } else {
+                                    Text("No AVDs")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(.secondary.opacity(0.6))
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                         Spacer()
-                        quickDockPill(title: "Open Android Dock") {
+                        subtleRowAction(rowID: "open-android-dock", title: "Open Dock") {
                             deviceRuntime.embeddedDockMode = .android
                             deviceRuntime.showingEmbeddedAppleDock = false
                             withAnimation(.easeInOut(duration: 0.16)) {
@@ -2170,77 +2311,145 @@ private struct PreviewCategoryCardsPopover: View {
                             isPresented = false
                         }
                     }
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
 
-                    if !androidDevices.isEmpty {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                isAndroidListExpanded.toggle()
+                    if isAndroidListExpanded && !androidDevices.isEmpty {
+                        VStack(spacing: 1) {
+                            ForEach(sortedDevices(androidDevices)) { device in
+                                deviceRowButton(device)
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "list.bullet")
-                                    .font(.system(size: 9.5))
-                                Text("AVD Runtimes (\(androidDevices.count))")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                Spacer()
-                                Image(systemName: isAndroidListExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.system(size: 7.5, weight: .bold))
-                            }
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.05))
-                            .cornerRadius(6)
                         }
-                        .buttonStyle(.plain)
-
-                        if isAndroidListExpanded {
-                            ScrollView {
-                                VStack(spacing: 2) {
-                                    ForEach(sortedDevices(androidDevices)) { device in
-                                        deviceRowButton(device, highlightActive: false)
-                                    }
-                                }
-                            }
-                            .frame(maxHeight: 132)
-                        }
+                        .padding(.bottom, 4)
                     }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
             }
+            .frame(maxHeight: 360)
 
-            // Bottom Action: Full Device & Run Target Sheet
+            Divider().opacity(0.14)
+
+            // Pinned Footer: Manage Devices & Run Targets
             Button {
                 isPresented = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                     deviceRuntime.showingDeviceRuntimeSheet = true
                 }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "slider.horizontal.2.square.on.square")
-                        .font(.system(size: 11))
-                        .foregroundColor(.accentColor)
-                    Text("Choose Device & Run Target…")
+                HStack(spacing: 7) {
+                    Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.primary)
+                        .foregroundColor(.secondary)
+                    Text("Manage Devices & Run Targets…")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.primary.opacity(0.88))
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(.secondary.opacity(0.65))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.05))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-                )
-                .cornerRadius(8)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
+                .background(hoveredRowID == "manage-targets" ? Color.primary.opacity(0.06) : Color.clear)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .onHover { hovering in
+                if hovering { hoveredRowID = "manage-targets" } else if hoveredRowID == "manage-targets" { hoveredRowID = nil }
+            }
         }
-        .padding(12)
-        .frame(width: 356)
+        .frame(width: 316)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.97))
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 9.5, weight: .semibold))
+            .tracking(0.55)
+            .foregroundColor(.secondary.opacity(0.65))
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 3)
+    }
+
+    private func actionRow(rowID: String, icon: String, title: String, trailing: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .frame(width: 14)
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.primary.opacity(0.92))
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                Text(trailing)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary.opacity(0.68))
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(hoveredRowID == rowID ? Color.primary.opacity(0.07) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering { hoveredRowID = rowID } else if hoveredRowID == rowID { hoveredRowID = nil }
+        }
+    }
+
+    private func compactToolbarAction(rowID: String, icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.secondary)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.primary.opacity(0.86))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 9)
+            .frame(maxWidth: .infinity, minHeight: 26, maxHeight: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(hoveredRowID == rowID ? 0.09 : 0.045))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering { hoveredRowID = rowID } else if hoveredRowID == rowID { hoveredRowID = nil }
+        }
+    }
+
+    private func subtleRowAction(rowID: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(hoveredRowID == rowID ? .primary : .secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.primary.opacity(hoveredRowID == rowID ? 0.10 : 0.05))
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering { hoveredRowID = rowID } else if hoveredRowID == rowID { hoveredRowID = nil }
+        }
     }
 
     private func shortFamilyName(_ family: AppleSimulatorFamily) -> String {
@@ -2256,130 +2465,50 @@ private struct PreviewCategoryCardsPopover: View {
 
     private func sortedDevices(_ list: [RuntimeDevice]) -> [RuntimeDevice] {
         list.sorted { a, b in
-            let aBooted = a.state.localizedCaseInsensitiveContains("booted") || a.state.localizedCaseInsensitiveContains("paired")
-            let bBooted = b.state.localizedCaseInsensitiveContains("booted") || b.state.localizedCaseInsensitiveContains("paired")
+            let aBooted = a.state.localizedCaseInsensitiveContains("booted")
+            let bBooted = b.state.localizedCaseInsensitiveContains("booted")
             if aBooted != bBooted { return aBooted }
             return a.name.localizedStandardCompare(b.name) == .orderedDescending
         }
     }
 
-    @ViewBuilder
-    private func previewCardContainer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        content()
-            .padding(9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.035))
-            .overlay(
-                RoundedRectangle(cornerRadius: 9)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-            )
-            .cornerRadius(9)
-    }
-
-    private func categoryCardHeader(icon: String, iconColor: Color, title: String, badgeCount: Int? = nil) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundColor(iconColor)
-                .frame(width: 14)
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.primary)
-            if let badgeCount {
-                Text("\(badgeCount)")
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Color.primary.opacity(0.07))
-                    .cornerRadius(4)
-            }
-        }
-    }
-
-    private func quickDockPill(title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 3) {
-                Text(title)
-                    .font(.system(size: 10, weight: .medium))
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 8, weight: .bold))
-            }
-            .foregroundColor(.accentColor)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(Color.accentColor.opacity(0.12))
-            .cornerRadius(5)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func subActionTile(icon: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 7) {
-                Image(systemName: icon)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.primary.opacity(0.85))
-                    .frame(width: 18)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.system(size: 9.5))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.045))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(Color.primary.opacity(0.07), lineWidth: 0.5)
-            )
-            .cornerRadius(7)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func deviceRowButton(_ device: RuntimeDevice, highlightActive: Bool) -> some View {
-        let isOnline = device.state.localizedCaseInsensitiveContains("booted") ||
-                       device.state.localizedCaseInsensitiveContains("paired") ||
-                       device.state.localizedCaseInsensitiveContains("available") ||
+    private func deviceRowButton(_ device: RuntimeDevice) -> some View {
+        let isBooted = device.state.localizedCaseInsensitiveContains("booted") ||
                        device.state.localizedCaseInsensitiveContains("online")
+        let isPaired = device.state.localizedCaseInsensitiveContains("paired") ||
+                       device.state.localizedCaseInsensitiveContains("available")
+        let rowID = "dev-\(device.id)"
+        let statusLabel = isBooted ? "Booted" : (isPaired ? "Paired" : "Ready")
         return Button {
             isPresented = false
             Task { await AgentWorkspaceBarState.openRuntimeDestination(device, appState: appState) }
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Circle()
-                    .fill(isOnline ? Color.green : Color.secondary.opacity(0.35))
-                    .frame(width: 5.5, height: 5.5)
+                    .fill(isBooted ? Color(red: 0.24, green: 0.78, blue: 0.56) : Color.secondary.opacity(isPaired ? 0.55 : 0.30))
+                    .frame(width: 5, height: 5)
                 Text(device.name)
-                    .font(.system(size: 10.5, weight: isOnline ? .semibold : .regular))
-                    .foregroundColor(.primary)
+                    .font(.system(size: 11.5, weight: isBooted ? .medium : .regular))
+                    .foregroundColor(.primary.opacity(0.9))
                     .lineLimit(1)
-                Spacer(minLength: 4)
-                Text(isOnline ? (device.isPhysicalAppleDevice ? "Paired" : "Booted") : "Ready")
-                    .font(.system(size: 9.5, weight: isOnline ? .medium : .regular))
-                    .foregroundColor(isOnline ? .green : .secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(isOnline ? Color.green.opacity(0.12) : Color.clear)
-                    .cornerRadius(4)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+                Text(statusLabel)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary.opacity(0.68))
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4.5)
-            .background(highlightActive ? Color.green.opacity(0.06) : Color.primary.opacity(0.025))
-            .cornerRadius(5)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 27, maxHeight: 27)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(hoveredRowID == rowID ? Color.primary.opacity(0.07) : Color.clear)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering { hoveredRowID = rowID } else if hoveredRowID == rowID { hoveredRowID = nil }
+        }
         .disabled(deviceRuntime.isWorking || !device.isReadyForLaunch)
     }
 }
@@ -2573,42 +2702,186 @@ private struct UnifiedAgentActionsMenu: View {
     }
 }
 
+/// Shows a clean, dismissible chip in the header ONLY when the user switches away from Chat to Plan/Task/Walkthrough/Cells/Logs/Cost.
+private struct UnifiedActiveSecondaryViewPill: View {
+    @EnvironmentObject var appState: AppState
+    @ObservedObject private var barState = AgentWorkspaceBarState.shared
+    @ObservedObject private var planManager = ImplementationPlanManager.shared
+
+    private var activeViewTitle: String? {
+        if barState.isPlanMode || planManager.isPlanVisible { return "Plan" }
+        if barState.isWalkthroughMode { return "Walkthrough" }
+        if barState.isCellMode { return "Cells" }
+        if barState.isTaskMode {
+            switch barState.activeTaskTab {
+            case 0: return "Tasks"
+            case 1: return "Spec"
+            case 2: return "Walkthrough"
+            case 3: return "Logs"
+            case 4: return "Usage & Cost"
+            case 5: return "Audit"
+            case 6: return "Consensus"
+            case 7: return "Queue"
+            default: return "Tasks"
+            }
+        }
+        return nil
+    }
+
+    var body: some View {
+        if let title = activeViewTitle {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    barState.selectChatMode()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(title)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.primary.opacity(0.9))
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color.primary.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color.primary.opacity(0.10), lineWidth: 0.6)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("Return to Work Chat")
+        }
+    }
+}
+
 struct AgenticLayoutMenu: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var trafficLights = WindowTrafficLightsController.shared
+    @ObservedObject private var barState = AgentWorkspaceBarState.shared
+    @ObservedObject private var acpHost = ACPHostService.shared
+    private var agent: AgentService { AgentService.shared }
+    var isAgentSurface: Bool = false
 
     var body: some View {
         Menu {
-            Section("Developer Tools") {
-                Button { appState.runCode() } label: { Label("Run Code (⌘R)", systemImage: "play.fill") }
-                Button { appState.buildProject() } label: { Label("Build Project (⌘B)", systemImage: "hammer.fill") }
-                Button { appState.toggleConsole() } label: { Label(appState.consoleVisible ? "Hide Terminal / Console" : "Show Terminal / Console (⌘J)", systemImage: "terminal.fill") }
+            if isAgentSurface {
+                Section("Work Views") {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { barState.selectChatMode() }
+                    } label: { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            barState.togglePlanMode(workspacePath: appState.workspaceFolder?.path)
+                        }
+                    } label: { Label("Plan Mode", systemImage: "list.bullet.clipboard") }
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { barState.selectTaskTab(0) }
+                    } label: { Label("Task Board", systemImage: "checklist") }
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { barState.selectWalkthroughMode() }
+                    } label: { Label("Walkthrough", systemImage: "doc.text.magnifyingglass") }
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { barState.selectCellMode() }
+                    } label: { Label("Interactive Cells", systemImage: "square.grid.2x2") }
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { barState.selectTaskTab(4) }
+                    } label: { Label("Usage & Cost", systemImage: "chart.bar.xaxis") }
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { barState.selectTaskTab(3) }
+                    } label: { Label("Diagnostic Logs", systemImage: "terminal") }
+                }
+
+                Section("Workspace & Agents") {
+                    Button {
+                        barState.showingAgentConnections = true
+                    } label: { Label("Agent Connections…", systemImage: "link.badge.plus") }
+                    Button {
+                        barState.agentEcosystemTab = .rules
+                        barState.showingAgentEcosystem = true
+                    } label: { Label("Rules, Skills & MCP…", systemImage: "puzzlepiece.extension") }
+                    Button {
+                        barState.showingTeamTasks = true
+                    } label: { Label("Team Tasks…", systemImage: "person.2") }
+                    Button {
+                        Task { await appState.microCodeService?.indexProject() }
+                    } label: { Label("Index Workspace", systemImage: "database") }
+                }
+
+                Menu {
+                    Button {
+                        ARXCapsuleService.shared.exportCapsuleWithSavePanel(
+                            chatId: agent.activeChatId,
+                            workspacePath: agent.currentWorkspace ?? appState.workspaceFolder?.path
+                        )
+                    } label: { Label("Export .ARX Capsule…", systemImage: "shippingbox.and.arrow.backward") }
+                    Button {
+                        ARXCapsuleService.shared.importCapsuleWithOpenPanel(appState: appState)
+                    } label: { Label("Import .ARX Capsule…", systemImage: "shippingbox") }
+                    Divider()
+                    Button {
+                        if agent.messages.count >= 2 {
+                            agent.messages.removeLast(2)
+                            agent.saveChats()
+                        }
+                    } label: { Label("Undo Last Turn", systemImage: "arrow.uturn.backward") }
+                    Button(role: .destructive) {
+                        agent.clearCurrentChat()
+                        barState.clearChatAttachmentsTrigger &+= 1
+                        acpHost.resetAllSessions()
+                    } label: { Label("Clear Session", systemImage: "trash") }
+                } label: {
+                    Label("Session Actions", systemImage: "ellipsis.circle")
+                }
+
+                Divider()
             }
 
-            Section("Specialized Studios") {
-                Button { appState.showingDatabaseStudio = true } label: { Label("Database Studio", systemImage: "server.rack") }
-                Button { 
-                    appState.openAPIStudio()
-                } label: { Label("API Studio", systemImage: "network") }
-                Button { appState.showingContainerView = true } label: { Label("Apple Container Studio", systemImage: "shippingbox.fill") }
-                Button { appState.showingCICDView = true } label: { Label("CI/CD Pipelines", systemImage: "checklist") }
-                Button { appState.showingCollaborationView = true } label: { Label("Realtime Collaboration", systemImage: "person.2.fill") }
+            if !AppEdition.isStandaloneAI {
+                Menu {
+                    Button { appState.switchToMode(.playground) } label: { Label("Playground", systemImage: "play.rectangle") }
+                    Button { appState.switchToMode(.notebook) } label: { Label("Notebook", systemImage: "book.pages") }
+                    Button { appState.switchToMode(.science) } label: { Label("Science Mode", systemImage: "atom") }
+                    Button { appState.switchToMode(.remoteX) } label: { Label("SSH Remote Browser", systemImage: "network") }
+                    Button { appState.switchToMode(.browser) } label: { Label("Web Browser", systemImage: "safari") }
+                    Button { appState.switchToMode(.embedded) } label: { Label("Embedded & IoT", systemImage: "cpu") }
+                    Divider()
+                    Button { appState.showingDatabaseStudio = true } label: { Label("Database Studio", systemImage: "server.rack") }
+                    Button { appState.openAPIStudio() } label: { Label("API Studio", systemImage: "arrow.left.arrow.right") }
+                    Button { appState.showingContainerView = true } label: { Label("Container Studio", systemImage: "shippingbox.fill") }
+                    Button { appState.showingCICDView = true } label: { Label("CI/CD Pipelines", systemImage: "checklist") }
+                    Button { appState.openExtensionStudio() } label: { Label("Extension Studio", systemImage: "puzzlepiece") }
+                    Button { appState.showingCollaborationView = true } label: { Label("Collaboration", systemImage: "person.2.fill") }
+                } label: {
+                    Label("Studios & Modes", systemImage: "square.grid.2x2")
+                }
+
+                Menu {
+                    Button { appState.runCode() } label: { Label("Run Code (⌘R)", systemImage: "play.fill") }
+                    Button { appState.buildProject() } label: { Label("Build Project (⌘B)", systemImage: "hammer.fill") }
+                    Button { appState.toggleConsole() } label: { Label(appState.consoleVisible ? "Hide Terminal / Console" : "Show Terminal / Console (⌘J)", systemImage: "terminal.fill") }
+                } label: {
+                    Label("Developer Tools", systemImage: "hammer")
+                }
             }
 
-            Section("Window & Panels") {
+            Section("Window") {
                 Toggle(isOn: $trafficLights.autoHideEnabled) {
                     Label("Auto-Hide Window Controls", systemImage: "macwindow")
                 }
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) { appState.toggleAgenticContext() }
                 } label: {
-                    Label(appState.agenticContextVisible ? "Hide Context Inspector" : "Show Context Inspector (⌘I)", systemImage: "sidebar.right")
+                    Label(appState.agenticContextVisible ? "Hide Inspector" : "Show Inspector (⌘I)", systemImage: "sidebar.right")
                 }
                 Button {
                     appState.settingsSelectedTab = 11
                     appState.showingSettingsDialog = true
                 } label: {
-                    Label("Connect with Phone (QR)…", systemImage: "qrcode")
+                    Label("Connect Phone (QR)…", systemImage: "qrcode")
                 }
             }
         } label: {
@@ -2642,11 +2915,12 @@ extension View {
 struct AgenticWorkspaceSidebar: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var sessionSummary = AgentSessionSummaryStore.shared
+    @ObservedObject private var barState = AgentWorkspaceBarState.shared
     private var agent: AgentService { AgentService.shared }
     @ObservedObject private var trafficLights = WindowTrafficLightsController.shared
     @Binding var surface: AgenticWorkspaceSurface
     @State private var isProjectsExpanded = true
-    @State private var isFilesExpanded = true
+    @State private var isFilesExpanded = false
     @State private var collapsedProjectIds: Set<String> = []
     @State private var expandedHistoryProjectIds: Set<String> = []
     @State private var hoveredNewConvoButton: Bool = false
@@ -2660,6 +2934,10 @@ struct AgenticWorkspaceSidebar: View {
 
     private let maxPreviewChatsPerWorkspace = 5
 
+    private var isWorkMode: Bool {
+        barState.workspaceKind == .work
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             sidebarHeader
@@ -2670,26 +2948,245 @@ struct AgenticWorkspaceSidebar: View {
             
             sidebarNewConversationButton
                 .padding(.top, 2)
-            
-            projectsSection
-                .padding(.top, 8)
-                .padding(.bottom, 8)
-            
-            if !AppEdition.isStandaloneAI {
-                workspaceFilesSection
-                    .padding(.top, 6)
-                    .frame(maxWidth: .infinity, maxHeight: isFilesExpanded ? .infinity : nil, alignment: .top)
-                
-                if !isFilesExpanded {
-                    Spacer(minLength: 0)
+
+            if isWorkMode {
+                workChatsSection
+                    .padding(.top, 10)
+                    .padding(.bottom, 6)
+            } else {
+                if !AppEdition.isStandaloneAI {
+                    sidebarCoWorkModeSwitch
+                        .padding(.top, 8)
                 }
-            } else if !isProjectsExpanded {
-                Spacer(minLength: 0)
+
+                if !AppEdition.isStandaloneAI && isFilesExpanded {
+                    workspaceFilesSection
+                        .padding(.top, 8)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                } else {
+                    projectsSection
+                        .padding(.top, 10)
+                        .padding(.bottom, 6)
+                    if !isProjectsExpanded {
+                        Spacer(minLength: 0)
+                    }
+                }
             }
             
             sidebarFooter
         }
         .background(Color.clear)
+    }
+
+    // MARK: - Work Mode Chronological Chat List (No Code Repos Clutter)
+
+    private var filteredWorkChats: [ChatSession] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base = agent.workChats
+        guard !q.isEmpty else { return base }
+        return base.filter { $0.name.lowercased().contains(q) }
+    }
+
+    @ViewBuilder
+    private var workChatsSection: some View {
+        let chats = filteredWorkChats
+        let calendar = Calendar.current
+        let now = Date()
+        let todayChats = chats.filter { calendar.isDateInToday($0.updatedAt) }
+        let weekChats = chats.filter {
+            !calendar.isDateInToday($0.updatedAt) &&
+            (calendar.dateComponents([.day], from: $0.updatedAt, to: now).day ?? 99) <= 7
+        }
+        let olderChats = chats.filter {
+            !calendar.isDateInToday($0.updatedAt) &&
+            (calendar.dateComponents([.day], from: $0.updatedAt, to: now).day ?? 99) > 7
+        }
+
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                if chats.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(searchText.isEmpty ? "No chats yet" : "No matching chats")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.secondary.opacity(0.8))
+                        if searchText.isEmpty {
+                            Text("Ask questions, draft documents, or analyze files.")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary.opacity(0.6))
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                } else {
+                    if !todayChats.isEmpty {
+                        workSectionHeader("TODAY")
+                        ForEach(todayChats) { chat in workChatRow(chat: chat) }
+                    }
+                    if !weekChats.isEmpty {
+                        workSectionHeader("PREVIOUS 7 DAYS")
+                        ForEach(weekChats) { chat in workChatRow(chat: chat) }
+                    }
+                    if !olderChats.isEmpty {
+                        workSectionHeader("OLDER")
+                        ForEach(olderChats) { chat in workChatRow(chat: chat) }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func workSectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 9.5, weight: .semibold))
+            .tracking(0.6)
+            .foregroundColor(.secondary.opacity(0.68))
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .padding(.bottom, 3)
+    }
+
+    @ViewBuilder
+    private func workChatRow(chat: ChatSession) -> some View {
+        let isActive = agent.activeChatId == chat.id && surface == .agent
+        let isBusy = agent.isChatRunning(chat.id) || (isActive && agent.isLoading && agent.runningChatIds.isEmpty)
+        let isUnreadCompleted = !isActive && !isBusy && agent.unreadCompletedChatIds.contains(chat.id)
+        let isHovered = (hoveredChatId == chat.id)
+
+        Button {
+            agent.switchChat(to: chat.id)
+            activateAgentSurface()
+        } label: {
+            HStack(spacing: 7) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(isActive ? Color.primary.opacity(0.78) : Color.clear)
+                    .frame(width: 2, height: 13)
+
+                if renamingChatId == chat.id {
+                    TextField("Chat Name", text: $renameText, onCommit: {
+                        let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            agent.renameChat(chat.id, to: trimmed)
+                        }
+                        renamingChatId = nil
+                    })
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .padding(.vertical, 2)
+                    .padding(.horizontal, 5)
+                    .background(Color.primary.opacity(0.1))
+                    .cornerRadius(4)
+                } else {
+                    Text(chat.name)
+                        .font(.system(size: 12.5, weight: (isActive || isUnreadCompleted) ? .medium : .regular))
+                        .foregroundColor(isActive ? .primary : (isUnreadCompleted ? .primary.opacity(0.95) : (isHovered ? .primary.opacity(0.9) : .secondary)))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 4)
+
+                if isBusy {
+                    ProgressView()
+                        .scaleEffect(0.55)
+                        .frame(width: 14, height: 14)
+                } else if isUnreadCompleted {
+                    Circle()
+                        .fill(Color(red: 0.22, green: 0.78, blue: 0.56))
+                        .frame(width: 6.5, height: 6.5)
+                        .help("Ready — completed in background")
+                } else {
+                    Text(compactRelativeAge(from: chat.updatedAt))
+                        .font(.system(size: 10, weight: .regular))
+                        .foregroundColor(.secondary.opacity(isActive ? 0.78 : 0.52))
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 10)
+            .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isActive ? Color.primary.opacity(0.09) : (isHovered ? Color.primary.opacity(0.045) : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                guard !ChatScrollActivityGate.isScrolling else { return }
+                if hoveredChatId != chat.id { hoveredChatId = chat.id }
+            } else if hoveredChatId == chat.id {
+                hoveredChatId = nil
+            }
+        }
+        .padding(.horizontal, 6)
+        .contextMenu {
+            Button("Rename Chat…") {
+                renameText = chat.name
+                renamingChatId = chat.id
+            }
+            Button("Copy Title") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(chat.name, forType: .string)
+            }
+            Divider()
+            Button("Delete Chat", role: .destructive) {
+                agent.deleteChat(chat.id)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var sidebarCoWorkModeSwitch: some View {
+        HStack(spacing: 3) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    isFilesExpanded = false
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10, weight: .medium))
+                    Text("Agent")
+                        .font(.system(size: 11.5, weight: !isFilesExpanded ? .semibold : .regular))
+                }
+                .foregroundColor(!isFilesExpanded ? .primary : .secondary)
+                .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(!isFilesExpanded ? Color.primary.opacity(0.10) : Color.clear)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    isFilesExpanded = true
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text("Files")
+                        .font(.system(size: 11.5, weight: isFilesExpanded ? .semibold : .regular))
+                }
+                .foregroundColor(isFilesExpanded ? .primary : .secondary)
+                .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isFilesExpanded ? Color.primary.opacity(0.10) : Color.clear)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        )
+        .padding(.horizontal, 10)
     }
 
     private func activateAgentSurface() {
@@ -2815,29 +3312,36 @@ struct AgenticWorkspaceSidebar: View {
     @ViewBuilder
     private var sidebarNewConversationButton: some View {
         Button {
-            createNewConversation(in: appState.workspaceFolder?.path ?? agent.currentWorkspace)
+            if isWorkMode {
+                ImplementationPlanManager.shared.clearPlan()
+                _ = agent.createNewChat(name: "New Chat", projectPath: nil, sessionKind: "work")
+                activateAgentSurface()
+            } else {
+                isFilesExpanded = false
+                createNewConversation(in: appState.workspaceFolder?.path ?? agent.currentWorkspace)
+            }
         } label: {
             HStack(spacing: 7) {
-                Image(systemName: "plus")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundColor(.primary.opacity(0.92))
-                Text("New Conversation")
-                    .font(.system(size: 11.5, weight: .medium))
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.primary.opacity(0.84))
+                Text(isWorkMode ? "New Chat" : "New Session")
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundColor(.primary.opacity(0.92))
                 Spacer()
                 Text("⌘N")
                     .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundColor(.secondary.opacity(0.75))
+                    .foregroundColor(.secondary.opacity(0.68))
             }
             .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+            .frame(maxWidth: .infinity, minHeight: 29, maxHeight: 29)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(Color.primary.opacity(hoveredNewConvoButton ? 0.11 : 0.065))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(Color.white.opacity(hoveredNewConvoButton ? 0.14 : 0.06), lineWidth: 0.5)
+                    .strokeBorder(Color.primary.opacity(hoveredNewConvoButton ? 0.16 : 0.09), lineWidth: 0.7)
             )
             .contentShape(Rectangle())
         }
@@ -2845,7 +3349,7 @@ struct AgenticWorkspaceSidebar: View {
         .onHover { hovering in hoveredNewConvoButton = hovering }
         .padding(.horizontal, 10)
         .frame(height: 32)
-        .help("Start a New Conversation in Active Workspace (⌘N)")
+        .help(isWorkMode ? "Start a New Work Chat (⌘N)" : "Start a New Code Agent Session (⌘N)")
     }
     
     
@@ -2874,14 +3378,14 @@ struct AgenticWorkspaceSidebar: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text("WORKSPACES")
-                    .font(.system(size: 10, weight: .bold))
-                    .tracking(0.4)
-                    .foregroundColor(.secondary)
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(0.6)
+                    .foregroundColor(.secondary.opacity(0.8))
                 Spacer()
                 Button(action: { appState.openFolder() }) {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 10.5))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(.secondary.opacity(0.85))
                         .frame(width: 20, height: 18)
                         .contentShape(Rectangle())
                 }
@@ -2891,7 +3395,7 @@ struct AgenticWorkspaceSidebar: View {
                 Button(action: { withAnimation(.easeInOut(duration: 0.16)) { isProjectsExpanded.toggle() } }) {
                     Image(systemName: isProjectsExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(.secondary.opacity(0.75))
                         .frame(width: 18, height: 18)
                         .contentShape(Rectangle())
                 }
@@ -2899,7 +3403,7 @@ struct AgenticWorkspaceSidebar: View {
                 .help(isProjectsExpanded ? "Fold Workspaces Section" : "Expand Workspaces Section")
             }
             .padding(.horizontal, 14)
-            .padding(.top, 4)
+            .padding(.top, 2)
 
             if isProjectsExpanded {
                 let groups = filteredProjectGroups
@@ -2985,8 +3489,8 @@ struct AgenticWorkspaceSidebar: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: isActiveWorkspace ? "folder.fill" : "folder")
-                            .font(.system(size: 12))
-                            .foregroundColor(isActiveWorkspace ? .accentColor : .secondary)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(isActiveWorkspace ? .primary.opacity(0.86) : .secondary.opacity(0.75))
 
                         Text(group.projectName)
                             .font(.system(size: 12.5, weight: isActiveWorkspace ? .semibold : .medium))
@@ -3128,6 +3632,7 @@ struct AgenticWorkspaceSidebar: View {
     private func projectChatRow(chat: ChatSession, group: ProjectChatGroup) -> some View {
         let isActive = agent.activeChatId == chat.id && surface == .agent
         let isBusy = agent.isChatRunning(chat.id) || (isActive && agent.isLoading && agent.runningChatIds.isEmpty)
+        let isUnreadCompleted = !isActive && !isBusy && agent.unreadCompletedChatIds.contains(chat.id)
         let isHovered = (hoveredChatId == chat.id)
         
         Button {
@@ -3147,8 +3652,8 @@ struct AgenticWorkspaceSidebar: View {
         } label: {
             HStack(spacing: 7) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(isActive ? Color.accentColor : Color.clear)
-                    .frame(width: 2.5, height: 14)
+                    .fill(isActive ? Color.primary.opacity(0.78) : Color.clear)
+                    .frame(width: 2, height: 13)
 
                 if renamingChatId == chat.id {
                     TextField("Chat Name", text: $renameText, onCommit: {
@@ -3166,8 +3671,8 @@ struct AgenticWorkspaceSidebar: View {
                     .cornerRadius(4)
                 } else {
                     Text(chat.name)
-                        .font(.system(size: 12.5, weight: isActive ? .medium : .regular))
-                        .foregroundColor(isActive ? .primary : (isHovered ? .primary.opacity(0.9) : .secondary))
+                        .font(.system(size: 12.5, weight: (isActive || isUnreadCompleted) ? .medium : .regular))
+                        .foregroundColor(isActive ? .primary : (isUnreadCompleted ? .primary.opacity(0.95) : (isHovered ? .primary.opacity(0.9) : .secondary)))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -3178,10 +3683,15 @@ struct AgenticWorkspaceSidebar: View {
                     ProgressView()
                         .scaleEffect(0.55)
                         .frame(width: 14, height: 14)
+                } else if isUnreadCompleted {
+                    Circle()
+                        .fill(Color(red: 0.22, green: 0.78, blue: 0.56))
+                        .frame(width: 6.5, height: 6.5)
+                        .help("Ready — completed in background")
                 } else {
                     Text(compactRelativeAge(from: chat.updatedAt))
-                        .font(.system(size: 9.5, weight: .regular, design: .monospaced))
-                        .foregroundColor(.secondary.opacity(isActive ? 0.8 : 0.55))
+                        .font(.system(size: 10, weight: .regular))
+                        .foregroundColor(.secondary.opacity(isActive ? 0.78 : 0.52))
                 }
             }
             .padding(.leading, 22)
@@ -3283,39 +3793,48 @@ struct AgenticWorkspaceSidebar: View {
         }
     }
     
-    // MARK: - Footer
+    // MARK: - Footer (MicroCode CoWork Utility Strip)
     @ViewBuilder
     private var sidebarFooter: some View {
-        HStack(spacing: 10) {
-            Button(action: { appState.showingSettingsDialog = true }) {
-                HStack(spacing: 6) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 11.5))
-                    Text("Settings")
-                        .font(.system(size: 11.5, weight: .regular))
-                }
-                .foregroundColor(.secondary)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("MicroCode Settings")
-
-            Spacer()
-
-            SidebarPhoneCompanionButton(appState: appState)
-
-            Button(action: { appState.showingSettingsDialog = true }) {
-                Image(systemName: "questionmark.circle")
-                    .font(.system(size: 13))
+        let barState = AgentWorkspaceBarState.shared
+        VStack(spacing: 0) {
+            Divider()
+                .opacity(0.14)
+            HStack(spacing: 8) {
+                Button(action: { appState.showingSettingsDialog = true }) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 11.5))
+                        Text("Settings")
+                            .font(.system(size: 11.5, weight: .regular))
+                    }
                     .foregroundColor(.secondary)
-                    .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("MicroCode Settings")
+
+                Spacer()
+
+                Button {
+                    activateAgentSurface()
+                    barState.agentEcosystemTab = .rules
+                    barState.showingAgentEcosystem = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundColor(.secondary)
+                        .frame(width: 24, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Rules, Skills & MCP Toolkit")
+
+                SidebarPhoneCompanionButton(appState: appState)
             }
-            .buttonStyle(.plain)
-            .help("MicroCode Help")
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
     }
 
     private static func normalizeProjectPath(_ raw: String) -> String {

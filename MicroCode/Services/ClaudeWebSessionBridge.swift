@@ -23,6 +23,7 @@ public final class ClaudeWebSessionBridge: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
     private var isLoaded: Bool = false
     private var navContinuation: CheckedContinuation<Void, Error>?
+    private var navTimeoutTask: Task<Void, Never>?
 
     private override init() {
         super.init()
@@ -69,8 +70,32 @@ public final class ClaudeWebSessionBridge: NSObject, WKNavigationDelegate {
         self.webView = wv
         self.isLoaded = false
 
+        if let stale = self.navContinuation {
+            self.navContinuation = nil
+            self.navTimeoutTask?.cancel()
+            self.navTimeoutTask = nil
+            stale.resume(throwing: NSError(
+                domain: "ClaudeWebBridge",
+                code: NSURLErrorCancelled,
+                userInfo: [NSLocalizedDescriptionKey: "Superseded by a newer claude.ai web session load."]
+            ))
+        }
+
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             self.navContinuation = cont
+            self.navTimeoutTask?.cancel()
+            self.navTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard let self, let pending = self.navContinuation else { return }
+                self.navContinuation = nil
+                self.navTimeoutTask = nil
+                self.webView?.stopLoading()
+                pending.resume(throwing: NSError(
+                    domain: "ClaudeWebBridge",
+                    code: NSURLErrorTimedOut,
+                    userInfo: [NSLocalizedDescriptionKey: "Timed out after 20s loading claude.ai web session."]
+                ))
+            }
             wv.load(URLRequest(url: URL(string: "https://claude.ai/new")!, timeoutInterval: 20))
         }
         self.isLoaded = true
@@ -78,6 +103,8 @@ public final class ClaudeWebSessionBridge: NSObject, WKNavigationDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        navTimeoutTask?.cancel()
+        navTimeoutTask = nil
         if let cont = navContinuation {
             navContinuation = nil
             cont.resume()
@@ -85,6 +112,8 @@ public final class ClaudeWebSessionBridge: NSObject, WKNavigationDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        navTimeoutTask?.cancel()
+        navTimeoutTask = nil
         if let cont = navContinuation {
             navContinuation = nil
             cont.resume(throwing: error)
@@ -92,6 +121,8 @@ public final class ClaudeWebSessionBridge: NSObject, WKNavigationDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        navTimeoutTask?.cancel()
+        navTimeoutTask = nil
         if let cont = navContinuation {
             navContinuation = nil
             cont.resume(throwing: error)
@@ -108,6 +139,7 @@ public final class ClaudeWebSessionBridge: NSObject, WKNavigationDelegate {
         onToken: @escaping (String) -> Void
     ) async throws -> String {
         let wv = try await ensureReadyWebView(sessionToken: sessionToken)
+        let hasTools = !(toolsPrompt?.isEmpty ?? true)
 
         var blocks: [String] = []
         if let sys = systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !sys.isEmpty {
@@ -118,10 +150,14 @@ public final class ClaudeWebSessionBridge: NSObject, WKNavigationDelegate {
         }
         if !conversationHistory.isEmpty {
             let recent = conversationHistory.suffix(12)
-            let formatted = recent.map { "[\($0.role.uppercased())]: \($0.content)" }.joined(separator: "\n\n")
+            let formatted = recent.map { entry -> String in
+                let bridged = AIClient.textBridgeTurn(role: entry.role, content: entry.content, hasTools: hasTools)
+                return "[\(bridged.role.uppercased())]: \(bridged.text)"
+            }.joined(separator: "\n\n")
             blocks.append("<conversation_history>\n\(formatted)\n</conversation_history>")
         }
-        blocks.append(prompt)
+        let bridgedPrompt = AIClient.textBridgeTurn(role: "user", content: prompt, hasTools: hasTools)
+        blocks.append(bridgedPrompt.text)
         let combinedPrompt = blocks.joined(separator: "\n\n")
 
         let lowerModel = model.lowercased()

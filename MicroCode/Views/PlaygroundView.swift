@@ -75,6 +75,7 @@ struct PlaygroundView: View {
     @State private var isCellMode: Bool = false
     @State private var cells: [PlaygroundCellModel] = [PlaygroundCellModel(code: "print('Hello from Cell 1')", colorTheme: .none)]
     @State private var executionTask: Task<Void, Never>?
+    @State private var autosaveCodeTask: Task<Void, Never>?
     @State private var currentMicroplayURL: URL? = nil
     
     // Document Mode Support
@@ -171,7 +172,8 @@ struct PlaygroundView: View {
                 appState.pendingPlaygroundLanguage = nil
                 print("🚀 PlaygroundView: Loaded code from ipynb → Playground")
             }
-            else if let saved = UserDefaults.standard.string(forKey: "microcode_playground_code_\(language)"),
+            else if let saved = (UserDefaults.standard.string(forKey: "microcode_playground_code_\(language.lowercased())")
+                        ?? UserDefaults.standard.string(forKey: "microcode_playground_code_\(language)")),
                       !saved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 // Restore the user's last Playground work (autosave) so it is
                 // never lost between launches.
@@ -849,8 +851,17 @@ struct PlaygroundView: View {
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: code) { newValue in
-            // Realtime autosave so Playground work is never lost.
-            UserDefaults.standard.set(newValue, forKey: "microcode_playground_code_\(language)")
+            // Debounced autosave (500ms) with normalized lowercase key so typing never hammers cfprefsd on every keystroke.
+            let langKey = language.lowercased()
+            autosaveCodeTask?.cancel()
+            autosaveCodeTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                UserDefaults.standard.set(newValue, forKey: "microcode_playground_code_\(langKey)")
+                if language != langKey {
+                    UserDefaults.standard.removeObject(forKey: "microcode_playground_code_\(language)")
+                }
+            }
 
             // Immediate Clear on Empty
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

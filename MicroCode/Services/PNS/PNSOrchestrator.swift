@@ -115,7 +115,10 @@ public final class PNSOrchestrator: ObservableObject {
         loadDurableStateFromDisk()
         refreshLaunchAgentStatus()
         updateHomeostasisMetrics()
-        startUIOrDaemonHeartbeat()
+        // Only run the 6s heartbeat when actually operating as headless daemon or attached to an active remote daemon.
+        if isRunningAsHeadlessDaemon || remoteDaemonOnline {
+            startUIOrDaemonHeartbeat()
+        }
     }
 
     // MARK: - 1. Localhost Authentication Token (`0600` POSIX Permissions)
@@ -145,6 +148,7 @@ public final class PNSOrchestrator: ObservableObject {
         _ = loadOrCreateDaemonToken()
 
         startLocalhostIPCListener(port: port)
+        startUIOrDaemonHeartbeat()
 
         recordSpike(
             kind: .homeostasisShift,
@@ -524,10 +528,15 @@ public final class PNSOrchestrator: ObservableObject {
     public func dashboardDidAppear() {
         dashboardObserverCount += 1
         refreshLaunchAgentStatus()
+        startUIOrDaemonHeartbeat()
     }
 
     public func dashboardDidDisappear() {
         dashboardObserverCount = max(0, dashboardObserverCount - 1)
+        if dashboardObserverCount == 0 && !isRunningAsHeadlessDaemon && !remoteDaemonOnline {
+            autonomicHeartbeatTask?.cancel()
+            autonomicHeartbeatTask = nil
+        }
     }
 
     public func updateHomeostasisMetrics() {

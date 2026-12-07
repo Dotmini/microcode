@@ -185,11 +185,15 @@ final class DeviceMetalRenderer {
 
         commandBuffer.present(drawable)
 
-        commandBuffer.addCompletedHandler { [weak self] _ in
-            self?.inflightSemaphore.signal()
+        let sem = inflightSemaphore
+        commandBuffer.addCompletedHandler { _ in
+            sem.signal()
         }
 
         commandBuffer.commit()
+        if let cache = textureCache {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
 
         // FPS tracking
         fpsFrameCount += 1
@@ -255,10 +259,14 @@ final class DeviceMetalRenderer {
         blitEncoder.endEncoding()
 
         commandBuffer.present(drawable)
-        commandBuffer.addCompletedHandler { [weak self] _ in
-            self?.inflightSemaphore.signal()
+        let sem = inflightSemaphore
+        commandBuffer.addCompletedHandler { _ in
+            sem.signal()
         }
         commandBuffer.commit()
+        if let cache = textureCache {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
 
         fpsFrameCount += 1
         let now = CACurrentMediaTime()

@@ -50,14 +50,12 @@ public final class IdleStateCompactor: ObservableObject {
         setupKernelMemoryPressureMonitor()
         resetIdleTimer(delay: defaultIdleThreshold)
         
-        // Return startup allocator fragmentation back to the kernel, then one full pass once launch has settled:
-        // it drops the caches and heap garbage built while restoring the workspace.
-        // After this, full passes only run after a real idle break or under memory pressure.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            self?.performAIWorkloadCompaction()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) { [weak self] in
-            self?.performIdleCompaction()
+        // Return startup allocator fragmentation back to the kernel without wiping active UI caches
+        // that the user is immediately viewing. Full cache compaction runs after real idle or memory pressure.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+            Task.detached(priority: .background) {
+                Self.relieveAllMallocZones()
+            }
         }
     }
     
@@ -142,15 +140,21 @@ public final class IdleStateCompactor: ObservableObject {
                 bytesSaved += await appState.compressInactiveFiles()
             }
             
-            // 2. Purge cached NSScrollViews and NSTextViews for closed or hidden tabs
+            // 2. Purge cached NSScrollViews, active highlight/diff/markdown/tool/AX caches
             await MainActor.run {
                 SyntaxHighlightedCodeView.purgeNonVisibleViewCache()
                 SyntaxHighlightingEngine.purgeQuickHighlightCache()
                 DiffCacheManager.clearAll()
                 MarkdownAttrCache.clearAll()
+                AgentCodeAndDiffCache.clearAll()
+                NativeComputerUseService.shared.clearCache()
+                AgentToolBox.shared.purgeCaches()
+                PreviewHotReloadEngine.shared.purgeLiveBufferOverrides()
             }
             
-            // 3. Clear syntax highlight line caches
+            // 3. Shut down idle heavyweight helper daemons (e.g. ~450MB OpenThai ONNX Python daemon) & native FFI sessions
+            OpenThaiOCREngine.shared.stopDaemon()
+            AgentDesktopFFILoader.shared.evictAllSessions()
             SyntaxCache.shared.purgeMemory()
             
             // 4. Purge system and network image/URL caches
@@ -171,14 +175,11 @@ public final class IdleStateCompactor: ObservableObject {
         }
     }
     
-    /// Immediate compaction called after AI assistant streaming and tool executions complete.
-    /// Prevents AI context and tool output from ballooning memory.
+    /// Light heap relief called after AI assistant streaming and tool executions complete.
+    /// Returns free malloc pages to macOS without wiping Markdown/Diff caches while the user is actively reading.
     public nonisolated func performAIWorkloadCompaction() {
         Task.detached(priority: .background) {
             autoreleasepool {
-                DiffCacheManager.clearAll()
-                MarkdownAttrCache.clearAll()
-                SyntaxHighlightingEngine.purgeQuickHighlightCache()
                 Self.relieveAllMallocZones()
                 URLCache.shared.removeAllCachedResponses()
             }

@@ -5,7 +5,7 @@ import Foundation
 ///
 /// `interventions` counts every time the harness overrode or steered the model instead of just returning tool
 /// results: forced fallback tool calls, follow-through nags, per-batch instructions, retries, failovers, breakers.
-struct AgentTurnTrace: Codable, Equatable {
+struct AgentTurnTrace: Codable, Equatable, Hashable {
     var provider: String
     var model: String
     var followUp: String?

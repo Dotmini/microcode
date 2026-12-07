@@ -205,6 +205,7 @@ impl RagEngine {
     /// Clear the index
     pub async fn clear(&mut self) -> Result<()> {
         self.chunks.clear();
+        self.chunks.shrink_to_fit();
         Ok(())
     }
     

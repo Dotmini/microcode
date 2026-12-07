@@ -180,7 +180,7 @@ enum AIProviderMeta: String, CaseIterable, Identifiable {
         case .openai: return ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.4", "gpt-5.3-codex", "o3", "o4-mini", "gpt-4.1", "gpt-4o"]
         case .anthropic: return ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5", "claude-opus-4-8", "claude-sonnet-4-6", "claude-opus-4-6"]
         case .deepseek: return ["deepseek-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"]
-        case .gemini: return ["gemini-4-argon", "gemini-3.8-pro", "gemini-3.8-flash-tiered", "gemini-3.8-flash", "gemini-3.6-pro", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-pro", "gemini-2.5-flash"]
+        case .gemini: return ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.0-flash"]
         case .openrouter: return ["anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "deepseek/deepseek-r1-0528", "qwen/qwen3-coder"]
         case .groq: return ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "deepseek-r1-distill-llama-70b", "qwen/qwen3-32b"]
         case .mistral: return ["codestral-latest", "devstral-small-latest", "mistral-large-latest", "mistral-small-latest"]
@@ -469,7 +469,7 @@ class AIProviderAuthService: ObservableObject {
                             }
                             switch meta {
                             case .openai, .codex:
-                                return (lower.contains("gpt-4") || lower.contains("gpt-3.5") || lower.contains("o1") || lower.contains("o3") || lower.contains("chatgpt")) &&
+                                return (lower.contains("gpt-6") || lower.contains("gpt-5") || lower.contains("gpt-4") || lower.contains("gpt-3.5") || lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4") || lower.contains("-o1") || lower.contains("-o3") || lower.contains("-o4") || lower.contains("/o1") || lower.contains("/o3") || lower.contains("/o4") || lower.contains("codex") || lower.contains("chatgpt")) &&
                                     !lower.contains("transcribe") && !lower.contains("audio") && !lower.contains("realtime") && !lower.hasPrefix("ft:")
                             case .deepseek: return lower.contains("deepseek")
                             case .grok: return lower.contains("grok")
@@ -607,7 +607,8 @@ class AIProviderAuthService: ObservableObject {
                 _ = KeychainManager.shared.save(key: config.apiKey, for: pk)
             }
         }
-        if let active = getActiveKey() {
+        let currentKeyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
+        if currentKeyMode == "direct", let active = getActiveKey() {
             appState.aiProvider = active.provider.streamProvider.rawValue
             appState.aiModel = active.model
         }

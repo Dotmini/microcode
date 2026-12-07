@@ -19,6 +19,7 @@ import ImageIO
 import PDFKit
 import AVFoundation
 import CoreGraphics
+import MicroCodeAgentKit
 
 // MARK: - AI Provider
 
@@ -722,7 +723,7 @@ struct AIStructuredToolResult {
 }
 
 enum AIStructuredTurn {
-    case assistantToolCalls(text: String, toolCalls: [AIToolCall])
+    case assistantToolCalls(text: String, toolCalls: [AIToolCall], thinkingBlocks: [AIThinkingBlock])
     case toolResults(results: [AIStructuredToolResult], directive: String)
 }
 
@@ -841,7 +842,11 @@ enum AIStructuredTurnCodec {
         return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func encodeAssistantTurn(text: String, toolCalls: [AIToolCall]) -> String {
+    static func encodeAssistantTurn(
+        text: String,
+        toolCalls: [AIToolCall],
+        thinkingBlocks: [AIThinkingBlock] = []
+    ) -> String {
         let tcPayload: [[String: Any]] = toolCalls.map { tc in
             var dict: [String: Any] = [
                 "id": tc.id,
@@ -853,12 +858,15 @@ enum AIStructuredTurnCodec {
             }
             return dict
         }
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             markerKey: true,
             "kind": "assistant_tool_calls",
             "text": text,
             "tool_calls": tcPayload
         ]
+        if !thinkingBlocks.isEmpty {
+            payload["thinking_blocks"] = thinkingBlocks.map { $0.toJSONObject() }
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8) else {
             return text
@@ -908,7 +916,9 @@ enum AIStructuredTurnCodec {
                 let sig = item["thoughtSignature"] as? String
                 return AIToolCall(id: id, name: name, arguments: args, thoughtSignature: sig)
             }
-            return .assistantToolCalls(text: text, toolCalls: calls)
+            let rawThinking = json["thinking_blocks"] as? [[String: Any]] ?? []
+            let thinkingBlocks = rawThinking.compactMap { AIThinkingBlock.fromJSONObject($0) }
+            return .assistantToolCalls(text: text, toolCalls: calls, thinkingBlocks: thinkingBlocks)
         } else if kind == "tool_results" {
             let rawResults = json["results"] as? [[String: Any]] ?? []
             let results: [AIStructuredToolResult] = rawResults.compactMap { item in
@@ -948,17 +958,132 @@ enum AIStructuredTurnCodec {
 
 // MARK: - Streaming Client
 
+/// Per-call thread-safe token accumulator and 60fps delivery buffer so concurrent SubAgents never share mutable buffers.
+final class StreamTokenBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: String = ""
+    private var accumulated: String = ""
+    private var lastDeliveryUptime: TimeInterval = 0
+    private let flushInterval: TimeInterval
+
+    init(flushInterval: TimeInterval = 0.016) {
+        self.flushInterval = flushInterval
+    }
+
+    func reset() {
+        lock.lock()
+        pending = ""
+        accumulated = ""
+        lastDeliveryUptime = 0
+        lock.unlock()
+    }
+
+    func clearPending() {
+        lock.lock()
+        pending = ""
+        lock.unlock()
+    }
+
+    var currentAccumulatedText: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return accumulated
+    }
+
+    func setAccumulatedText(_ text: String) {
+        lock.lock()
+        accumulated = text
+        lock.unlock()
+    }
+
+    var currentPendingText: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending
+    }
+
+    func setPendingText(_ text: String) {
+        lock.lock()
+        pending = text
+        lock.unlock()
+    }
+
+    func append(_ token: String) -> String? {
+        guard !token.isEmpty else { return nil }
+        lock.lock()
+        pending += token
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastDeliveryUptime >= flushInterval || token.contains("\n") {
+            let chunk = pending
+            pending = ""
+            lastDeliveryUptime = now
+            accumulated += chunk
+            lock.unlock()
+            return chunk
+        }
+        lock.unlock()
+        return nil
+    }
+
+    func flush() -> String? {
+        lock.lock()
+        guard !pending.isEmpty else {
+            lock.unlock()
+            return nil
+        }
+        let chunk = pending
+        pending = ""
+        lastDeliveryUptime = ProcessInfo.processInfo.systemUptime
+        accumulated += chunk
+        lock.unlock()
+        return chunk
+    }
+}
+
 final class AIStreamContext: @unchecked Sendable {
     @TaskLocal static var current: AIStreamContext?
-    var streamedText: String = ""
-    var pendingTokens: String = ""
-    var lastDeliveryUptime: TimeInterval = 0
+    let callId: UUID = UUID()
+    let updatesPrimaryStreamState: Bool
+    let tokenBuffer: StreamTokenBuffer
     /// Why the provider ended the current attempt (Anthropic stop_reason / OpenAI finish_reason / Gemini finishReason).
     var stopReason: AIStopReason?
+    /// Signed Anthropic thinking / redacted_thinking blocks captured during this model turn.
+    var thinkingBlocks: [AIThinkingBlock] = []
+    /// User-visible notice when an opt-in failover switched routes/models during this attempt.
+    var failoverNotice: String?
+    /// Live callbacks for headless CLI bridges (`agy`, `codex`, `gemini`) that execute their own native tools.
+    var onExternalToolCall: ((String, [String: Any]) -> Void)?
+    var onExternalToolResult: ((ToolResultModel) -> Void)?
+
+    init(updatesPrimaryStreamState: Bool = true, flushInterval: TimeInterval = 0.016) {
+        self.updatesPrimaryStreamState = updatesPrimaryStreamState
+        self.tokenBuffer = StreamTokenBuffer(flushInterval: flushInterval)
+    }
+
+    var streamedText: String {
+        get { tokenBuffer.currentAccumulatedText }
+        set { tokenBuffer.setAccumulatedText(newValue) }
+    }
+
+    var pendingTokens: String {
+        get { tokenBuffer.currentPendingText }
+        set { tokenBuffer.setPendingText(newValue) }
+    }
 
     static func recordStopReason(_ raw: String?) {
         guard let reason = AIStopReason.normalize(raw) else { return }
         current?.stopReason = reason
+    }
+
+    static func recordThinkingBlock(_ block: AIThinkingBlock) {
+        current?.thinkingBlocks.append(block)
+    }
+
+    static func recordFailoverNotice(_ notice: String) {
+        current?.failoverNotice = notice
+        Task { @MainActor in
+            AgentService.shared.lastFailoverBanner = notice
+        }
     }
 }
 
@@ -974,8 +1099,12 @@ final class AIClient: ObservableObject {
         set {
             if let ctx = AIStreamContext.current {
                 ctx.streamedText = newValue
+                if ctx.updatesPrimaryStreamState {
+                    _legacyStreamedText = newValue
+                }
+            } else {
+                _legacyStreamedText = newValue
             }
-            _legacyStreamedText = newValue
         }
     }
     
@@ -994,32 +1123,40 @@ final class AIClient: ObservableObject {
         }
     }
     private var _legacyLastStreamDeliveryUptime: TimeInterval = 0
-    private var lastStreamDeliveryUptime: TimeInterval {
-        get { AIStreamContext.current?.lastDeliveryUptime ?? _legacyLastStreamDeliveryUptime }
-        set {
-            if let ctx = AIStreamContext.current {
-                ctx.lastDeliveryUptime = newValue
-            } else {
-                _legacyLastStreamDeliveryUptime = newValue
-            }
-        }
-    }
     private let streamFlushInterval: TimeInterval = 0.016 // ~60fps target for smooth text render
     
     func appendStreamToken(_ token: String, onToken: @escaping (String) -> Void) {
-        pendingStreamTokens += token
+        if let ctx = AIStreamContext.current {
+            if let chunk = ctx.tokenBuffer.append(token) {
+                if ctx.updatesPrimaryStreamState {
+                    _legacyStreamedText = ctx.tokenBuffer.currentAccumulatedText
+                }
+                onToken(chunk)
+            }
+            return
+        }
+        _legacyPendingStreamTokens += token
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastStreamDeliveryUptime >= streamFlushInterval || token.contains("\n") {
+        if now - _legacyLastStreamDeliveryUptime >= streamFlushInterval || token.contains("\n") {
             flushPendingStreamTokens(onToken: onToken)
         }
     }
     
     func flushPendingStreamTokens(onToken: @escaping (String) -> Void) {
-        guard !pendingStreamTokens.isEmpty else { return }
-        let chunk = pendingStreamTokens
-        pendingStreamTokens = ""
-        lastStreamDeliveryUptime = ProcessInfo.processInfo.systemUptime
-        currentStreamedText += chunk
+        if let ctx = AIStreamContext.current {
+            if let chunk = ctx.tokenBuffer.flush() {
+                if ctx.updatesPrimaryStreamState {
+                    _legacyStreamedText = ctx.tokenBuffer.currentAccumulatedText
+                }
+                onToken(chunk)
+            }
+            return
+        }
+        guard !_legacyPendingStreamTokens.isEmpty else { return }
+        let chunk = _legacyPendingStreamTokens
+        _legacyPendingStreamTokens = ""
+        _legacyLastStreamDeliveryUptime = ProcessInfo.processInfo.systemUptime
+        _legacyStreamedText += chunk
         onToken(chunk)
     }
     
@@ -1130,12 +1267,8 @@ final class AIClient: ObservableObject {
             }
         }
 
-        // Official Google Gemini REST API (`generativelanguage.googleapis.com`) remapping for CodeAssist-only slugs
-        if baseURL.contains("generativelanguage.googleapis.com") {
-            if lower.contains("argon") || lower.contains("3.8") || lower.contains("3.7") || lower.contains("3.6") || lower.contains("3.5") || lower == "gemini-3-flash" {
-                return "gemini-2.5-flash"
-            }
-        }
+        // Preserve the user's selected Gemini model verbatim for the official Gemini REST API
+        // (never silently downgrade Gemini 3/Pro/preview models to gemini-2.5-flash).
         
         // GitHub Copilot API uses dot-separated model IDs (`claude-sonnet-5.5`, `claude-opus-5.5`, `claude-fable-5.1`)
         if provider == .copilot || baseURL.contains("githubcopilot.com") {
@@ -1244,7 +1377,7 @@ final class AIClient: ObservableObject {
         case .deepseek:
             return trimmed.hasPrefix("sk-")
         case .glm:
-            return !trimmed.isEmpty && !trimmed.hasPrefix("{") && !trimmed.hasPrefix("eyJhbGci")
+            return !trimmed.isEmpty && !trimmed.hasPrefix("{")
         case .omni:
             return false
         case .ninerouter, .openrouter, .groq, .mistral, .kimi, .perplexity, .perch, .tokenme, .typhoon,
@@ -1368,30 +1501,67 @@ final class AIClient: ObservableObject {
         return nil
     }
 
+    /// Read-only preview of the resolved Subscription execution route (used by `AgentService.usesTextToolProtocol`).
+    func resolveSubscriptionRoutePreview(
+        provider: StreamableAIProvider,
+        model: String,
+        explicitOverride: SubscriptionProviderType? = nil
+    ) -> (provider: StreamableAIProvider, baseURL: String)? {
+        guard let target = resolveSubscriptionExecutionTarget(
+            provider: provider,
+            model: model,
+            explicitOverride: explicitOverride
+        ) else {
+            return nil
+        }
+        return (target.provider, target.baseURL)
+    }
+
+    private static let codeAssist403Lock = NSLock()
+    private static var codeAssist403PreferAGYUntil: Date?
+
+    private static func markCodeAssist403PreferAGY(ttl: TimeInterval = 600) {
+        codeAssist403Lock.lock()
+        codeAssist403PreferAGYUntil = Date().addingTimeInterval(ttl)
+        codeAssist403Lock.unlock()
+    }
+
+    private static func shouldPreferAGYOverCodeAssist() -> Bool {
+        codeAssist403Lock.lock()
+        let until = codeAssist403PreferAGYUntil
+        codeAssist403Lock.unlock()
+        guard let until else { return false }
+        return until > Date()
+    }
+
     private func resolveSubscriptionExecutionTarget(
         provider initialProvider: StreamableAIProvider,
-        model: String
+        model: String,
+        explicitOverride: SubscriptionProviderType? = nil
     ) -> (provider: StreamableAIProvider, baseURL: String, credential: String)? {
         let provider = initialProvider
-        let account = resolveSubscriptionAccount(for: provider)
+        let account = resolveSubscriptionAccount(for: provider, explicitOverride: explicitOverride)
         let subToken = account?.sessionToken.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let allowCrossProviderFallback = (explicitOverride == nil && AgentService.shared.autoFailoverEnabled)
 
-        // 1. TH-AI Passport & Thai AI Gemini Enterprise
-        if provider == .aipass || account?.provider == .aipass || account?.provider == .thai_gemini_enterprise {
+        // 1. TH-AI Passport & Thai AI Gemini Enterprise (ONLY when explicitly requested or when account matched .aipass/.thai_gemini_enterprise)
+        if explicitOverride == .aipass || explicitOverride == .thai_gemini_enterprise
+            || provider == .aipass
+            || account?.provider == .aipass
+            || account?.provider == .thai_gemini_enterprise {
             let cookie = Self.resolveAiPassSessionCookie(primary: subToken)
             guard !cookie.isEmpty else { return nil }
             return (.aipass, Self.subscriptionBaseURL(for: .aipass), cookie)
         }
 
         // 2. GitHub Copilot
-        if (provider == .copilot || account?.provider == .copilot),
-           SubscriptionAuthManager.shared.isConnected(.copilot),
-           !subToken.isEmpty {
+        if explicitOverride == .copilot || provider == .copilot || account?.provider == .copilot {
+            guard SubscriptionAuthManager.shared.isConnected(.copilot), !subToken.isEmpty else { return nil }
             return (.copilot, Self.subscriptionBaseURL(for: .copilot), subToken)
         }
 
         // 3. ChatGPT Plus / Team / Pro (Codex OAuth / 1-Click Web JWT / Codex CLI)
-        if provider == .openai {
+        if explicitOverride == .chatgpt || provider == .openai {
             if Self.isValidDirectAPIKey(subToken, for: .openai) {
                 return (.openai, Self.subscriptionBaseURL(for: .openai), subToken)
             }
@@ -1403,28 +1573,38 @@ final class AIClient: ObservableObject {
                let cliBin = ACPHostService.resolveAgentBinary(for: .codexEngine) {
                 return (.openai, "cli://codex:\(cliBin)", "cli_bridge")
             }
-            if SubscriptionAuthManager.shared.isConnected(.aipass),
-               let aipassTok = SubscriptionAuthManager.shared.token(for: .aipass) {
-                let cookie = Self.resolveAiPassSessionCookie(primary: aipassTok)
-                if !cookie.isEmpty {
-                    return (.aipass, Self.subscriptionBaseURL(for: .aipass), cookie)
+            if allowCrossProviderFallback {
+                if SubscriptionAuthManager.shared.isConnected(.aipass),
+                   let aipassTok = SubscriptionAuthManager.shared.token(for: .aipass) {
+                    let cookie = Self.resolveAiPassSessionCookie(primary: aipassTok)
+                    if !cookie.isEmpty {
+                        return (.aipass, Self.subscriptionBaseURL(for: .aipass), cookie)
+                    }
                 }
-            }
-            if SubscriptionAuthManager.shared.isConnected(.copilot),
-               let copilotTok = SubscriptionAuthManager.shared.token(for: .copilot), !copilotTok.isEmpty {
-                return (.copilot, Self.subscriptionBaseURL(for: .copilot), copilotTok)
+                if SubscriptionAuthManager.shared.isConnected(.copilot),
+                   let copilotTok = SubscriptionAuthManager.shared.token(for: .copilot), !copilotTok.isEmpty {
+                    return (.copilot, Self.subscriptionBaseURL(for: .copilot), copilotTok)
+                }
             }
             return nil
         }
 
-        // 4. Claude Pro / Max (Claude Code CLI OAuth / Vertex Jetski Ultra / claude.ai Web Session)
-        if provider == .anthropic {
+        // 4. Claude Pro / Max (Claude Code CLI OAuth / Vertex Jetski Ultra / AGY CLI / claude.ai Web Session)
+        if explicitOverride == .claude || provider == .anthropic {
+            if subToken == "agy_cli_bridge:active",
+               let agyBin = ACPHostService.resolveAgentBinary(for: .agy) {
+                return (.anthropic, "cli://agy:\(agyBin)", "cli_bridge")
+            }
             if subToken.hasPrefix("claude_cli_bridge:"),
                Self.hasLocalClaudeCodeOAuth(),
                let claudeBin = ACPHostService.resolveAgentBinary(for: .claudeCode) {
                 return (.anthropic, "cli://claude:\(claudeBin)", "cli_bridge")
             }
             if subToken.hasPrefix("codeassist_oauth:jetski:") {
+                if Self.shouldPreferAGYOverCodeAssist(),
+                   let agyBin = ACPHostService.resolveAgentBinary(for: .agy) {
+                    return (.anthropic, "cli://agy:\(agyBin)", "cli_bridge")
+                }
                 let rawRefresh = String(subToken.dropFirst("codeassist_oauth:jetski:".count))
                 if !rawRefresh.isEmpty {
                     return (.anthropic, "https://daily-cloudcode-pa.googleapis.com/v1internal", rawRefresh)
@@ -1441,23 +1621,33 @@ final class AIClient: ObservableObject {
                 let cleanTok = subToken.hasPrefix("claude_web:") ? String(subToken.dropFirst("claude_web:".count)) : subToken
                 return (.anthropic, "claudeweb://session", cleanTok)
             }
-            if SubscriptionAuthManager.shared.isConnected(.aipass),
-               let aipassTok = SubscriptionAuthManager.shared.token(for: .aipass) {
-                let cookie = Self.resolveAiPassSessionCookie(primary: aipassTok)
-                if !cookie.isEmpty {
-                    return (.aipass, Self.subscriptionBaseURL(for: .aipass), cookie)
-                }
+            if let agyBin = ACPHostService.resolveAgentBinary(for: .agy) {
+                return (.anthropic, "cli://agy:\(agyBin)", "cli_bridge")
             }
-            if SubscriptionAuthManager.shared.isConnected(.copilot),
-               let copilotTok = SubscriptionAuthManager.shared.token(for: .copilot), !copilotTok.isEmpty {
-                return (.copilot, Self.subscriptionBaseURL(for: .copilot), copilotTok)
+            if allowCrossProviderFallback {
+                if SubscriptionAuthManager.shared.isConnected(.aipass),
+                   let aipassTok = SubscriptionAuthManager.shared.token(for: .aipass) {
+                    let cookie = Self.resolveAiPassSessionCookie(primary: aipassTok)
+                    if !cookie.isEmpty {
+                        return (.aipass, Self.subscriptionBaseURL(for: .aipass), cookie)
+                    }
+                }
+                if SubscriptionAuthManager.shared.isConnected(.copilot),
+                   let copilotTok = SubscriptionAuthManager.shared.token(for: .copilot), !copilotTok.isEmpty {
+                    return (.copilot, Self.subscriptionBaseURL(for: .copilot), copilotTok)
+                }
             }
             return nil
         }
 
-        // 5. Google Gemini (Google AI Ultra / Gemini Code Assist OAuth / Thai AI Gemini Enterprise / TH-AI Passport)
-        if provider == .gemini {
-            if model.lowercased().contains("argon"),
+        // 5. Google Gemini (Google AI Ultra / Gemini Code Assist OAuth / AGY CLI)
+        if explicitOverride == .gemini || provider == .gemini {
+            if (subToken == "agy_cli_bridge:active" || Self.shouldPreferAGYOverCodeAssist()),
+               let agyBin = ACPHostService.resolveAgentBinary(for: .agy) {
+                return (.gemini, "cli://agy:\(agyBin)", "cli_bridge")
+            }
+            if allowCrossProviderFallback,
+               model.lowercased().contains("argon"),
                !Self.hasJetskiCodeAssistToken(fallbackToken: subToken),
                (SubscriptionAuthManager.shared.isConnected(.thai_gemini_enterprise) || SubscriptionAuthManager.shared.isConnected(.aipass)) {
                 let rawAiPass = SubscriptionAuthManager.shared.token(for: .thai_gemini_enterprise)
@@ -1471,10 +1661,14 @@ final class AIClient: ObservableObject {
             if let codeAssistCreds = Self.loadGoogleCodeAssistCredentials(fallbackToken: subToken) {
                 return (.gemini, "https://daily-cloudcode-pa.googleapis.com/v1internal", codeAssistCreds.refreshToken)
             }
+            if let agyBin = ACPHostService.resolveAgentBinary(for: .agy) {
+                return (.gemini, "cli://agy:\(agyBin)", "cli_bridge")
+            }
             if Self.isValidDirectAPIKey(subToken, for: .gemini) {
                 return (.gemini, Self.subscriptionBaseURL(for: .gemini), subToken)
             }
-            if SubscriptionAuthManager.shared.isConnected(.thai_gemini_enterprise) || SubscriptionAuthManager.shared.isConnected(.aipass) {
+            if allowCrossProviderFallback,
+               SubscriptionAuthManager.shared.isConnected(.thai_gemini_enterprise) || SubscriptionAuthManager.shared.isConnected(.aipass) {
                 let rawAiPass = SubscriptionAuthManager.shared.token(for: .thai_gemini_enterprise)
                     ?? SubscriptionAuthManager.shared.token(for: .aipass)
                     ?? ""
@@ -1490,7 +1684,8 @@ final class AIClient: ObservableObject {
         if Self.isValidDirectAPIKey(subToken, for: provider) {
             return (provider, Self.subscriptionBaseURL(for: provider), subToken)
         }
-        if (provider == .typhoon || provider == .deepseek || provider == .glm),
+        if allowCrossProviderFallback,
+           (provider == .typhoon || provider == .deepseek || provider == .glm),
            SubscriptionAuthManager.shared.isConnected(.aipass),
            let aipassToken = SubscriptionAuthManager.shared.token(for: .aipass) {
             let cookie = Self.resolveAiPassSessionCookie(primary: aipassToken)
@@ -1714,113 +1909,110 @@ final class AIClient: ObservableObject {
     }
 
 
+    /// Builds bi-directional wire-safe tool name maps (`^[a-zA-Z0-9_-]{1,128}$`) so MCP tools with
+    /// dots, spaces, slashes, colons, or >128 chars never trigger HTTP 400 and execute with their real names.
+    func buildSanitizedToolNameMaps(from tools: [[String: Any]]?) -> (toWire: [String: String], fromWire: [String: String]) {
+        guard let tools, !tools.isEmpty else { return ([:], [:]) }
+        var toWire: [String: String] = [:]
+        var fromWire: [String: String] = [:]
+        var usedWireNames = Set<String>()
+        for rawTool in tools {
+            let fn = (rawTool["function"] as? [String: Any]) ?? rawTool
+            guard let original = fn["name"] as? String, !original.isEmpty else { continue }
+            var wire = AIReasoningAndCapabilities.sanitizeToolName(original)
+            if let existing = fromWire[wire], existing != original {
+                var suffixIdx = 2
+                while true {
+                    let suffix = "_\(suffixIdx)"
+                    let candidate = String(wire.prefix(max(1, 128 - suffix.count))) + suffix
+                    if usedWireNames.insert(candidate).inserted {
+                        wire = candidate
+                        break
+                    }
+                    suffixIdx += 1
+                }
+            } else {
+                usedWireNames.insert(wire)
+            }
+            toWire[original] = wire
+            fromWire[wire] = original
+        }
+        return (toWire, fromWire)
+    }
+
     private func boundedText(_ text: String, limit: Int) -> String {
         guard text.count > limit, limit > 64 else { return String(text.prefix(max(0, limit))) }
         let headCount = (limit * 2) / 3
         return String(text.prefix(headCount)) + "\n…[context truncated]…\n" + String(text.suffix(limit - headCount))
     }
     
-    private func resolveSubscriptionToken(for provider: StreamableAIProvider) -> String {
-        return resolveSubscriptionAccount(for: provider)?.sessionToken ?? ""
+    private func resolveSubscriptionToken(
+        for provider: StreamableAIProvider,
+        explicitOverride: SubscriptionProviderType? = nil
+    ) -> String {
+        return resolveSubscriptionAccount(for: provider, explicitOverride: explicitOverride)?.sessionToken ?? ""
     }
     
-    /// Returns the full SubscriptionAccount for a given provider
-    private func resolveSubscriptionAccount(for provider: StreamableAIProvider) -> SubscriptionAccount? {
-        if provider == .aipass {
-            let activeSub = UserDefaults.standard.string(forKey: "subscriptionActiveProvider")
-            if activeSub == SubscriptionProviderType.thai_gemini_enterprise.rawValue,
-               SubscriptionAuthManager.shared.isConnected(.thai_gemini_enterprise),
-               let acc = SubscriptionAuthManager.shared.getAccount(.thai_gemini_enterprise) {
+    /// Returns the full SubscriptionAccount strictly compatible with `provider` (or `explicitOverride`).
+    /// Never lets an active `.aipass` / `.thai_gemini_enterprise` session hijack explicit `.openai` / `.anthropic` / `.gemini` / `.copilot` requests.
+    private func resolveSubscriptionAccount(
+        for provider: StreamableAIProvider,
+        explicitOverride: SubscriptionProviderType? = nil
+    ) -> SubscriptionAccount? {
+        let subAuth = SubscriptionAuthManager.shared
+        if let explicitOverride {
+            return subAuth.getAccount(explicitOverride)
+        }
+
+        let activeSub = UserDefaults.standard.string(forKey: "subscriptionActiveProvider")
+            .flatMap(SubscriptionProviderType.init(rawValue:))
+
+        switch provider {
+        case .aipass:
+            if activeSub == .thai_gemini_enterprise,
+               subAuth.isConnected(.thai_gemini_enterprise),
+               let acc = subAuth.getAccount(.thai_gemini_enterprise) {
                 return acc
             }
-            if SubscriptionAuthManager.shared.isConnected(.aipass),
-               let acc = SubscriptionAuthManager.shared.getAccount(.aipass) {
+            if subAuth.isConnected(.aipass),
+               let acc = subAuth.getAccount(.aipass) {
                 return acc
             }
-            if let acc = SubscriptionAuthManager.shared.getAccount(.thai_gemini_enterprise) {
+            if let acc = subAuth.getAccount(.thai_gemini_enterprise) {
                 return acc
             }
-            return SubscriptionAuthManager.shared.getAccount(.aipass)
-        }
-        let explicitSubName = UserDefaults.standard.string(forKey: "subscriptionActiveProvider")
-        let subType: SubscriptionProviderType
-        if let explicitSubName, let explicit = SubscriptionProviderType(rawValue: explicitSubName),
-           SubscriptionAuthManager.shared.isConnected(explicit) {
-            if explicit == .aipass || explicit == .thai_gemini_enterprise {
-                return SubscriptionAuthManager.shared.getAccount(explicit)
+            return subAuth.getAccount(.aipass)
+
+        case .openai:
+            return subAuth.getAccount(.chatgpt)
+
+        case .copilot:
+            return subAuth.getAccount(.copilot)
+
+        case .anthropic:
+            return subAuth.getAccount(.claude)
+
+        case .gemini:
+            if activeSub == .thai_gemini_enterprise,
+               subAuth.isConnected(.thai_gemini_enterprise),
+               let acc = subAuth.getAccount(.thai_gemini_enterprise) {
+                return acc
             }
-            if explicit.aiProviderID == provider.rawValue ||
-               (provider == .openai && (explicit == .chatgpt || explicit == .copilot)) ||
-               (provider == .anthropic && (explicit == .claude || explicit == .copilot)) {
-                subType = explicit
-            } else {
-                switch provider {
-                case .aipass: subType = .aipass
-                case .anthropic: subType = .claude
-                case .glm: subType = .glm
-                case .gemini: subType = .gemini
-                case .deepseek: subType = .deepseek
-                case .copilot: subType = .copilot
-                case .openrouter: subType = .openrouter
-                case .groq: subType = .groq
-                case .mistral: subType = .mistral
-                case .kimi: subType = .kimi
-                case .perplexity: subType = .perplexity
-                case .perch: subType = .perch
-                case .tokenme: subType = .tokenme
-                case .typhoon: subType = .typhoon
-                case .qwen: subType = .qwen
-                case .grok: subType = .grok
-                case .cerebras: subType = .cerebras
-                case .together: subType = .together
-                case .fireworks: subType = .fireworks
-                case .minimax: subType = .minimax
-                case .nvidia: subType = .nvidia
-                default: subType = explicit == .copilot ? .copilot : .chatgpt
-                }
+            return subAuth.getAccount(.gemini)
+
+        case .omni:
+            if let activeSub, subAuth.isConnected(activeSub) {
+                return subAuth.getAccount(activeSub)
             }
-        } else {
-            switch provider {
-            case .aipass: subType = .aipass
-            case .anthropic: subType = .claude
-            case .glm: subType = .glm
-            case .gemini: subType = .gemini
-            case .deepseek: subType = .deepseek
-            case .copilot: subType = .copilot
-            case .openrouter: subType = .openrouter
-            case .groq: subType = .groq
-            case .mistral: subType = .mistral
-            case .kimi: subType = .kimi
-            case .perplexity: subType = .perplexity
-            case .perch: subType = .perch
-            case .tokenme: subType = .tokenme
-            case .typhoon: subType = .typhoon
-            case .qwen: subType = .qwen
-            case .grok: subType = .grok
-            case .cerebras: subType = .cerebras
-            case .together: subType = .together
-            case .fireworks: subType = .fireworks
-            case .minimax: subType = .minimax
-            case .nvidia: subType = .nvidia
-            default:
-                if SubscriptionAuthManager.shared.isConnected(.chatgpt) {
-                    subType = .chatgpt
-                } else if SubscriptionAuthManager.shared.isConnected(.copilot) {
-                    subType = .copilot
-                } else if SubscriptionAuthManager.shared.isConnected(.aipass) {
-                    subType = .aipass
-                } else {
-                    subType = .chatgpt
-                }
+            if subAuth.isConnected(.aipass) {
+                return subAuth.getAccount(.aipass)
             }
+            return nil
+
+        default:
+            guard let mapped = Self.mapToSubscriptionProvider(provider) else { return nil }
+            return subAuth.getAccount(mapped)
         }
-        if let acc = SubscriptionAuthManager.shared.getAccount(subType), SubscriptionAuthManager.shared.isConnected(subType) {
-            return acc
-        }
-        if provider == .omni, SubscriptionAuthManager.shared.isConnected(.aipass) {
-            return SubscriptionAuthManager.shared.getAccount(.aipass)
-        }
-        return SubscriptionAuthManager.shared.getAccount(subType)
     }
     
     // MARK: - Send Message (Streaming, Text-only response)
@@ -1834,18 +2026,29 @@ final class AIClient: ObservableObject {
         model: String,
         apiKey: String,
         tools: [[String: Any]]? = nil,
+        keyModeOverride: String? = nil,
+        subscriptionProviderOverride: SubscriptionProviderType? = nil,
+        updatesPrimaryStreamState: Bool = true,
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)? = nil,
         onStopReason: ((AIStopReason?) -> Void)? = nil,
+        onThinkingBlocks: (([AIThinkingBlock]) -> Void)? = nil,
+        onFailoverNotice: ((String) -> Void)? = nil,
+        onExternalToolCall: ((String, [String: Any]) -> Void)? = nil,
+        onExternalToolResult: ((ToolResultModel) -> Void)? = nil,
         onComplete: @escaping (String) -> Void,
         onError: @escaping (String) -> Void
     ) {
         let ent = EnterpriseAIAuthService.shared
         let safePrompt = ent.redactPromptIfNeeded(prompt)
-        let rawKeyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
+        let rawKeyMode = keyModeOverride ?? UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
         let useDotminiEnterprise = (ent.mode == .dotminiEnterprise && rawKeyMode == "cloud")
         var provider = provider
-        if Self.isAiPassMediaModel(model) {
+        if let subOverride = subscriptionProviderOverride, rawKeyMode == "subscription" {
+            if let mapped = StreamableAIProvider(rawValue: subOverride.aiProviderID) {
+                provider = mapped
+            }
+        } else if Self.isAiPassMediaModel(model) {
             provider = .aipass
         } else if rawKeyMode == "subscription",
                   UserDefaults.standard.string(forKey: "subscriptionActiveProvider") == "tokenme",
@@ -1869,9 +2072,9 @@ final class AIClient: ObservableObject {
         var actualKey: String = ""
         var baseURL: String = provider.directBaseURL
         let useEnterpriseProfile = (keyMode == "enterprise" && ent.activeProfile != nil)
-        // Web Subscription mode is strictly isolated: enterprise Vertex / custom-gateway overrides must never hijack a Subscription turn
-        // (they need a service-account JSON / gateway key that Subscription accounts do not carry).
-        let enterpriseOverridesAllowed = (keyMode != "subscription")
+        // Enterprise Vertex / custom-gateway overrides MUST ONLY apply in explicit Enterprise mode —
+        // never hijack Subscription, BYOK Direct, or Cloud turns with stale `enterprise_connection_mode`.
+        let enterpriseOverridesAllowed = (keyMode == "enterprise")
         let useVertexGemini = (enterpriseOverridesAllowed && !useEnterpriseProfile && ent.mode == .geminiVertex && provider == .gemini)
         let useCustomGateway = (enterpriseOverridesAllowed && !useEnterpriseProfile && ent.mode == .customGateway && !ent.customGatewayBaseURL.isEmpty)
 
@@ -1918,12 +2121,17 @@ final class AIClient: ObservableObject {
         } else if keyMode == "subscription" {
             // ━━━ WEB SUBSCRIPTION MODE (ZERO BYOK BILLING) ━━━
             // Strictly uses Subscription credentials / OAuth / CLI bridges only — NEVER reads BYOK API keys.
-            if let resolvedTarget = resolveSubscriptionExecutionTarget(provider: provider, model: model) {
+            if let resolvedTarget = resolveSubscriptionExecutionTarget(
+                provider: provider,
+                model: model,
+                explicitOverride: subscriptionProviderOverride
+            ) {
                 provider = resolvedTarget.provider
                 baseURL = resolvedTarget.baseURL
                 actualKey = resolvedTarget.credential
             } else {
-                let message = "No active Web Subscription session found for \(provider.rawValue). Connect in Settings → AI Provider → Subscription (BYOK keys are strictly isolated and never billed in Subscription mode)."
+                let targetName = subscriptionProviderOverride?.displayName ?? provider.rawValue
+                let message = "No active Web Subscription session found for \(targetName). Connect in Settings → AI Provider → Subscription (BYOK keys are strictly isolated and never billed in Subscription mode)."
                 onError(message)
                 return
             }
@@ -1949,6 +2157,9 @@ final class AIClient: ObservableObject {
                 baseURL = provider.directBaseURL
             }
             
+        } else if keyMode == "acp" {
+            onError("ACP agent mode (\(provider.rawValue)) must be executed via ACPHostService rather than AIClient direct/cloud streaming. Select an active ACP agent session or switch AI mode in Settings.")
+            return
         } else {
             // ━━━ CLOUD MODE (Dotmini) ━━━
             // Uses ONLY Dotmini platform credentials — no BYOK, no subscription
@@ -1984,8 +2195,13 @@ final class AIClient: ObservableObject {
             : (resolvedLocalRoute?.model ?? normalizeModelName(model, provider: provider, baseURL: baseURL))
 
         isStreaming = true
+        let streamCtx = AIStreamContext(
+            updatesPrimaryStreamState: updatesPrimaryStreamState,
+            flushInterval: streamFlushInterval
+        )
+        streamCtx.onExternalToolCall = onExternalToolCall
+        streamCtx.onExternalToolResult = onExternalToolResult
         let task = Task {
-            let streamCtx = AIStreamContext()
             await AIStreamContext.$current.withValue(streamCtx) {
                 defer {
                     self.streamTasksByKey.removeValue(forKey: taskKey)
@@ -2055,10 +2271,14 @@ final class AIClient: ObservableObject {
                 
                 while retryCount <= maxRetries {
                     if retryCount > 0 {
-                        self.currentStreamedText = ""
-                        self.pendingStreamTokens = ""
+                        streamCtx.tokenBuffer.reset()
+                        if updatesPrimaryStreamState {
+                            self._legacyStreamedText = ""
+                        }
                     }
                     streamCtx.stopReason = nil
+                    streamCtx.thinkingBlocks = []
+                    streamCtx.failoverNotice = nil
                     let emission = StreamEmissionTracker()
                     let onToken: (String) -> Void = { token in
                         if !token.isEmpty { emission.mark() }
@@ -2085,6 +2305,7 @@ final class AIClient: ObservableObject {
                             try await streamHeadlessCLISubscription(
                                 cliURI: activeBaseURL,
                                 prompt: safePrompt,
+                                attachments: resolvedAttachments,
                                 systemPrompt: systemPrompt,
                                 conversationHistory: trimmedHistory,
                                 model: activeModel,
@@ -2125,7 +2346,7 @@ final class AIClient: ObservableObject {
                                 onToolCall: onToolCall
                             )
                         } else if useVertexGemini {
-                            try await streamGemini(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, apiKey: requestKey, tools: tools, onToken: onToken, onToolCall: onToolCall)
+                            try await streamGemini(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, apiKey: requestKey, baseURL: activeBaseURL, tools: tools, onToken: onToken, onToolCall: onToolCall)
                         } else if provider == .aipass || activeBaseURL.contains("de.aipass.net") {
                             try await streamAiPass(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, sessionCookie: requestKey, tools: tools, onToken: onToken, onToolCall: onToolCall)
                         } else if activeBaseURL == "https://chatgpt.com/backend-api/codex" {
@@ -2147,13 +2368,13 @@ final class AIClient: ObservableObject {
                                     if fallback != .gemini {
                                         try await streamOpenAI(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, apiKey: requestKey, baseURL: fallback.directBaseURL, tools: tools, onToken: onToken, onToolCall: onToolCall)
                                     } else {
-                                        try await streamGemini(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, apiKey: requestKey, tools: tools, onToken: onToken, onToolCall: onToolCall)
+                                        try await streamGemini(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, apiKey: requestKey, baseURL: activeBaseURL, tools: tools, onToken: onToken, onToolCall: onToolCall)
                                     }
                                 } else {
-                                    try await streamGemini(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, apiKey: requestKey, tools: tools, onToken: onToken, onToolCall: onToolCall)
+                                    try await streamGemini(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, apiKey: requestKey, baseURL: activeBaseURL, tools: tools, onToken: onToken, onToolCall: onToolCall)
                                 }
                             case .anthropic:
-                                try await streamAnthropic(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, apiKey: requestKey, tools: tools, onToken: onToken, onToolCall: onToolCall)
+                                try await streamAnthropic(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, apiKey: requestKey, baseURL: activeBaseURL, tools: tools, onToken: onToken, onToolCall: onToolCall)
                             case .omni, .openai, .deepseek, .ninerouter, .openrouter, .groq, .mistral, .kimi, .perplexity, .perch,
                                  .tokenme, .typhoon, .cerebras, .together, .fireworks, .minimax, .nvidia,
                                  .grok, .qwen, .glm, .copilot, .custom, .local:
@@ -2162,8 +2383,14 @@ final class AIClient: ObservableObject {
                         }
                         
                         self.flushPendingStreamTokens(onToken: onToken)
+                        if !streamCtx.thinkingBlocks.isEmpty {
+                            onThinkingBlocks?(streamCtx.thinkingBlocks)
+                        }
+                        if let failoverNotice = streamCtx.failoverNotice {
+                            onFailoverNotice?(failoverNotice)
+                        }
                         onStopReason?(streamCtx.stopReason)
-                        onComplete(self.currentStreamedText)
+                        onComplete(streamCtx.streamedText)
                         return // Success
                         
                     } catch let error as NSError {
@@ -2195,10 +2422,17 @@ final class AIClient: ObservableObject {
                         }
                         // Rotate Multi-Account Subscription Ring immediately on 429 / 529 quota exhaustion
                         if keyMode == "subscription" && (error.code == 429 || error.code == 529) {
-                            if let subType = Self.mapToSubscriptionProvider(provider),
+                            if let subType = subscriptionProviderOverride ?? Self.mapToSubscriptionProvider(provider),
                                let nextHealthy = SubscriptionAuthManager.shared.markRateLimited(provider: subType, tokenOrAccountId: requestKey),
                                nextHealthy.sessionToken != requestKey,
                                retryCount < maxRetries {
+                                requestKey = nextHealthy.sessionToken
+                                if let reResolved = resolveSubscriptionExecutionTarget(provider: provider, model: model, explicitOverride: subType) {
+                                    activeBaseURL = reResolved.baseURL
+                                    if !reResolved.credential.isEmpty {
+                                        requestKey = reResolved.credential
+                                    }
+                                }
                                 retryCount += 1
                                 try? await Task.sleep(nanoseconds: 250_000_000)
                                 continue
@@ -2219,7 +2453,9 @@ final class AIClient: ObservableObject {
                 }
             }
         }
-        streamTask = task
+        if updatesPrimaryStreamState {
+            streamTask = task
+        }
         streamTasksByKey[taskKey] = task
         activeStreamCount = streamTasksByKey.count
     }
@@ -2274,8 +2510,41 @@ final class AIClient: ObservableObject {
         return (exp, email, accountId)
     }
 
+    nonisolated static func readCodexCachedModelSlugs(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String] {
+        let cacheURL = home.appendingPathComponent(".codex/models_cache.json")
+        guard let data = try? Data(contentsOf: cacheURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = json["models"] as? [[String: Any]] else {
+            return []
+        }
+        var entries: [(slug: String, priority: Int, index: Int)] = []
+        var seen = Set<String>()
+        for (index, item) in rows.enumerated() {
+            guard let slug = item["slug"] as? String, !slug.isEmpty, seen.insert(slug).inserted else { continue }
+            if (item["visibility"] as? String) == "hide" { continue }
+            let priority = (item["priority"] as? NSNumber)?.intValue ?? Int.max
+            entries.append((slug, priority, index))
+        }
+        return entries.sorted { a, b in
+            if a.priority != b.priority { return a.priority < b.priority }
+            return a.index < b.index
+        }.map(\.slug)
+    }
+
+    private nonisolated static func isUsableCodexFallbackToken(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return false }
+        if s.hasPrefix("sk-") || s.hasPrefix("cli-oauth:") || s.hasPrefix("cli://") || s.hasPrefix("codeassist_oauth:") {
+            return false
+        }
+        // Strictly reject browser cookie strings (never send `Bearer __Secure-...` or `key=value`)
+        if s.contains("__Secure-") || s.contains("=") {
+            return false
+        }
+        return true
+    }
+
     private nonisolated static func readCodexDefaultModel(home: URL) -> String {
-        var defaultModel = "gpt-6-luna"
         let configURL = home.appendingPathComponent(".codex/config.toml")
         if let configStr = try? String(contentsOf: configURL, encoding: .utf8) {
             for line in configStr.components(separatedBy: .newlines) {
@@ -2284,12 +2553,15 @@ final class AIClient: ObservableObject {
                     let parts = trimmed.split(separator: "=", maxSplits: 1)
                     if parts.count > 1 {
                         let m = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-                        if !m.isEmpty { defaultModel = m }
+                        if !m.isEmpty { return m }
                     }
                 }
             }
         }
-        return defaultModel
+        if let firstCached = readCodexCachedModelSlugs(home: home).first {
+            return firstCached
+        }
+        return "gpt-5.3-codex"
     }
 
     nonisolated static func loadCodexOAuthCredentials(fallbackToken: String) -> (accessToken: String, accountId: String, defaultModel: String)? {
@@ -2314,24 +2586,25 @@ final class AIClient: ObservableObject {
         }
 
         let cleanFallback = fallbackToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let validFallback = (!cleanFallback.isEmpty &&
-            !cleanFallback.hasPrefix("sk-") &&
-            !cleanFallback.hasPrefix("cli-oauth:") &&
-            !cleanFallback.hasPrefix("cli://") &&
-            !cleanFallback.hasPrefix("codeassist_oauth:")) ? cleanFallback : ""
+        let validFallback = isUsableCodexFallbackToken(cleanFallback) ? cleanFallback : ""
 
         let fileClaims = parseCodexJWTClaims(fileAccessToken)
         let fallbackClaims = parseCodexJWTClaims(validFallback)
+        let resolvedFileAccountId = !fileAccountId.isEmpty ? fileAccountId : (fileClaims.accountId ?? "")
+        let fileHasPrimaryOAuth = !fileRefreshToken.isEmpty && !resolvedFileAccountId.isEmpty
         let now = Date().addingTimeInterval(60)
 
         var chosenToken = ""
-        var chosenAccountId = fileAccountId
+        var chosenAccountId = resolvedFileAccountId
 
-        // Prefer a fresh Web Sign-In JWT if the local ~/.codex/auth.json access_token is expired or absent
-        if !validFallback.isEmpty,
-           let fbExp = fallbackClaims.exp,
-           fbExp > now,
-           (fileAccessToken.isEmpty || (fileClaims.exp ?? .distantPast) <= now) {
+        // Prefer `~/.codex/auth.json` OAuth tokens that carry `chatgpt_account_id` + `refresh_token` over web-scraped tokens
+        if fileHasPrimaryOAuth {
+            chosenToken = !fileAccessToken.isEmpty ? fileAccessToken : validFallback
+            chosenAccountId = resolvedFileAccountId
+        } else if !validFallback.isEmpty,
+                  let fbExp = fallbackClaims.exp,
+                  fbExp > now,
+                  (fileAccessToken.isEmpty || (fileClaims.exp ?? .distantPast) <= now) {
             chosenToken = validFallback
             if let fbAcc = fallbackClaims.accountId, !fbAcc.isEmpty {
                 chosenAccountId = fbAcc
@@ -2384,32 +2657,32 @@ final class AIClient: ObservableObject {
         }
 
         let cleanFallback = fallbackToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let validFallback = (!cleanFallback.isEmpty &&
-            !cleanFallback.hasPrefix("sk-") &&
-            !cleanFallback.hasPrefix("cli-oauth:") &&
-            !cleanFallback.hasPrefix("cli://") &&
-            !cleanFallback.hasPrefix("codeassist_oauth:")) ? cleanFallback : ""
+        let validFallback = isUsableCodexFallbackToken(cleanFallback) ? cleanFallback : ""
 
+        let fileClaims = parseCodexJWTClaims(fileAccessToken)
+        let resolvedFileAccountId = !fileAccountId.isEmpty ? fileAccountId : (fileClaims.accountId ?? "")
+        let fileHasPrimaryOAuth = !fileRefreshToken.isEmpty && !resolvedFileAccountId.isEmpty
         let nowBuffer = Date().addingTimeInterval(90)
-        if !forceRefresh && !validFallback.isEmpty {
+
+        // 1. Prefer unexpired `~/.codex/auth.json` OAuth token (especially when backed by chatgpt_account_id + refresh_token)
+        if !forceRefresh && !fileAccessToken.isEmpty {
+            if let fExp = fileClaims.exp, fExp > nowBuffer {
+                let mail = fileClaims.email ?? parseCodexJWTClaims(fileIdToken).email ?? "ChatGPT Plus / Pro"
+                return (fileAccessToken, resolvedFileAccountId, defaultModel, mail)
+            }
+        }
+
+        // 2. Only use web-scraped fallback ahead of refresh when `~/.codex/auth.json` does NOT have account_id + refresh_token
+        if !forceRefresh && !fileHasPrimaryOAuth && !validFallback.isEmpty {
             let fbClaims = parseCodexJWTClaims(validFallback)
             if let fbExp = fbClaims.exp, fbExp > nowBuffer {
-                let accId = (fbClaims.accountId?.isEmpty == false) ? fbClaims.accountId! : fileAccountId
+                let accId = (fbClaims.accountId?.isEmpty == false) ? fbClaims.accountId! : resolvedFileAccountId
                 let mail = fbClaims.email ?? parseCodexJWTClaims(fileIdToken).email ?? "ChatGPT Plus / Pro"
                 return (validFallback, accId, defaultModel, mail)
             }
         }
 
-        if !forceRefresh && !fileAccessToken.isEmpty {
-            let fClaims = parseCodexJWTClaims(fileAccessToken)
-            if let fExp = fClaims.exp, fExp > nowBuffer {
-                let accId = !fileAccountId.isEmpty ? fileAccountId : (fClaims.accountId ?? "")
-                let mail = fClaims.email ?? parseCodexJWTClaims(fileIdToken).email ?? "ChatGPT Plus / Pro"
-                return (fileAccessToken, accId, defaultModel, mail)
-            }
-        }
-
-        // Refresh expired access_token using ~/.codex/auth.json refresh_token via official OpenAI OAuth endpoint
+        // 3. Refresh expired access_token using ~/.codex/auth.json refresh_token via official OpenAI OAuth endpoint
         if !fileRefreshToken.isEmpty,
            let tokenURL = URL(string: "https://auth.openai.com/oauth/token") {
             var req = URLRequest(url: tokenURL, timeoutInterval: 15)
@@ -2454,9 +2727,18 @@ final class AIClient: ObservableObject {
             }
         }
 
-        // Last resort if non-JWT opaque web session token was supplied
-        if !validFallback.isEmpty, parseCodexJWTClaims(validFallback).exp == nil {
-            return (validFallback, fileAccountId, defaultModel, "ChatGPT Plus / Pro")
+        // 4. Fallback to unexpired valid JWT fallback if OAuth refresh failed transiently
+        if !validFallback.isEmpty {
+            let fbClaims = parseCodexJWTClaims(validFallback)
+            if let fbExp = fbClaims.exp, fbExp > Date() {
+                let accId = (fbClaims.accountId?.isEmpty == false) ? fbClaims.accountId! : resolvedFileAccountId
+                let mail = fbClaims.email ?? parseCodexJWTClaims(fileIdToken).email ?? "ChatGPT Plus / Pro"
+                return (validFallback, accId, defaultModel, mail)
+            }
+            // Last resort if non-JWT opaque token (already verified not a browser cookie) was supplied
+            if fbClaims.exp == nil {
+                return (validFallback, resolvedFileAccountId, defaultModel, "ChatGPT Plus / Pro")
+            }
         }
         return nil
     }
@@ -2469,21 +2751,6 @@ final class AIClient: ObservableObject {
         }
         return (session.accessToken, session.email, session.accountId)
     }
-
-    private static let supportedCodexOAuthModels: Set<String> = [
-        "gpt-6.1-sol",
-        "gpt-6-sol",
-        "gpt-6-luna",
-        "gpt-6-astra",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
-        "gpt-5.5",
-        "gpt-reserve",
-        "codex-auto-review",
-        "gpt-daybreak-blue-latest",
-        "gpt-daybreak-red-latest"
-    ]
 
     private func streamCodexResponses(
         prompt: String,
@@ -2500,27 +2767,38 @@ final class AIClient: ObservableObject {
         let fallbackCreds = Self.loadCodexOAuthCredentials(fallbackToken: accessToken)
         let token = resolvedSession?.accessToken ?? fallbackCreds?.accessToken ?? accessToken
         let accountId = resolvedSession?.accountId ?? fallbackCreds?.accountId ?? ""
-        let fallbackModel = resolvedSession?.defaultModel ?? fallbackCreds?.defaultModel ?? "gpt-6-luna"
 
-        var candidateModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lowerCandidate = candidateModel.lowercased()
-        if candidateModel.isEmpty || !Self.supportedCodexOAuthModels.contains(lowerCandidate) {
-            if lowerCandidate.contains("6.1") {
-                candidateModel = "gpt-6.1-sol"
-            } else if lowerCandidate.contains("astra") {
-                candidateModel = "gpt-6-astra"
-            } else if lowerCandidate.contains("6-sol") || lowerCandidate == "gpt-5.4" || lowerCandidate.contains("5.3-codex") || lowerCandidate.contains("5.2-codex") || lowerCandidate == "o3" || lowerCandidate == "gpt-4.1" {
-                candidateModel = "gpt-6-sol"
-            } else if lowerCandidate.contains("5.6") && lowerCandidate.contains("sol") {
-                candidateModel = "gpt-5.6-sol"
-            } else if lowerCandidate.contains("5.6") && !lowerCandidate.contains("luna") {
-                candidateModel = "gpt-5.6-terra"
-            } else if lowerCandidate == "gpt-5.5" {
-                candidateModel = "gpt-5.5"
-            } else {
-                candidateModel = Self.supportedCodexOAuthModels.contains(fallbackModel.lowercased()) ? fallbackModel : "gpt-6-luna"
+        let cachedSlugs = Self.readCodexCachedModelSlugs()
+        let liveChatGPTModels = SubscriptionAuthManager.shared.liveModels[.chatgpt] ?? []
+        let dynamicFallbackModel: String = {
+            if let def = resolvedSession?.defaultModel ?? fallbackCreds?.defaultModel, !def.isEmpty {
+                return def
             }
-        }
+            if let firstCached = cachedSlugs.first, !firstCached.isEmpty {
+                return firstCached
+            }
+            if let firstLive = liveChatGPTModels.first?.modelID, !firstLive.isEmpty {
+                return firstLive
+            }
+            return "gpt-5.3-codex"
+        }()
+
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerCandidate = trimmedModel.lowercased()
+        let knownDynamicSet = Set(cachedSlugs.map { $0.lowercased() } + liveChatGPTModels.map { $0.modelID.lowercased() })
+        let isOpenAIOrCodexModel = !lowerCandidate.isEmpty
+            && !lowerCandidate.contains("claude")
+            && !lowerCandidate.contains("gemini")
+            && (
+                knownDynamicSet.contains(lowerCandidate)
+                || lowerCandidate.hasPrefix("gpt-")
+                || lowerCandidate.hasPrefix("o1")
+                || lowerCandidate.hasPrefix("o3")
+                || lowerCandidate.hasPrefix("o4")
+                || lowerCandidate.hasPrefix("codex")
+                || lowerCandidate.contains("codex")
+            )
+        let candidateModel = isOpenAIOrCodexModel ? trimmedModel : dynamicFallbackModel
 
         try await executeCodexResponsesStream(
             prompt: prompt,
@@ -2528,7 +2806,7 @@ final class AIClient: ObservableObject {
             systemPrompt: systemPrompt,
             conversationHistory: conversationHistory,
             model: candidateModel,
-            fallbackModel: Self.supportedCodexOAuthModels.contains(fallbackModel.lowercased()) ? fallbackModel : "gpt-6-luna",
+            fallbackModel: dynamicFallbackModel,
             token: token,
             accountId: accountId,
             tools: tools,
@@ -2549,6 +2827,7 @@ final class AIClient: ObservableObject {
         accountId: String,
         tools: [[String: Any]]?,
         didRetryAuth: Bool = false,
+        omitReasoning: Bool = false,
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
     ) async throws {
@@ -2566,6 +2845,7 @@ final class AIClient: ObservableObject {
         }
         request.setValue("codex_cli_rs/0.1.0", forHTTPHeaderField: "User-Agent")
         
+        let (codexToolToWire, codexToolFromWire) = buildSanitizedToolNameMaps(from: tools)
         var inputItems: [[String: Any]] = []
         var activeCallIds: Set<String> = []
         
@@ -2574,7 +2854,7 @@ final class AIClient: ObservableObject {
             guard !trimmed.isEmpty else { return }
             if let structured = AIStructuredTurnCodec.decode(trimmed) {
                 switch structured {
-                case .assistantToolCalls(let text, let toolCalls):
+                case .assistantToolCalls(let text, let toolCalls, _):
                     let cleanText = AIStructuredTurnCodec.stripThoughtTags(text)
                     if !cleanText.isEmpty {
                         inputItems.append([
@@ -2587,10 +2867,11 @@ final class AIClient: ObservableObject {
                     for tc in toolCalls {
                         let argsData = (try? JSONSerialization.data(withJSONObject: tc.arguments, options: [.sortedKeys])) ?? Data("{}".utf8)
                         let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+                        let wireName = codexToolToWire[tc.name] ?? AIReasoningAndCapabilities.sanitizeToolName(tc.name)
                         inputItems.append([
                             "type": "function_call",
                             "call_id": tc.id,
-                            "name": tc.name,
+                            "name": wireName,
                             "arguments": argsStr
                         ])
                         activeCallIds.insert(tc.id)
@@ -2693,9 +2974,24 @@ final class AIClient: ObservableObject {
             appendTurn(role: "user", content: finalUserPrompt)
         }
         
-        let instructions = (systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        var instructions = (systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? systemPrompt!
             : "You are MicroCode AI, an expert software engineering assistant."
+        // Keep Codex `instructions` byte-identical across turns for prompt prefix caching by relocating
+        // per-turn dynamic context onto the latest plain user message item ONLY when it is the final input item
+        // (never mutate mid-history user messages on tool-result turns!).
+        if let sys = systemPrompt {
+            let layout = AISystemPromptLayout.split(sys)
+            if !layout.dynamic.isEmpty,
+               !layout.stable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let userIdx = inputItems.lastIndex(where: { ($0["type"] as? String) == "message" && ($0["role"] as? String) == "user" }),
+               userIdx == inputItems.count - 1 {
+                var userContent = (inputItems[userIdx]["content"] as? [[String: Any]]) ?? []
+                userContent.insert(["type": "input_text", "text": AISystemPromptLayout.turnContextBlock(layout.dynamic)], at: 0)
+                inputItems[userIdx]["content"] = userContent
+                instructions = layout.stable
+            }
+        }
         
         var body: [String: Any] = [
             "model": model,
@@ -2704,14 +3000,21 @@ final class AIClient: ObservableObject {
             "stream": true,
             "store": false
         ]
+        if !omitReasoning {
+            body["reasoning"] = [
+                "effort": AIReasoningEffort.current.openAIReasoningEffort,
+                "summary": "auto"
+            ]
+        }
         
         if let tools = tools, !tools.isEmpty {
             let formattedTools: [[String: Any]] = tools.compactMap { rawTool in
                 let t = sanitizeToolSchemaForStandardJSONSchema(rawTool)
-                guard let name = t["name"] as? String else { return nil }
+                guard let rawName = t["name"] as? String, !rawName.isEmpty else { return nil }
+                let wireName = codexToolToWire[rawName] ?? AIReasoningAndCapabilities.sanitizeToolName(rawName)
                 var item: [String: Any] = [
                     "type": "function",
-                    "name": name,
+                    "name": wireName,
                     "description": (t["description"] as? String) ?? ""
                 ]
                 if let params = t["parameters"] as? [String: Any] {
@@ -2737,6 +3040,7 @@ final class AIClient: ObservableObject {
                 errBody += line
                 if errBody.count > 600 { break }
             }
+            let lowerErrBody = errBody.lowercased()
             if http.statusCode == 401 && !didRetryAuth {
                 if let refreshed = await Self.resolveCodexOAuthSession(fallbackToken: token, forceRefresh: true),
                    !refreshed.accessToken.isEmpty,
@@ -2753,11 +3057,32 @@ final class AIClient: ObservableObject {
                         accountId: refreshed.accountId.isEmpty ? accountId : refreshed.accountId,
                         tools: tools,
                         didRetryAuth: true,
+                        omitReasoning: omitReasoning,
                         onToken: onToken,
                         onToolCall: onToolCall
                     )
                     return
                 }
+            }
+            if (http.statusCode == 400 || http.statusCode == 403) && !omitReasoning &&
+               (lowerErrBody.contains("reasoning") || lowerErrBody.contains("summary") || lowerErrBody.contains("effort") || lowerErrBody.contains("organization")) {
+                NSLog("⚠️ [executeCodexResponsesStream] HTTP %d reasoning parameter rejected on %@ — retrying without reasoning", http.statusCode, model)
+                try await executeCodexResponsesStream(
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: model,
+                    fallbackModel: fallbackModel,
+                    token: token,
+                    accountId: accountId,
+                    tools: tools,
+                    didRetryAuth: didRetryAuth,
+                    omitReasoning: true,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
             }
             if (http.statusCode == 401 || http.statusCode == 403),
                let codexBin = await MainActor.run(body: { SubscriptionAuthManager.shared.cliBridgeBinaryPath(for: .chatgpt) }) {
@@ -2774,7 +3099,10 @@ final class AIClient: ObservableObject {
                 )
                 return
             }
-            if http.statusCode == 400 && model != fallbackModel && (errBody.contains("not supported") || errBody.contains("model")) {
+            // Same-provider HTTP 400 invalid-model fallback works regardless of cross-provider `autoFailoverEnabled`.
+            if http.statusCode == 400 && model.caseInsensitiveCompare(fallbackModel) != .orderedSame &&
+               (lowerErrBody.contains("not supported") || lowerErrBody.contains("model") || lowerErrBody.contains("not found")) {
+                AIStreamContext.recordFailoverNotice("Codex `\(model)` unavailable (HTTP 400) → retrying `\(fallbackModel)`")
                 try await executeCodexResponsesStream(
                     prompt: prompt,
                     attachments: attachments,
@@ -2786,23 +3114,7 @@ final class AIClient: ObservableObject {
                     accountId: accountId,
                     tools: tools,
                     didRetryAuth: didRetryAuth,
-                    onToken: onToken,
-                    onToolCall: onToolCall
-                )
-                return
-            }
-            if (http.statusCode == 429 || http.statusCode == 503),
-               await MainActor.run(body: { SubscriptionAuthManager.shared.isConnected(.gemini) }),
-               let codeAssistCreds = Self.loadGoogleCodeAssistCredentials(fallbackToken: "") {
-                NSLog("⚠️ [executeCodexResponsesStream] HTTP %d on %@ — failing over to connected Google CodeAssist subscription", http.statusCode, model)
-                try await streamGoogleCodeAssist(
-                    prompt: prompt,
-                    attachments: attachments,
-                    systemPrompt: systemPrompt,
-                    conversationHistory: conversationHistory,
-                    model: "gemini-3.8-flash-tiered",
-                    refreshToken: codeAssistCreds.refreshToken,
-                    tools: tools,
+                    omitReasoning: omitReasoning,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
@@ -2845,11 +3157,12 @@ final class AIClient: ObservableObject {
                 }
                 if let item = json["item"] as? [String: Any],
                    (item["type"] as? String) == "function_call",
-                   let name = item["name"] as? String {
+                   let wireName = item["name"] as? String {
+                    let resolvedName = codexToolFromWire[wireName] ?? wireName
                     let callId = (item["call_id"] as? String) ?? (item["id"] as? String) ?? UUID().uuidString
                     let argsStr = (item["arguments"] as? String) ?? "{}"
                     let args = (argsStr.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
-                    onToolCall?(AIToolCall(id: callId, name: name, arguments: args))
+                    onToolCall?(AIToolCall(id: callId, name: resolvedName, arguments: args))
                 }
             default:
                 break
@@ -2870,13 +3183,18 @@ final class AIClient: ObservableObject {
         model: String,
         apiKey: String,
         tools: [[String: Any]]? = nil,
-        keyModeOverride: String? = nil
+        keyModeOverride: String? = nil,
+        subscriptionProviderOverride: SubscriptionProviderType? = nil
     ) async throws -> (text: String, toolCalls: [AIToolCall]) {
         let ent = EnterpriseAIAuthService.shared
         let rawKeyMode = keyModeOverride ?? UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
         let useDotminiEnterprise = (ent.mode == .dotminiEnterprise && rawKeyMode == "cloud")
         var provider = (rawKeyMode == "local") ? .local : provider
-        if Self.isAiPassMediaModel(model) {
+        if let subOverride = subscriptionProviderOverride, rawKeyMode == "subscription" {
+            if let mapped = StreamableAIProvider(rawValue: subOverride.aiProviderID) {
+                provider = mapped
+            }
+        } else if Self.isAiPassMediaModel(model) {
             provider = .aipass
         } else if rawKeyMode == "subscription",
                   UserDefaults.standard.string(forKey: "subscriptionActiveProvider") == "tokenme",
@@ -2900,9 +3218,9 @@ final class AIClient: ObservableObject {
         let actualKey: String
         let baseURL: String
         let useEnterpriseProfile = (keyMode == "enterprise" && ent.activeProfile != nil)
-        // Web Subscription mode is strictly isolated: enterprise Vertex / custom-gateway overrides must never hijack a Subscription turn
-        // (they need a service-account JSON / gateway key that Subscription accounts do not carry).
-        let enterpriseOverridesAllowed = (keyMode != "subscription")
+        // Enterprise Vertex / custom-gateway overrides MUST ONLY apply in explicit Enterprise mode —
+        // never hijack Subscription, BYOK Direct, or Cloud turns with stale `enterprise_connection_mode`.
+        let enterpriseOverridesAllowed = (keyMode == "enterprise")
         let useVertexGemini = (enterpriseOverridesAllowed && !useEnterpriseProfile && ent.mode == .geminiVertex && provider == .gemini)
         let useCustomGateway = (enterpriseOverridesAllowed && !useEnterpriseProfile && ent.mode == .customGateway && !ent.customGatewayBaseURL.isEmpty)
 
@@ -2945,11 +3263,16 @@ final class AIClient: ObservableObject {
             baseURL = ent.customGatewayBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         } else if keyMode == "subscription" {
             // ━━━ SUBSCRIPTION MODE (100% Isolated from BYOK) ━━━
-            guard let resolvedSub = resolveSubscriptionExecutionTarget(provider: provider, model: model) else {
+            guard let resolvedSub = resolveSubscriptionExecutionTarget(
+                provider: provider,
+                model: model,
+                explicitOverride: subscriptionProviderOverride
+            ) else {
+                let targetName = subscriptionProviderOverride?.displayName ?? provider.rawValue
                 throw NSError(
                     domain: "AIClient",
                     code: 401,
-                    userInfo: [NSLocalizedDescriptionKey: "No active Web Subscription found for \(provider.rawValue). Connect your Subscription in Settings → Subscription, or switch to Direct API Key (BYOK) mode."]
+                    userInfo: [NSLocalizedDescriptionKey: "No active Web Subscription found for \(targetName). Connect your Subscription in Settings → Subscription, or switch to Direct API Key (BYOK) mode."]
                 )
             }
             actualKey = resolvedSub.credential
@@ -2971,6 +3294,12 @@ final class AIClient: ObservableObject {
                 baseURL = provider.directBaseURL
             }
             
+        } else if keyMode == "acp" {
+            throw NSError(
+                domain: "AIClient",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "ACP agent mode (\(provider.rawValue)) must be executed via ACPHostService rather than AIClient."]
+            )
         } else {
             // ━━━ CLOUD MODE (Dotmini) ━━━
             let sessionToken = await SupabaseAuthService.shared.refreshAccessTokenIfNeeded()
@@ -2988,7 +3317,7 @@ final class AIClient: ObservableObject {
         let resolvedModel = useEnterpriseProfile
             ? (model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (ent.activeProfile?.defaultModel ?? "gpt-4o") : model)
             : (resolvedLocalRoute?.model ?? normalizeModelName(model, provider: provider, baseURL: baseURL))
-        let streamCtx = AIStreamContext()
+        let streamCtx = AIStreamContext(updatesPrimaryStreamState: false, flushInterval: streamFlushInterval)
         return try await AIStreamContext.$current.withValue(streamCtx) {
             if useEnterpriseProfile, let prof = ent.activeProfile {
                 return try await syncEnterpriseProfile(
@@ -3045,7 +3374,7 @@ final class AIClient: ObservableObject {
                 let calls = (tools?.isEmpty == false) ? Self.extractAiPassToolCalls(from: fullText) : []
                 return (text: fullText, toolCalls: calls)
             } else if useVertexGemini {
-                return try await syncGemini(messages: messages, systemPrompt: systemPrompt, model: resolvedModel, apiKey: actualKey, tools: tools)
+                return try await syncGemini(messages: messages, systemPrompt: systemPrompt, model: resolvedModel, apiKey: actualKey, baseURL: baseURL, tools: tools)
             } else if provider == .aipass || baseURL.contains("de.aipass.net") {
                 var history: [(role: String, content: String)] = []
                 for msg in messages {
@@ -3132,9 +3461,9 @@ final class AIClient: ObservableObject {
                             return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: resolvedModel, apiKey: actualKey, baseURL: fallback.directBaseURL, tools: tools)
                         }
                     }
-                    return try await syncGemini(messages: messages, systemPrompt: systemPrompt, model: resolvedModel, apiKey: actualKey, tools: tools)
+                    return try await syncGemini(messages: messages, systemPrompt: systemPrompt, model: resolvedModel, apiKey: actualKey, baseURL: baseURL, tools: tools)
                 case .anthropic:
-                    return try await syncAnthropic(messages: messages, systemPrompt: systemPrompt, model: resolvedModel, apiKey: actualKey, tools: tools)
+                    return try await syncAnthropic(messages: messages, systemPrompt: systemPrompt, model: resolvedModel, apiKey: actualKey, baseURL: baseURL, tools: tools)
                 case .aipass:
                     return (text: "", toolCalls: [])
                 case .local:
@@ -3232,24 +3561,7 @@ final class AIClient: ObservableObject {
     // MARK: - Token Limit Configuration
     
     func maxOutputTokens(for model: String) -> Int {
-        let lower = model.lowercased()
-        if lower.contains("gemini") {
-            return 65536
-        } else if lower.contains("claude-3-7") || lower.contains("claude-3-opus") {
-            return 64000
-        } else if lower.contains("claude-3-5") || lower.contains("typhoon") {
-            return 8192
-        } else if lower.contains("o1") || lower.contains("o3") {
-            return 65536
-        } else if lower.contains("gpt-4o") || lower.contains("gpt-4") {
-            return 16384
-        } else if lower.contains("deepseek-reasoner") {
-            return 64000
-        } else if lower.contains("deepseek") {
-            return 16384
-        } else {
-            return 16384
-        }
+        AIModelCapabilities.maxOutputTokens(for: model)
     }
     
     // MARK: - Gemini Streaming
@@ -3261,30 +3573,30 @@ final class AIClient: ObservableObject {
         conversationHistory: [(role: String, content: String)],
         model: String,
         apiKey: String,
+        baseURL: String? = nil,
         tools: [[String: Any]]?,
         customEndpointURL: URL? = nil,
         customSession: URLSession? = nil,
         customHeadersHook: ((inout URLRequest) -> Void)? = nil,
+        omitThinkingConfig: Bool = false,
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
     ) async throws {
-        let baseURL = StreamableAIProvider.gemini.directBaseURL
-        let rawModel = model.hasPrefix("models/") ? String(model.dropFirst(7)) : model
-        let lowerRaw = rawModel.lowercased()
-        let cleanModel: String
-        if lowerRaw.contains("argon") || lowerRaw.contains("3.8") || lowerRaw.contains("3.7") || lowerRaw.contains("3.6") || lowerRaw.contains("3.5") || lowerRaw == "gemini-3-flash" {
-            cleanModel = "gemini-2.5-flash"
-        } else {
-            cleanModel = rawModel
-        }
-        let isVertexEnterprise = (customEndpointURL == nil) && (EnterpriseAIAuthService.shared.mode == .geminiVertex)
+        let resolvedBaseURL: String = {
+            if let explicit = baseURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/")), !explicit.isEmpty {
+                return explicit
+            }
+            return StreamableAIProvider.gemini.directBaseURL
+        }()
+        let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst(7)) : model
+        let isVertexEnterprise = (customEndpointURL == nil) && resolvedBaseURL.hasPrefix("vertex://")
         
         let url: URL
         if let customEndpointURL {
             url = customEndpointURL
         } else if isVertexEnterprise, let vertexURL = EnterpriseAIAuthService.shared.buildVertexGeminiURL(model: cleanModel, streaming: true) {
             url = vertexURL
-        } else if let directURL = URL(string: "\(baseURL)/models/\(cleanModel):streamGenerateContent?alt=sse&key=\(apiKey)") {
+        } else if let directURL = URL(string: "\(resolvedBaseURL)/models/\(cleanModel):streamGenerateContent?alt=sse&key=\(apiKey)") {
             url = directURL
         } else {
             throw NSError(domain: "AIClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid URL configuration for gemini"])
@@ -3302,19 +3614,28 @@ final class AIClient: ObservableObject {
             if !EnterpriseAIAuthService.shared.vertexProjectId.isEmpty {
                 request.setValue(EnterpriseAIAuthService.shared.vertexProjectId, forHTTPHeaderField: "x-goog-user-project")
             }
-        } else if StreamableAIProvider.isDotminiCloudProxy(baseURL) {
+        } else if StreamableAIProvider.isDotminiCloudProxy(resolvedBaseURL) {
             request.setValue("macos", forHTTPHeaderField: "X-MicroCode-Client")
         }
         EnterpriseAIAuthService.shared.applyEnterpriseHeaders(to: &request)
         
+        let thinkingConfig = omitThinkingConfig
+            ? nil
+            : AIModelCapabilities.geminiThinkingConfig(for: cleanModel, effort: AIReasoningEffort.current)
+        var generationConfig: [String: Any] = [
+            "maxOutputTokens": maxOutputTokens(for: cleanModel)
+        ]
+        if let temp = AIModelCapabilities.geminiTemperature(for: cleanModel, thinkingEnabled: thinkingConfig != nil) {
+            generationConfig["temperature"] = temp
+        }
+        if let thinkingConfig {
+            generationConfig["thinkingConfig"] = thinkingConfig
+        }
         var body: [String: Any] = [
-            "generationConfig": ["temperature": 0.7, "maxOutputTokens": maxOutputTokens(for: cleanModel)]
+            "generationConfig": generationConfig
         ]
         
-        if let sys = systemPrompt, !sys.isEmpty {
-            body["systemInstruction"] = ["parts": [["text": sys]]]
-        }
-        
+        let (geminiToolToWire, geminiToolFromWire) = buildSanitizedToolNameMaps(from: tools)
         var rawContents: [[String: Any]] = []
         
         func appendGeminiTurn(role: String, content: String) {
@@ -3322,16 +3643,17 @@ final class AIClient: ObservableObject {
             guard !trimmed.isEmpty else { return }
             if let structured = AIStructuredTurnCodec.decode(trimmed) {
                 switch structured {
-                case .assistantToolCalls(let text, let toolCalls):
+                case .assistantToolCalls(let text, let toolCalls, _):
                     var parts: [[String: Any]] = []
                     let cleanText = AIStructuredTurnCodec.stripThoughtTags(text)
                     if !cleanText.isEmpty {
                         parts.append(["text": cleanText])
                     }
                     for tc in toolCalls {
+                        let wireName = geminiToolToWire[tc.name] ?? AIReasoningAndCapabilities.sanitizeToolName(tc.name)
                         var part: [String: Any] = [
                             "functionCall": [
-                                "name": tc.name,
+                                "name": wireName,
                                 "args": tc.arguments
                             ]
                         ]
@@ -3346,9 +3668,10 @@ final class AIClient: ObservableObject {
                 case .toolResults(let results, let directive):
                     var parts: [[String: Any]] = []
                     for res in results {
+                        let wireName = geminiToolToWire[res.name] ?? AIReasoningAndCapabilities.sanitizeToolName(res.name)
                         parts.append([
                             "functionResponse": [
-                                "name": res.name,
+                                "name": wireName,
                                 "response": [
                                     "result": res.output,
                                     "success": res.success
@@ -3380,9 +3703,10 @@ final class AIClient: ObservableObject {
         if !trimmedPrompt.isEmpty {
             if case .toolResults(let results, let directive) = AIStructuredTurnCodec.decode(trimmedPrompt) {
                 for res in results {
+                    let wireName = geminiToolToWire[res.name] ?? AIReasoningAndCapabilities.sanitizeToolName(res.name)
                     userParts.append([
                         "functionResponse": [
-                            "name": res.name,
+                            "name": wireName,
                             "response": [
                                 "result": res.output,
                                 "success": res.success
@@ -3495,11 +3819,26 @@ final class AIClient: ObservableObject {
             coalesced.insert(["role": "user", "parts": [["text": "Begin."]]], at: 0)
         }
         
-        body["contents"] = coalesced
+        // Split AISystemPromptLayout.dynamicBoundary so systemInstruction stays byte-identical across turns
+        // and Gemini implicit prefix caching hits consistently.
+        let geminiPromptSplit = GeminiPromptLayout.splitAndRelocateDynamicContext(
+            systemPrompt: systemPrompt,
+            contents: coalesced
+        )
+        if let stableSys = geminiPromptSplit.systemInstruction, !stableSys.isEmpty {
+            body["systemInstruction"] = ["parts": [["text": stableSys]]]
+        }
+        body["contents"] = geminiPromptSplit.contents
         
-        // Add tools for function calling (sanitize for Gemini API compatibility)
+        // Add tools for function calling (sanitize schema & tool names for Gemini API compatibility)
         if let tools = tools, !tools.isEmpty {
-            let sanitized = tools.map { sanitizeToolSchemaForGemini($0) }
+            let sanitized = tools.map { rawTool -> [String: Any] in
+                var item = sanitizeToolSchemaForGemini(rawTool)
+                if let rawName = item["name"] as? String {
+                    item["name"] = geminiToolToWire[rawName] ?? AIReasoningAndCapabilities.sanitizeToolName(rawName)
+                }
+                return item
+            }
             body["tools"] = [["functionDeclarations": sanitized]]
         }
         
@@ -3513,76 +3852,36 @@ final class AIClient: ObservableObject {
         
         guard httpResponse.statusCode == 200 else {
             let code = httpResponse.statusCode
-            let isSubMode = (UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct") == "subscription"
-            if customEndpointURL == nil && (code == 429 || code == 404 || code == 503) {
-                if isSubMode, let codeAssistCreds = Self.loadGoogleCodeAssistCredentials(fallbackToken: "") {
-                    NSLog("⚠️ [streamGemini] HTTP %d on %@ — failing over to Google Code Assist subscription gateway", code, cleanModel)
-                    try await streamGoogleCodeAssist(
-                        prompt: prompt,
-                        attachments: attachments,
-                        systemPrompt: systemPrompt,
-                        conversationHistory: conversationHistory,
-                        model: cleanModel,
-                        refreshToken: codeAssistCreds.refreshToken,
-                        tools: tools,
-                        onToken: onToken,
-                        onToolCall: onToolCall
-                    )
-                    return
-                }
-                if cleanModel != "gemini-2.5-flash" && cleanModel != "gemini-2.5-flash-lite" {
-                    NSLog("⚠️ [streamGemini] HTTP %d on %@ — retrying automatically with gemini-2.5-flash", code, cleanModel)
-                    try await streamGemini(
-                        prompt: prompt,
-                        attachments: attachments,
-                        systemPrompt: systemPrompt,
-                        conversationHistory: conversationHistory,
-                        model: "gemini-2.5-flash",
-                        apiKey: apiKey,
-                        tools: tools,
-                        onToken: onToken,
-                        onToolCall: onToolCall
-                    )
-                    return
-                } else if cleanModel == "gemini-2.5-flash" {
-                    NSLog("⚠️ [streamGemini] HTTP %d on gemini-2.5-flash — retrying automatically with gemini-2.5-flash-lite", code)
-                    try await streamGemini(
-                        prompt: prompt,
-                        attachments: attachments,
-                        systemPrompt: systemPrompt,
-                        conversationHistory: conversationHistory,
-                        model: "gemini-2.5-flash-lite",
-                        apiKey: apiKey,
-                        tools: tools,
-                        onToken: onToken,
-                        onToolCall: onToolCall
-                    )
-                    return
-                } else if isSubMode && cleanModel == "gemini-2.5-flash-lite", code == 429 {
-                    if await MainActor.run(body: { SubscriptionAuthManager.shared.isConnected(.chatgpt) }),
-                       let codexCreds = Self.loadCodexOAuthCredentials(fallbackToken: "") {
-                        NSLog("⚠️ [streamGemini] HTTP 429 quota exhausted on Gemini Subscription — failing over to connected Codex OAuth (%@)", codexCreds.defaultModel)
-                        try await streamCodexResponses(
-                            prompt: prompt,
-                            attachments: attachments,
-                            systemPrompt: systemPrompt,
-                            conversationHistory: conversationHistory,
-                            model: codexCreds.defaultModel,
-                            accessToken: codexCreds.accessToken,
-                            tools: tools,
-                            onToken: onToken,
-                            onToolCall: onToolCall
-                        )
-                        return
-                    }
-                }
-            }
             // Read error response body for detailed diagnostics
             var errorBody = ""
             for try await line in bytes.lines {
                 errorBody += line
-                if errorBody.count > 500 { break }
+                if errorBody.count > 600 { break }
             }
+            let lowerErr = errorBody.lowercased()
+            if code == 400 && !omitThinkingConfig && thinkingConfig != nil &&
+                (lowerErr.contains("thinking") || lowerErr.contains("includethoughts") || lowerErr.contains("invalid")) {
+                NSLog("⚠️ [streamGemini] HTTP 400 thinkingConfig rejected on %@ — retrying same model without thinkingConfig", cleanModel)
+                try await streamGemini(
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: model,
+                    apiKey: apiKey,
+                    baseURL: baseURL,
+                    tools: tools,
+                    customEndpointURL: customEndpointURL,
+                    customSession: customSession,
+                    customHeadersHook: customHeadersHook,
+                    omitThinkingConfig: true,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
+            }
+            // Never silently downgrade the user's selected Gemini model (e.g. Pro/3.x -> 2.5-flash).
+            // Transient 429/503 errors bubble up to sendMessage backoff retry and opt-in AgentService failover (with visible banner).
             // Log to debug file
 #if DEBUG
             let errDebug = "[\(Date())] AI ERROR \(code): \(errorBody.prefix(300))\n"
@@ -3645,15 +3944,16 @@ final class AIClient: ObservableObject {
                     }
                 }
                 if let fc = part["functionCall"] as? [String: Any],
-                   let name = fc["name"] as? String {
+                   let wireName = fc["name"] as? String {
                     if isStreamingReasoning {
                         isStreamingReasoning = false
                         appendStreamToken("</thought>\n\n", onToken: onToken)
                     }
+                    let resolvedName = geminiToolFromWire[wireName] ?? wireName
                     let callId = (fc["id"] as? String) ?? UUID().uuidString
                     let args = fc["args"] as? [String: Any] ?? [:]
                     let thoughtSig = part["thoughtSignature"] as? String
-                    let toolCall = AIToolCall(id: callId, name: name, arguments: args, thoughtSignature: thoughtSig)
+                    let toolCall = AIToolCall(id: callId, name: resolvedName, arguments: args, thoughtSignature: thoughtSig)
                     onToolCall?(toolCall)
                 }
             }
@@ -3968,11 +4268,17 @@ final class AIClient: ObservableObject {
         return nil
     }
 
-    private static func resolveGoogleCodeAssistSession(fallbackRefreshToken: String = "") async throws -> (accessToken: String, kind: GoogleCodeAssistOAuthKind, projectId: String) {
+    private static func resolveGoogleCodeAssistSession(
+        fallbackRefreshToken: String = "",
+        forceRefresh: Bool = false,
+        preferredKindOverride: GoogleCodeAssistOAuthKind? = nil
+    ) async throws -> (accessToken: String, kind: GoogleCodeAssistOAuthKind, projectId: String) {
         let parsed = parseCodeAssistTokenTag(fallbackRefreshToken)
-        if let cached = cachedCodeAssistAccessToken,
+        if !forceRefresh,
+           let cached = cachedCodeAssistAccessToken,
            let exp = cachedCodeAssistExpiry,
            exp > Date().addingTimeInterval(120),
+           (preferredKindOverride == nil || cachedCodeAssistKind == preferredKindOverride),
            (parsed.token.isEmpty || parsed.token == cachedCodeAssistSourceRefresh) {
             let proj = cachedCodeAssistKind == .jetski
                 ? "aicode-consumers"
@@ -3980,13 +4286,20 @@ final class AIClient: ObservableObject {
             return (cached, cachedCodeAssistKind, proj)
         }
 
-        let candidates = collectGoogleCodeAssistCandidates(fallbackToken: fallbackRefreshToken)
+        var candidates = collectGoogleCodeAssistCandidates(fallbackToken: fallbackRefreshToken)
+        if let preferredKindOverride {
+            let matching = candidates.filter { $0.preferredKind == preferredKindOverride }
+            if !matching.isEmpty {
+                candidates = matching + candidates.filter { $0.preferredKind != preferredKindOverride }
+            }
+        }
         guard !candidates.isEmpty else {
             throw NSError(domain: "AIClient", code: 401, userInfo: [NSLocalizedDescriptionKey: "Google OAuth session not found. Connect TH-AI Passport / Thai AI Gemini Enterprise, sign in to Antigravity (agy), or add a Gemini API Key."])
         }
 
         for cand in candidates {
-            let order: [GoogleCodeAssistOAuthKind] = cand.preferredKind == .jetski ? [.jetski, .geminiCLI] : [.geminiCLI, .jetski]
+            let primaryKind = preferredKindOverride ?? cand.preferredKind
+            let order: [GoogleCodeAssistOAuthKind] = primaryKind == .jetski ? [.jetski, .geminiCLI] : [.geminiCLI, .jetski]
             for kind in order {
                 if let exchanged = await exchangeRefreshToken(cand.refreshToken, kind: kind) {
                     cachedCodeAssistAccessToken = exchanged.accessToken
@@ -4000,7 +4313,10 @@ final class AIClient: ObservableObject {
                 }
             }
             // Fallback to unexpired cached access_token inside ~/.gemini/oauth_creds.json if refresh endpoint failed transiently
-            if let acc = cand.cachedAccessToken, let exp = cand.cachedExpiry, exp > Date().addingTimeInterval(60) {
+            if !forceRefresh,
+               let acc = cand.cachedAccessToken,
+               let exp = cand.cachedExpiry,
+               exp > Date().addingTimeInterval(60) {
                 cachedCodeAssistAccessToken = acc
                 cachedCodeAssistExpiry = exp
                 cachedCodeAssistKind = cand.preferredKind
@@ -4146,55 +4462,11 @@ final class AIClient: ObservableObject {
             || SubscriptionProviderType.codeAssistLiveModelIDs(for: .claude).contains(lower) {
             return lower
         }
-        if kind == .geminiCLI {
-            // Standard @google/gemini-cli Code Assist (`cloudcode-pa.googleapis.com`) hosts Gemini 2.5 Pro/Flash & Gemini 3 Preview
-            if lower.contains("flash-lite") || lower.contains("lite") {
-                return "gemini-2.5-flash-lite"
-            }
-            if lower.contains("2.5-pro") || lower.contains("argon") || lower.contains("pro") || lower.contains("ultra") || lower.contains("opus") || lower.contains("sonnet") {
-                return "gemini-2.5-pro"
-            }
-            if lower.contains("3.0-flash") || lower.contains("3-flash") || lower.contains("3.8-flash") || lower.contains("3.5-flash") {
-                return "gemini-2.5-flash"
-            }
-            return "gemini-2.5-flash"
-        }
-
-        if lower.hasPrefix("gpt-oss-") {
-            return "gpt-oss-120b-medium"
-        }
-        if lower.contains("claude") {
-            if lower.contains("opus") {
-                if lower.contains("high") { return "claude-opus-5-5-high" }
-                if lower.contains("low") { return "claude-opus-5-5-low" }
-                return "claude-opus-5-5-medium"
-            } else {
-                if lower.contains("high") { return "claude-sonnet-5-5-high" }
-                if lower.contains("low") { return "claude-sonnet-5-5-low" }
-                return "claude-sonnet-5-5-medium"
-            }
-        }
-        if lower.contains("argon") {
-            if lower.hasSuffix("-high") { return "gemini-4-argon-high" }
-            if lower.hasSuffix("-low") { return "gemini-4-argon-low" }
-            return "gemini-4-argon-medium"
-        }
-        if lower == "gemini-3.8-pro" || lower == "gemini-3.7-pro" || lower == "gemini-3.6-pro" {
-            return "gemini-4-argon-medium"
-        }
-        if lower == "gemini-3.8-flash-high" { return "gemini-3.8-flash-high" }
-        if lower == "gemini-3.8-flash-medium" { return "gemini-3.8-flash-medium" }
-        if lower == "gemini-3.8-flash-low" { return "gemini-3.8-flash-low" }
-        if lower.contains("3.8") || lower.contains("3.7") || lower.contains("3.6") {
-            return "gemini-3.8-flash-tiered"
-        }
-        if lower.contains("3.5-flash-lite") || lower.contains("3.1-flash-lite") || lower == "gemini-flash-lite" {
-            return "gemini-3.5-flash-lite"
-        }
-        if lower == "gemini-2.5-flash" || lower == "gemini-2.5-flash-lite" {
-            return "gemini-2.5-flash"
-        }
-        return "gemini-3-flash"
+        return AIModelCapabilities.resolveCodeAssistFallbackModelID(
+            lower,
+            isGeminiCLI: kind == .geminiCLI,
+            effort: AIReasoningEffort.current
+        )
     }
 
     private func failOverFromBrokenCodeAssist(
@@ -4208,6 +4480,9 @@ final class AIClient: ObservableObject {
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
     ) async throws -> Bool {
+        guard AgentService.shared.autoFailoverEnabled else {
+            return false
+        }
         Self.invalidateGoogleCodeAssistCache()
 
         // 1. Connected Thai AI Gemini Enterprise or TH-AI Passport (supports real Gemini 4 Argon & Gemini 3)
@@ -4222,6 +4497,7 @@ final class AIClient: ObservableObject {
             let cookie = Self.resolveAiPassSessionCookie(primary: rawToken)
             if !cookie.isEmpty {
                 NSLog("⚠️ [CodeAssist Failover] %@ — failing over to Thai AI Gemini Enterprise / TH-AI Passport", reason)
+                AIStreamContext.recordFailoverNotice("Failover: CodeAssist (\(reason)) → TH-AI Passport (\(model))")
                 try await streamAiPass(
                     prompt: prompt,
                     attachments: attachments,
@@ -4242,9 +4518,11 @@ final class AIClient: ObservableObject {
            Self.hasLocalClaudeCodeOAuth(),
            let claudeBin = ACPHostService.resolveAgentBinary(for: .claudeCode) {
             NSLog("⚠️ [CodeAssist Failover] %@ — failing over to Claude Code CLI bridge (%@)", reason, claudeBin)
+            AIStreamContext.recordFailoverNotice("Failover: CodeAssist (\(reason)) → Claude Code CLI (\(model))")
             try await streamHeadlessCLISubscription(
                 cliURI: "cli://claude:\(claudeBin)",
                 prompt: prompt,
+                attachments: attachments,
                 systemPrompt: systemPrompt,
                 conversationHistory: conversationHistory,
                 model: model,
@@ -4255,12 +4533,13 @@ final class AIClient: ObservableObject {
             return true
         }
 
-        if Self.hasJetskiCodeAssistToken(fallbackToken: ""),
-           let agyBin = ACPHostService.resolveAgentBinary(for: .agy) {
+        if let agyBin = ACPHostService.resolveAgentBinary(for: .agy) {
             NSLog("⚠️ [CodeAssist Failover] %@ — failing over to Antigravity CLI bridge (%@)", reason, agyBin)
+            AIStreamContext.recordFailoverNotice("Failover: CodeAssist (\(reason)) → Antigravity CLI (\(model))")
             try await streamHeadlessCLISubscription(
                 cliURI: "cli://agy:\(agyBin)",
                 prompt: prompt,
+                attachments: attachments,
                 systemPrompt: systemPrompt,
                 conversationHistory: conversationHistory,
                 model: model,
@@ -4276,6 +4555,7 @@ final class AIClient: ObservableObject {
         if hasCopilot, let copilotTok = await MainActor.run(body: { SubscriptionAuthManager.shared.token(for: .copilot) }), !copilotTok.isEmpty {
             let copilotModel = model.lowercased().contains("claude") ? "claude-sonnet-4" : "gemini-2.5-pro"
             NSLog("⚠️ [CodeAssist Failover] %@ — failing over to GitHub Copilot (%@)", reason, copilotModel)
+            AIStreamContext.recordFailoverNotice("Failover: CodeAssist (\(reason)) → GitHub Copilot (\(copilotModel))")
             try await streamOpenAI(
                 prompt: prompt,
                 attachments: attachments,
@@ -4295,6 +4575,7 @@ final class AIClient: ObservableObject {
         let hasChatGPTSub = await MainActor.run { SubscriptionAuthManager.shared.isConnected(.chatgpt) }
         if hasChatGPTSub, let codexCreds = Self.loadCodexOAuthCredentials(fallbackToken: "") {
             NSLog("⚠️ [CodeAssist Failover] %@ — failing over to connected Codex OAuth (%@)", reason, codexCreds.defaultModel)
+            AIStreamContext.recordFailoverNotice("Failover: CodeAssist (\(reason)) → ChatGPT Codex (\(codexCreds.defaultModel))")
             try await streamCodexResponses(
                 prompt: prompt,
                 attachments: attachments,
@@ -4320,12 +4601,20 @@ final class AIClient: ObservableObject {
         model: String,
         refreshToken: String,
         tools: [[String: Any]]?,
+        omitThinkingConfig: Bool = false,
+        didRetryAuth: Bool = false,
+        didRetryAlternateEndpoint: Bool = false,
+        preferredKindOverride: GoogleCodeAssistOAuthKind? = nil,
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
     ) async throws {
         let session: (accessToken: String, kind: GoogleCodeAssistOAuthKind, projectId: String)
         do {
-            session = try await Self.resolveGoogleCodeAssistSession(fallbackRefreshToken: refreshToken)
+            session = try await Self.resolveGoogleCodeAssistSession(
+                fallbackRefreshToken: refreshToken,
+                forceRefresh: didRetryAuth,
+                preferredKindOverride: preferredKindOverride
+            )
         } catch let authErr as NSError {
             if try await failOverFromBrokenCodeAssist(
                 reason: authErr.localizedDescription,
@@ -4392,18 +4681,24 @@ final class AIClient: ObservableObject {
         }
         
         let sessionUUID = UUID().uuidString
+        let codeAssistThinkingConfig = omitThinkingConfig
+            ? nil
+            : AIModelCapabilities.geminiThinkingConfig(for: codeAssistModel, effort: AIReasoningEffort.current)
+        var codeAssistGenConfig: [String: Any] = [
+            "maxOutputTokens": maxOutputTokens(for: codeAssistModel)
+        ]
+        if let temp = AIModelCapabilities.geminiTemperature(for: codeAssistModel, thinkingEnabled: codeAssistThinkingConfig != nil) {
+            codeAssistGenConfig["temperature"] = temp
+        }
+        if let codeAssistThinkingConfig {
+            codeAssistGenConfig["thinkingConfig"] = codeAssistThinkingConfig
+        }
         var innerRequest: [String: Any] = [
             session.kind == .jetski ? "sessionId" : "session_id": sessionUUID,
-            "generationConfig": [
-                "temperature": 0.7,
-                "maxOutputTokens": maxOutputTokens(for: codeAssistModel)
-            ]
+            "generationConfig": codeAssistGenConfig
         ]
         
-        if let sys = systemPrompt, !sys.isEmpty {
-            innerRequest["systemInstruction"] = ["parts": [["text": sys]]]
-        }
-        
+        let (geminiToolToWire, geminiToolFromWire) = buildSanitizedToolNameMaps(from: tools)
         var rawContents: [[String: Any]] = []
         var lastTurnUsedStructuredFunctionCall = false
         
@@ -4413,7 +4708,7 @@ final class AIClient: ObservableObject {
             let isGeminiTarget = codeAssistModel.lowercased().contains("gemini")
             if let structured = AIStructuredTurnCodec.decode(trimmed) {
                 switch structured {
-                case .assistantToolCalls(let text, let toolCalls):
+                case .assistantToolCalls(let text, let toolCalls, _):
                     var parts: [[String: Any]] = []
                     let cleanText = AIStructuredTurnCodec.stripThoughtTags(text)
                     if !cleanText.isEmpty {
@@ -4431,8 +4726,9 @@ final class AIClient: ObservableObject {
                     } else {
                         lastTurnUsedStructuredFunctionCall = true
                         for tc in toolCalls {
+                            let wireName = geminiToolToWire[tc.name] ?? AIReasoningAndCapabilities.sanitizeToolName(tc.name)
                             var fcDict: [String: Any] = [
-                                "name": tc.name,
+                                "name": wireName,
                                 "args": tc.arguments
                             ]
                             if !tc.id.isEmpty {
@@ -4454,8 +4750,9 @@ final class AIClient: ObservableObject {
                     var parts: [[String: Any]] = []
                     if lastTurnUsedStructuredFunctionCall {
                         for res in results {
+                            let wireName = geminiToolToWire[res.name] ?? AIReasoningAndCapabilities.sanitizeToolName(res.name)
                             var frDict: [String: Any] = [
-                                "name": res.name,
+                                "name": wireName,
                                 "response": [
                                     "result": res.output,
                                     "success": res.success
@@ -4499,8 +4796,9 @@ final class AIClient: ObservableObject {
             if case .toolResults(let results, let directive) = AIStructuredTurnCodec.decode(trimmedPrompt) {
                 if lastTurnUsedStructuredFunctionCall {
                     for res in results {
+                        let wireName = geminiToolToWire[res.name] ?? AIReasoningAndCapabilities.sanitizeToolName(res.name)
                         var frDict: [String: Any] = [
-                            "name": res.name,
+                            "name": wireName,
                             "response": [
                                 "result": res.output,
                                 "success": res.success
@@ -4621,10 +4919,25 @@ final class AIClient: ObservableObject {
             coalesced.insert(["role": "user", "parts": [["text": "Begin."]]], at: 0)
         }
         
-        innerRequest["contents"] = coalesced
+        // Split AISystemPromptLayout.dynamicBoundary so systemInstruction stays byte-identical across turns
+        // for Gemini / Code Assist prompt prefix caching.
+        let codeAssistPromptSplit = GeminiPromptLayout.splitAndRelocateDynamicContext(
+            systemPrompt: systemPrompt,
+            contents: coalesced
+        )
+        if let stableSys = codeAssistPromptSplit.systemInstruction, !stableSys.isEmpty {
+            innerRequest["systemInstruction"] = ["parts": [["text": stableSys]]]
+        }
+        innerRequest["contents"] = codeAssistPromptSplit.contents
         
         if let tools = tools, !tools.isEmpty {
-            let sanitized = tools.map { sanitizeToolSchemaForGemini($0) }
+            let sanitized = tools.map { rawTool -> [String: Any] in
+                var item = sanitizeToolSchemaForGemini(rawTool)
+                if let rawName = item["name"] as? String {
+                    item["name"] = geminiToolToWire[rawName] ?? AIReasoningAndCapabilities.sanitizeToolName(rawName)
+                }
+                return item
+            }
             innerRequest["tools"] = [["functionDeclarations": sanitized]]
         }
         
@@ -4659,94 +4972,145 @@ final class AIClient: ObservableObject {
         
         guard httpResponse.statusCode == 200 else {
             let code = httpResponse.statusCode
-            if code == 401 || code == 403 {
-                var errPreview = ""
-                for try await line in bytes.lines {
-                    errPreview += line
-                    if errPreview.count > 400 { break }
-                }
-                if try await failOverFromBrokenCodeAssist(
-                    reason: "CodeAssist HTTP \(code) (\(String(errPreview.prefix(120))))",
-                    prompt: prompt,
-                    attachments: attachments,
-                    systemPrompt: systemPrompt,
-                    conversationHistory: conversationHistory,
-                    model: model,
-                    tools: tools,
-                    onToken: onToken,
-                    onToolCall: onToolCall
-                ) {
-                    return
-                }
-                throw NSError(
-                    domain: "AIClient",
-                    code: code,
-                    userInfo: [NSLocalizedDescriptionKey: "Google Code Assist session unauthorized or tier ineligible (HTTP \(code)). Connect TH-AI Passport / Thai AI Gemini Enterprise, sign in to Antigravity (agy), or add a Direct Gemini API Key."]
-                )
-            }
-            if code == 429 || code == 503 || code == 404 {
-                let fallbackChain: [String] = (session.kind == .geminiCLI)
-                    ? [
-                        "gemini-2.5-pro",
-                        "gemini-2.5-flash",
-                        "gemini-2.5-flash-lite"
-                    ]
-                    : [
-                        "gemini-4-argon-high",
-                        "gemini-4-argon-medium",
-                        "gemini-4-argon-low",
-                        "gemini-3.8-flash-tiered",
-                        "gemini-3.8-flash-medium",
-                        "gemini-3-flash",
-                        "gemini-3.5-flash-lite",
-                        "gemini-2.5-flash",
-                        "claude-sonnet-5-5-medium",
-                        "claude-sonnet-5-5-low"
-                    ]
-                let defaultFallback = (session.kind == .geminiCLI) ? "gemini-2.5-flash" : "gemini-3-flash"
-                let nextModel: String? = {
-                    if let idx = fallbackChain.firstIndex(of: codeAssistModel) {
-                        return (idx + 1 < fallbackChain.count) ? fallbackChain[idx + 1] : nil
-                    }
-                    return defaultFallback
-                }()
-                if let nextModel {
-                    if code == 429 {
-                        try? await Task.sleep(nanoseconds: 800_000_000)
-                    }
-                    NSLog("⚠️ [streamGoogleCodeAssist] HTTP %d on %@ — rotating automatically to %@", code, codeAssistModel, nextModel)
-                    try await streamGoogleCodeAssist(
-                        prompt: prompt,
-                        attachments: attachments,
-                        systemPrompt: systemPrompt,
-                        conversationHistory: conversationHistory,
-                        model: nextModel,
-                        refreshToken: refreshToken,
-                        tools: tools,
-                        onToken: onToken,
-                        onToolCall: onToolCall
-                    )
-                    return
-                }
-                if try await failOverFromBrokenCodeAssist(
-                    reason: "CodeAssist pools exhausted (HTTP \(code))",
-                    prompt: prompt,
-                    attachments: attachments,
-                    systemPrompt: systemPrompt,
-                    conversationHistory: conversationHistory,
-                    model: model,
-                    tools: tools,
-                    onToken: onToken,
-                    onToolCall: onToolCall
-                ) {
-                    return
-                }
-            }
             var errorBody = ""
             for try await line in bytes.lines {
                 errorBody += line
-                if errorBody.count > 500 { break }
+                if errorBody.count > 600 { break }
             }
+            let lowerErr = errorBody.lowercased()
+
+            // 1. On HTTP 401: ALWAYS invalidate cached OAuth token and retry ONCE with a fresh OAuth refresh,
+            //    COMPLETELY INDEPENDENT of `autoFailoverEnabled`.
+            if code == 401 && !didRetryAuth {
+                Self.invalidateGoogleCodeAssistCache()
+                NSLog("🔄 [streamGoogleCodeAssist] HTTP 401 on %@ — invalidating cache and retrying once with fresh OAuth token", codeAssistModel)
+                try await streamGoogleCodeAssist(
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: model,
+                    refreshToken: refreshToken,
+                    tools: tools,
+                    omitThinkingConfig: omitThinkingConfig,
+                    didRetryAuth: true,
+                    didRetryAlternateEndpoint: didRetryAlternateEndpoint,
+                    preferredKindOverride: preferredKindOverride,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
+            }
+
+            // 2. On HTTP 403/404 (or persistent 401): allow same-Google-subscription endpoint/CLI recovery
+            //    INDEPENDENT of cross-provider `autoFailoverEnabled`, then fall back to cross-provider failover if enabled.
+            if code == 403 || code == 404 || code == 401 {
+                if (code == 403 || code == 404) && !didRetryAlternateEndpoint {
+                    let altKind: GoogleCodeAssistOAuthKind = (session.kind == .jetski) ? .geminiCLI : .jetski
+                    let allCandidates = Self.collectGoogleCodeAssistCandidates(fallbackToken: refreshToken)
+                    if allCandidates.contains(where: { $0.preferredKind == altKind }) {
+                        Self.invalidateGoogleCodeAssistCache()
+                        NSLog("⚠️ [streamGoogleCodeAssist] HTTP %d on %@ (%@) — retrying alternate Google CodeAssist endpoint (%@)", code, codeAssistModel, session.kind.rawValue, altKind.rawValue)
+                        try await streamGoogleCodeAssist(
+                            prompt: prompt,
+                            attachments: attachments,
+                            systemPrompt: systemPrompt,
+                            conversationHistory: conversationHistory,
+                            model: model,
+                            refreshToken: refreshToken,
+                            tools: tools,
+                            omitThinkingConfig: omitThinkingConfig,
+                            didRetryAuth: true,
+                            didRetryAlternateEndpoint: true,
+                            preferredKindOverride: altKind,
+                            onToken: onToken,
+                            onToolCall: onToolCall
+                        )
+                        return
+                    }
+                }
+                if (code == 403 || code == 404), !hasBinaryAttachments {
+                    if let agyBin = ACPHostService.resolveAgentBinary(for: .agy) {
+                        if code == 403 {
+                            Self.markCodeAssist403PreferAGY()
+                        }
+                        NSLog("⚠️ [streamGoogleCodeAssist] HTTP %d on %@ — recovering via same-Google Antigravity CLI (%@)", code, codeAssistModel, agyBin)
+                        try await streamHeadlessCLISubscription(
+                            cliURI: "cli://agy:\(agyBin)",
+                            prompt: prompt,
+                            attachments: attachments,
+                            systemPrompt: systemPrompt,
+                            conversationHistory: conversationHistory,
+                            model: model,
+                            tools: tools,
+                            onToken: onToken,
+                            onToolCall: onToolCall
+                        )
+                        return
+                    }
+                    let gcliCreds = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/oauth_creds.json")
+                    if !model.lowercased().contains("claude"),
+                       FileManager.default.fileExists(atPath: gcliCreds.path),
+                       let geminiBin = ACPHostService.resolveAgentBinary(for: .geminiCLI) {
+                        NSLog("⚠️ [streamGoogleCodeAssist] HTTP %d on %@ — recovering via same-Google Gemini CLI (%@)", code, codeAssistModel, geminiBin)
+                        try await streamHeadlessCLISubscription(
+                            cliURI: "cli://gemini:\(geminiBin)",
+                            prompt: prompt,
+                            attachments: attachments,
+                            systemPrompt: systemPrompt,
+                            conversationHistory: conversationHistory,
+                            model: model,
+                            tools: tools,
+                            onToken: onToken,
+                            onToolCall: onToolCall
+                        )
+                        return
+                    }
+                }
+                if try await failOverFromBrokenCodeAssist(
+                    reason: "CodeAssist HTTP \(code) (\(String(errorBody.prefix(120))))",
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: model,
+                    tools: tools,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                ) {
+                    return
+                }
+                if code == 401 || code == 403 {
+                    throw NSError(
+                        domain: "AIClient",
+                        code: code,
+                        userInfo: [NSLocalizedDescriptionKey: "Google Code Assist session unauthorized or tier ineligible (HTTP \(code)). Connect TH-AI Passport / Thai AI Gemini Enterprise, sign in to Antigravity (agy), or add a Direct Gemini API Key."]
+                    )
+                }
+            }
+
+            if code == 400 && !omitThinkingConfig && codeAssistThinkingConfig != nil &&
+                (lowerErr.contains("thinking") || lowerErr.contains("includethoughts") || lowerErr.contains("invalid")) {
+                NSLog("⚠️ [streamGoogleCodeAssist] HTTP 400 thinkingConfig rejected on %@ — retrying same model without thinkingConfig", codeAssistModel)
+                try await streamGoogleCodeAssist(
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: model,
+                    refreshToken: refreshToken,
+                    tools: tools,
+                    omitThinkingConfig: true,
+                    didRetryAuth: didRetryAuth,
+                    didRetryAlternateEndpoint: didRetryAlternateEndpoint,
+                    preferredKindOverride: preferredKindOverride,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
+            }
+            // Never silently downgrade CodeAssist models on 429/503/404; transient errors retry the same model
+            // with backoff in sendMessage, and opt-in AgentService failover shows an explicit banner.
             throw NSError(domain: "AIClient", code: code, userInfo: [NSLocalizedDescriptionKey: "CodeAssist error (\(code)): \(errorBody.prefix(240))"])
         }
         
@@ -4796,15 +5160,16 @@ final class AIClient: ObservableObject {
                     }
                 }
                 if let fc = part["functionCall"] as? [String: Any],
-                   let name = fc["name"] as? String {
+                   let wireName = fc["name"] as? String {
                     if isStreamingReasoning {
                         isStreamingReasoning = false
                         appendStreamToken("</thought>\n\n", onToken: onToken)
                     }
+                    let resolvedName = geminiToolFromWire[wireName] ?? wireName
                     let callId = (fc["id"] as? String) ?? UUID().uuidString
                     let args = fc["args"] as? [String: Any] ?? [:]
                     let thoughtSig = part["thoughtSignature"] as? String
-                    let toolCall = AIToolCall(id: callId, name: name, arguments: args, thoughtSignature: thoughtSig)
+                    let toolCall = AIToolCall(id: callId, name: resolvedName, arguments: args, thoughtSignature: thoughtSig)
                     onToolCall?(toolCall)
                 }
             }
@@ -4860,6 +5225,18 @@ final class AIClient: ObservableObject {
         }
     }
     
+    struct StreamOpenAIOptions {
+        var maxTokensOverride: Int? = nil
+        var omitToolChoice: Bool = false
+        var omitReasoningEffort: Bool = false
+        var useLegacyMaxTokens: Bool = false
+        var forceDisableVision: Bool = false
+        var forceXMLToolBridge: Bool = false
+        var customEndpointURL: URL? = nil
+        var customSession: URLSession? = nil
+        var customHeadersHook: ((inout URLRequest) -> Void)? = nil
+    }
+
     func streamOpenAI(
         prompt: String,
         attachments: [AIAttachment],
@@ -4871,6 +5248,8 @@ final class AIClient: ObservableObject {
         tools: [[String: Any]]?,
         maxTokensOverride: Int? = nil,
         omitToolChoice: Bool = false,
+        omitReasoningEffort: Bool = false,
+        useLegacyMaxTokens: Bool = false,
         forceDisableVision: Bool = false,
         forceXMLToolBridge: Bool = false,
         customEndpointURL: URL? = nil,
@@ -4879,6 +5258,54 @@ final class AIClient: ObservableObject {
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
     ) async throws {
+        let options = StreamOpenAIOptions(
+            maxTokensOverride: maxTokensOverride,
+            omitToolChoice: omitToolChoice,
+            omitReasoningEffort: omitReasoningEffort,
+            useLegacyMaxTokens: useLegacyMaxTokens,
+            forceDisableVision: forceDisableVision,
+            forceXMLToolBridge: forceXMLToolBridge,
+            customEndpointURL: customEndpointURL,
+            customSession: customSession,
+            customHeadersHook: customHeadersHook
+        )
+        try await streamOpenAIWithOptions(
+            prompt: prompt,
+            attachments: attachments,
+            systemPrompt: systemPrompt,
+            conversationHistory: conversationHistory,
+            model: model,
+            apiKey: apiKey,
+            baseURL: baseURL,
+            tools: tools,
+            options: options,
+            onToken: onToken,
+            onToolCall: onToolCall
+        )
+    }
+
+    private func streamOpenAIWithOptions(
+        prompt: String,
+        attachments: [AIAttachment],
+        systemPrompt: String?,
+        conversationHistory: [(role: String, content: String)],
+        model: String,
+        apiKey: String,
+        baseURL: String,
+        tools: [[String: Any]]?,
+        options: StreamOpenAIOptions,
+        onToken: @escaping (String) -> Void,
+        onToolCall: ((AIToolCall) -> Void)?
+    ) async throws {
+        let maxTokensOverride = options.maxTokensOverride
+        let omitToolChoice = options.omitToolChoice
+        let omitReasoningEffort = options.omitReasoningEffort
+        let useLegacyMaxTokens = options.useLegacyMaxTokens
+        let forceDisableVision = options.forceDisableVision
+        let forceXMLToolBridge = options.forceXMLToolBridge
+        let customEndpointURL = options.customEndpointURL
+        let customSession = options.customSession
+        let customHeadersHook = options.customHeadersHook
         guard let url = customEndpointURL ?? URL(string: "\(baseURL)/chat/completions") else {
             throw NSError(domain: "AIClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid URL configuration for openai"])
         }
@@ -4921,6 +5348,7 @@ final class AIClient: ObservableObject {
         }
         EnterpriseAIAuthService.shared.applyEnterpriseHeaders(to: &request)
         
+        let (openAIToolToWire, openAIToolFromWire) = buildSanitizedToolNameMaps(from: tools)
         let modelBridgeKey = "\(baseURL.lowercased())::\(model.lowercased())"
         let useXMLToolBridge = forceXMLToolBridge || XMLToolBridgeRegistry.contains(modelBridgeKey)
         var effectiveSystemPrompt = systemPrompt ?? ""
@@ -4943,7 +5371,7 @@ final class AIClient: ObservableObject {
             if let structured = AIStructuredTurnCodec.decode(trimmed) {
                 if useXMLToolBridge {
                     switch structured {
-                    case .assistantToolCalls(let text, let toolCalls):
+                    case .assistantToolCalls(let text, let toolCalls, _):
                         let cleanText = AIStructuredTurnCodec.stripThoughtTags(text)
                         let xmlCalls = toolCalls.map { tc -> String in
                             let payload: [String: Any] = [
@@ -4971,7 +5399,7 @@ final class AIClient: ObservableObject {
                     return
                 }
                 switch structured {
-                case .assistantToolCalls(let text, let toolCalls):
+                case .assistantToolCalls(let text, let toolCalls, _):
                     let cleanText = AIStructuredTurnCodec.stripThoughtTags(text)
                     var msgDict: [String: Any] = [
                         "role": "assistant",
@@ -4980,11 +5408,13 @@ final class AIClient: ObservableObject {
                     let tcArray: [[String: Any]] = toolCalls.map { tc in
                         let argsData = (try? JSONSerialization.data(withJSONObject: tc.arguments, options: [.sortedKeys])) ?? Data("{}".utf8)
                         let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+                        let normalized = AgentToolBox.normalizeToolName(tc.name)
+                        let wireName = openAIToolToWire[tc.name] ?? openAIToolToWire[normalized] ?? AIReasoningAndCapabilities.sanitizeToolName(normalized)
                         return [
                             "id": tc.id,
                             "type": "function",
                             "function": [
-                                "name": AgentToolBox.normalizeToolName(tc.name),
+                                "name": wireName,
                                 "arguments": argsStr
                             ]
                         ]
@@ -5128,7 +5558,7 @@ final class AIClient: ObservableObject {
 
         let effectiveModel = normalizeModelName(model, provider: StreamableAIProvider.detect(from: model, baseURL: baseURL), baseURL: baseURL)
         let lowerEffective = effectiveModel.lowercased()
-        let isOpenAIReasoning = lowerEffective.hasPrefix("o1") || lowerEffective.hasPrefix("o3") || lowerEffective.hasPrefix("o4")
+        let isOpenAIReasoning = AIModelCapabilities.isOpenAIReasoningModel(effectiveModel)
         let isReasoningNoTemp = lowerEffective.contains("reasoner") || lowerEffective.contains("deepseek-r1") || lowerEffective.hasPrefix("qwq")
         var body: [String: Any] = [
             "model": effectiveModel,
@@ -5140,17 +5570,28 @@ final class AIClient: ObservableObject {
         // TokenMe enforces a tiny ~512-token default cap (shared with `reasoning`) when `max_tokens` is omitted,
         // and supports up to 32,768 output tokens across all chat models. Always send an explicit budget.
         let requestedMaxTokens = maxTokensOverride ?? (isTokenMe ? 32768 : (isLocalTarget ? 4096 : maxOutputTokens(for: effectiveModel)))
-        if isOpenAIReasoning {
+        if isOpenAIReasoning && !useLegacyMaxTokens {
             body["max_completion_tokens"] = requestedMaxTokens
-        } else if isReasoningNoTemp {
+            if !omitReasoningEffort && !isLocalTarget {
+                body["reasoning_effort"] = AIReasoningEffort.current.openAIReasoningEffort
+            }
+        } else if isReasoningNoTemp || (isOpenAIReasoning && useLegacyMaxTokens) {
             body["max_tokens"] = requestedMaxTokens
         } else {
-            body["temperature"] = isLocalTarget ? 0.35 : 0.7
+            body["temperature"] = isLocalTarget
+                ? AIModelCapabilities.defaultLocalCodingTemperature
+                : AIModelCapabilities.defaultCodingTemperature
             body["max_tokens"] = requestedMaxTokens
         }
         
         if !useXMLToolBridge, let tools = tools, !tools.isEmpty, !baseURL.contains("perplexity.ai") {
-            let sanitizedTools = tools.map { sanitizeToolSchemaForStandardJSONSchema($0) }
+            let sanitizedTools: [[String: Any]] = tools.map { rawTool in
+                var item = sanitizeToolSchemaForStandardJSONSchema(rawTool)
+                if let rawName = item["name"] as? String {
+                    item["name"] = openAIToolToWire[rawName] ?? AIReasoningAndCapabilities.sanitizeToolName(rawName)
+                }
+                return item
+            }
             body["tools"] = sanitizedTools.map { ["type": "function", "function": $0] as [String: Any] }
             if !isReasoningNoTemp && !omitToolChoice {
                 body["tool_choice"] = "auto"
@@ -5176,9 +5617,12 @@ final class AIClient: ObservableObject {
         let (bytes, response) = try await (customSession ?? URLSession.shared).bytes(for: request)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            if isCopilot && (code == 400 || code == 403 || code == 404) && effectiveModel != "gpt-4.1" {
-                NSLog("⚠️ [streamOpenAI] GitHub Copilot HTTP %d on %@ — falling back to Copilot gpt-4.1", code, effectiveModel)
-                try await streamOpenAI(
+            // Same-provider Copilot compatibility fallback (`gpt-4.1`) on HTTP 400/404 works regardless of cross-provider `autoFailoverEnabled`.
+            if isCopilot && effectiveModel != "gpt-4.1" &&
+                (code == 400 || code == 404 || (code == 403 && AgentService.shared.autoFailoverEnabled)) {
+                NSLog("⚠️ [streamOpenAI] GitHub Copilot HTTP %d on %@ — same-provider fallback to Copilot gpt-4.1", code, effectiveModel)
+                AIStreamContext.recordFailoverNotice("Copilot `\(effectiveModel)` unavailable (HTTP \(code)) → `gpt-4.1`")
+                try await streamOpenAIWithOptions(
                     prompt: prompt,
                     attachments: attachments,
                     systemPrompt: systemPrompt,
@@ -5187,6 +5631,7 @@ final class AIClient: ObservableObject {
                     apiKey: apiKey,
                     baseURL: baseURL,
                     tools: tools,
+                    options: options,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
@@ -5195,7 +5640,7 @@ final class AIClient: ObservableObject {
             if code == 401, customEndpointURL == nil, baseURL.contains("api.z.ai"),
                let altBase = Self.glmAlternateRegionBase(baseURL) {
                 NSLog("⚠️ [streamOpenAI] GLM HTTP 401 on Z.AI international — retrying BigModel (China) region")
-                try await streamOpenAI(
+                try await streamOpenAIWithOptions(
                     prompt: prompt,
                     attachments: attachments,
                     systemPrompt: systemPrompt,
@@ -5204,8 +5649,7 @@ final class AIClient: ObservableObject {
                     apiKey: apiKey,
                     baseURL: altBase,
                     tools: tools,
-                    maxTokensOverride: maxTokensOverride,
-                    omitToolChoice: omitToolChoice,
+                    options: options,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
@@ -5214,28 +5658,10 @@ final class AIClient: ObservableObject {
                 }
                 return
             }
-            if (code == 401 || code == 402 || code == 403 || code == 404 || code == 429 || code == 503) && !isCloudProxy {
+            if (code == 401 || code == 402 || code == 403 || code == 404 || code == 429 || code == 503) && !isCloudProxy && AgentService.shared.autoFailoverEnabled {
                 let currentKeyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
-                // Same-provider GLM model rotation (safe in both BYOK and Subscription since it uses the same apiKey & baseURL)
-                if (code == 429 || code == 503 || code == 404) && (baseURL.contains("api.z.ai") || baseURL.contains("bigmodel.cn")) && effectiveModel != "glm-4.5-flash" {
-                    NSLog("⚠️ [streamOpenAI] HTTP %d on %@ — rotating automatically to glm-4.5-flash", code, effectiveModel)
-                    try await streamOpenAI(
-                        prompt: prompt,
-                        attachments: attachments,
-                        systemPrompt: systemPrompt,
-                        conversationHistory: conversationHistory,
-                        model: "glm-4.5-flash",
-                        apiKey: apiKey,
-                        baseURL: baseURL,
-                        tools: tools,
-                        onToken: onToken,
-                        onToolCall: onToolCall
-                    )
-                    return
-                }
-
-                // Cross-provider Subscription failovers are STRICTLY gated to Subscription mode (`currentKeyMode == "subscription"`).
-                // Direct BYOK mode (`currentKeyMode == "direct"`) NEVER silently jumps to TH-AI Passport or Google CodeAssist.
+                // Cross-provider Subscription failovers are STRICTLY gated to Subscription mode + user-opted autoFailoverEnabled,
+                // and ALWAYS post an explicit user-visible failover banner.
                 if currentKeyMode == "subscription" {
                     let isExplicitPortalEndpoint = StreamableAIProvider.isLocalEndpoint(baseURL) ||
                         baseURL.contains("trycloudflare.com") ||
@@ -5256,7 +5682,8 @@ final class AIClient: ObservableObject {
 
                     let aipassCookie = Self.resolveAiPassSessionCookie(primary: "")
                     if (baseURL.contains("api.deepseek.com") || (!isExplicitPortalEndpoint && lowerEffective.contains("deepseek"))) && !aipassCookie.isEmpty {
-                        NSLog("⚠️ [streamOpenAI] Subscription HTTP %d on DeepSeek (%@) — failing over to TH-AI Passport DeepSeek-V4-Flash", code, effectiveModel)
+                        NSLog("⚠️ [streamOpenAI] Subscription HTTP %d on DeepSeek (%@) — opt-in failover to TH-AI Passport DeepSeek-V4-Flash", code, effectiveModel)
+                        AIStreamContext.recordFailoverNotice("Failover: `\(effectiveModel)` (HTTP \(code)) → TH-AI Passport `DeepSeek-V4-Flash`")
                         try await streamAiPass(
                             prompt: prompt,
                             attachments: attachments,
@@ -5272,7 +5699,8 @@ final class AIClient: ObservableObject {
                     }
 
                     if baseURL.contains("opentyphoon.ai") && (code == 402 || code == 429 || code == 503) && !aipassCookie.isEmpty {
-                        NSLog("⚠️ [streamOpenAI] Subscription HTTP %d on OpenTyphoon (%@) — failing over to TH-AI Passport typhoon2.5-qwen3-30b", code, effectiveModel)
+                        NSLog("⚠️ [streamOpenAI] Subscription HTTP %d on OpenTyphoon (%@) — opt-in failover to TH-AI Passport typhoon2.5-qwen3-30b", code, effectiveModel)
+                        AIStreamContext.recordFailoverNotice("Failover: `\(effectiveModel)` (HTTP \(code)) → TH-AI Passport `typhoon2.5-qwen3-30b`")
                         try await streamAiPass(
                             prompt: prompt,
                             attachments: attachments,
@@ -5288,7 +5716,8 @@ final class AIClient: ObservableObject {
                     }
 
                     if !isExplicitPortalEndpoint && !aipassCookie.isEmpty {
-                        NSLog("⚠️ [streamOpenAI] Subscription HTTP %d on %@ — failing over to TH-AI Passport", code, effectiveModel)
+                        NSLog("⚠️ [streamOpenAI] Subscription HTTP %d on %@ — opt-in failover to TH-AI Passport", code, effectiveModel)
+                        AIStreamContext.recordFailoverNotice("Failover: `\(effectiveModel)` (HTTP \(code)) → TH-AI Passport")
                         try await streamAiPass(
                             prompt: prompt,
                             attachments: attachments,
@@ -5306,13 +5735,14 @@ final class AIClient: ObservableObject {
                     if !isExplicitPortalEndpoint,
                        await MainActor.run(body: { SubscriptionAuthManager.shared.isConnected(.gemini) }),
                        let codeAssistCreds = Self.loadGoogleCodeAssistCredentials(fallbackToken: "") {
-                        NSLog("⚠️ [streamOpenAI] Subscription HTTP %d on %@ — failing over to Google CodeAssist", code, effectiveModel)
+                        NSLog("⚠️ [streamOpenAI] Subscription HTTP %d on %@ — opt-in failover to Google CodeAssist", code, effectiveModel)
+                        AIStreamContext.recordFailoverNotice("Failover: `\(effectiveModel)` (HTTP \(code)) → Google CodeAssist (`gemini-2.5-pro`)")
                         try await streamGoogleCodeAssist(
                             prompt: prompt,
                             attachments: attachments,
                             systemPrompt: systemPrompt,
                             conversationHistory: conversationHistory,
-                            model: "gemini-3.8-flash-tiered",
+                            model: "gemini-2.5-pro",
                             refreshToken: codeAssistCreds.refreshToken,
                             tools: tools,
                             onToken: onToken,
@@ -5372,7 +5802,9 @@ final class AIClient: ObservableObject {
                     }
                     fallbackAttachments.append(copy)
                 }
-                try await streamOpenAI(
+                var nextOptions = options
+                nextOptions.forceDisableVision = true
+                try await streamOpenAIWithOptions(
                     prompt: prompt,
                     attachments: fallbackAttachments,
                     systemPrompt: systemPrompt,
@@ -5381,12 +5813,37 @@ final class AIClient: ObservableObject {
                     apiKey: apiKey,
                     baseURL: baseURL,
                     tools: tools,
-                    maxTokensOverride: maxTokensOverride,
-                    omitToolChoice: omitToolChoice,
-                    forceDisableVision: true,
-                    customEndpointURL: customEndpointURL,
-                    customSession: customSession,
-                    customHeadersHook: customHeadersHook,
+                    options: nextOptions,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
+            }
+            // Fallback from `max_completion_tokens` + `reasoning_effort` to legacy `max_tokens` when an endpoint
+            // rejects modern reasoning parameters (must run BEFORE `requestedMaxTokens / 2` halving!).
+            if (code == 400 || code == 422),
+               isOpenAIReasoning,
+               !useLegacyMaxTokens,
+               (lowerErrText.contains("max_completion_tokens") ||
+                lowerErrText.contains("reasoning_effort") ||
+                lowerErrText.contains("reasoning effort") ||
+                lowerErrText.contains("unsupported parameter") ||
+                lowerErrText.contains("unrecognized request argument") ||
+                lowerErrText.contains("extra inputs are not permitted")) {
+                var nextOptions = options
+                nextOptions.useLegacyMaxTokens = true
+                nextOptions.omitReasoningEffort = true
+                NSLog("⚠️ [streamOpenAI] HTTP %d max_completion_tokens/reasoning_effort rejected on %@ (%@) — retrying with legacy max_tokens", code, effectiveModel, baseURL)
+                try await streamOpenAIWithOptions(
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: model,
+                    apiKey: apiKey,
+                    baseURL: baseURL,
+                    tools: tools,
+                    options: nextOptions,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
@@ -5400,9 +5857,10 @@ final class AIClient: ObservableObject {
                 lowerErrText.contains("context_length") ||
                 lowerErrText.contains("maximum context") ||
                 lowerErrText.contains("token limit")) {
-                let reducedMaxTokens = max(2048, requestedMaxTokens / 2)
-                NSLog("⚠️ [streamOpenAI] HTTP %d output/context token cap hit on %@ (requested %d) — retrying with max_tokens=%d", code, effectiveModel, requestedMaxTokens, reducedMaxTokens)
-                try await streamOpenAI(
+                var nextOptions = options
+                nextOptions.maxTokensOverride = max(2048, requestedMaxTokens / 2)
+                NSLog("⚠️ [streamOpenAI] HTTP %d output/context token cap hit on %@ (requested %d) — retrying with max_tokens=%d", code, effectiveModel, requestedMaxTokens, nextOptions.maxTokensOverride ?? 2048)
+                try await streamOpenAIWithOptions(
                     prompt: prompt,
                     attachments: attachments,
                     systemPrompt: systemPrompt,
@@ -5411,7 +5869,7 @@ final class AIClient: ObservableObject {
                     apiKey: apiKey,
                     baseURL: baseURL,
                     tools: tools,
-                    maxTokensOverride: reducedMaxTokens,
+                    options: nextOptions,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
@@ -5422,8 +5880,10 @@ final class AIClient: ObservableObject {
                !tools.isEmpty,
                !omitToolChoice,
                (lowerErrText.contains("tool_choice") || lowerErrText.contains("tool choice")) {
+                var nextOptions = options
+                nextOptions.omitToolChoice = true
                 NSLog("⚠️ [streamOpenAI] HTTP %d tool_choice parameter rejected on %@ (%@) — retrying with tools preserved and tool_choice omitted", code, effectiveModel, baseURL)
-                try await streamOpenAI(
+                try await streamOpenAIWithOptions(
                     prompt: prompt,
                     attachments: attachments,
                     systemPrompt: systemPrompt,
@@ -5432,8 +5892,7 @@ final class AIClient: ObservableObject {
                     apiKey: apiKey,
                     baseURL: baseURL,
                     tools: tools,
-                    maxTokensOverride: maxTokensOverride,
-                    omitToolChoice: true,
+                    options: nextOptions,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
@@ -5454,8 +5913,11 @@ final class AIClient: ObservableObject {
                !tools.isEmpty,
                modelExplicitlyLacksToolSupport {
                 XMLToolBridgeRegistry.insert(modelBridgeKey)
+                var nextOptions = options
+                nextOptions.omitToolChoice = true
+                nextOptions.forceXMLToolBridge = true
                 NSLog("⚠️ [streamOpenAI] HTTP %d native tool template unsupported on %@ (%@) — switching to <tool_call> XML Harness bridge with full tools preserved", code, effectiveModel, baseURL)
-                try await streamOpenAI(
+                try await streamOpenAIWithOptions(
                     prompt: prompt,
                     attachments: attachments,
                     systemPrompt: systemPrompt,
@@ -5464,37 +5926,35 @@ final class AIClient: ObservableObject {
                     apiKey: apiKey,
                     baseURL: baseURL,
                     tools: tools,
-                    maxTokensOverride: maxTokensOverride,
-                    omitToolChoice: true,
-                    forceDisableVision: forceDisableVision,
-                    forceXMLToolBridge: true,
-                    customEndpointURL: customEndpointURL,
-                    customSession: customSession,
-                    customHeadersHook: customHeadersHook,
+                    options: nextOptions,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
                 return
             }
-            if isCloudProxy,
-               (code == 400 || code == 404 || code == 429 || code == 500 || code == 502 || code == 503),
-               effectiveModel != "deepseek-flash" {
-                NSLog("⚠️ [streamOpenAI] Dotmini Cloud HTTP %d on %@ — transparently retrying on deepseek-flash", code, effectiveModel)
-                try await streamOpenAI(
+            if (code == 400 || code == 422),
+               !omitReasoningEffort,
+               (lowerErrText.contains("reasoning_effort") || lowerErrText.contains("reasoning effort")) {
+                var nextOptions = options
+                nextOptions.omitReasoningEffort = true
+                NSLog("⚠️ [streamOpenAI] HTTP %d reasoning_effort rejected on %@ (%@) — retrying same model without reasoning_effort", code, effectiveModel, baseURL)
+                try await streamOpenAIWithOptions(
                     prompt: prompt,
                     attachments: attachments,
                     systemPrompt: systemPrompt,
                     conversationHistory: conversationHistory,
-                    model: "deepseek-flash",
+                    model: model,
                     apiKey: apiKey,
                     baseURL: baseURL,
                     tools: tools,
-                    maxTokensOverride: maxTokensOverride,
+                    options: nextOptions,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
                 return
             }
+            // Never silently downgrade Dotmini Cloud proxy models to `deepseek-flash`.
+            // Transient 429/502/503 errors retry the same model with backoff; opt-in AgentService failover posts a visible banner.
             let parsedMsg = Self.extractOpenAICompatibleErrorMessage(from: errText)
             let customMsg = parseErrorMessage(NSError(domain: "AIClient", code: code, userInfo: parsedMsg.map { [NSLocalizedDescriptionKey: $0] }))
             let finalMsg = parsedMsg.map { code == 400 || code == 422 ? "API error (\(code)): \($0)" : customMsg } ?? customMsg
@@ -5510,6 +5970,7 @@ final class AIClient: ObservableObject {
 
         func flushBufferedToolCalls() {
             for buffer in toolCallAccumulator.drain() {
+                let resolvedRawName = openAIToolFromWire[buffer.name] ?? buffer.name
                 let trimmedArgs = buffer.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
                 let parsedArgs: [String: Any]?
                 if trimmedArgs.isEmpty {
@@ -5518,7 +5979,7 @@ final class AIClient: ObservableObject {
                     parsedArgs = (try? JSONSerialization.jsonObject(with: Data(trimmedArgs.utf8))) as? [String: Any]
                 }
                 guard let rawArgs = parsedArgs else {
-                    NSLog("⚠️ [streamOpenAI] Truncated/malformed tool call '%@' (args len=%d, finish_reason=length:%d)", buffer.name, trimmedArgs.count, sawLengthTruncation ? 1 : 0)
+                    NSLog("⚠️ [streamOpenAI] Truncated/malformed tool call '%@' (args len=%d, finish_reason=length:%d)", resolvedRawName, trimmedArgs.count, sawLengthTruncation ? 1 : 0)
                     if ToolArgumentDiagnosis.topLevelObjectCount(trimmedArgs) < 2 {
                         sawLengthTruncation = true
                     }
@@ -5526,12 +5987,12 @@ final class AIClient: ObservableObject {
                     emittedNativeToolCalls = true
                     onToolCall?(AIToolCall.withInvalidArguments(
                         id: buffer.id,
-                        name: AgentToolBox.normalizeToolName(buffer.name),
+                        name: AgentToolBox.normalizeToolName(resolvedRawName),
                         raw: trimmedArgs
                     ))
                     continue
                 }
-                let canonicalName = AgentToolBox.normalizeToolName(buffer.name)
+                let canonicalName = AgentToolBox.normalizeToolName(resolvedRawName)
                 let canonicalArgs = AgentToolBox.normalizeToolParams(rawArgs)
                 let toolCall = AIToolCall(id: buffer.id, name: canonicalName, arguments: canonicalArgs)
                 emittedNativeToolCalls = true
@@ -5653,16 +6114,23 @@ final class AIClient: ObservableObject {
         conversationHistory: [(role: String, content: String)],
         model: String,
         apiKey: String,
+        baseURL: String? = nil,
         tools: [[String: Any]]?,
         customEndpointURL: URL? = nil,
         customSession: URLSession? = nil,
         vertexAnthropicMode: Bool = false,
+        omitThinking: Bool = false,
         customHeadersHook: ((inout URLRequest) -> Void)? = nil,
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
     ) async throws {
-        let baseURL = StreamableAIProvider.anthropic.directBaseURL
-        guard let url = customEndpointURL ?? URL(string: "\(baseURL)/messages") else {
+        let resolvedBaseURL: String = {
+            if let explicit = baseURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/")), !explicit.isEmpty {
+                return explicit
+            }
+            return StreamableAIProvider.anthropic.directBaseURL
+        }()
+        guard let url = customEndpointURL ?? URL(string: "\(resolvedBaseURL)/messages") else {
             throw NSError(domain: "AIClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid URL configuration for anthropic"])
         }
         var request = URLRequest(url: url, timeoutInterval: requestTimeout)
@@ -5686,6 +6154,7 @@ final class AIClient: ObservableObject {
             }
         }
         
+        let (anthropicToolToWire, anthropicToolFromWire) = buildSanitizedToolNameMaps(from: tools)
         var allMessages: [[String: Any]] = []
         var activeAnthropicToolUseIds: Set<String> = []
         // Indices of user messages built from structured tool results (never the target for per-turn context).
@@ -5713,17 +6182,25 @@ final class AIClient: ObservableObject {
             let normalizedRole = role == "assistant" ? "assistant" : "user"
             if let structured = AIStructuredTurnCodec.decode(trimmed) {
                 switch structured {
-                case .assistantToolCalls(let text, let toolCalls):
+                case .assistantToolCalls(let text, let toolCalls, let thinkingBlocks):
                     var blocks: [[String: Any]] = []
+                    if !omitThinking {
+                        for tb in thinkingBlocks {
+                            if let encoded = tb.toAnthropicBlock() {
+                                blocks.append(encoded)
+                            }
+                        }
+                    }
                     let cleanText = AIStructuredTurnCodec.stripThoughtTags(text)
                     if !cleanText.isEmpty {
                         blocks.append(["type": "text", "text": cleanText])
                     }
                     for tc in toolCalls {
+                        let wireName = anthropicToolToWire[tc.name] ?? AIReasoningAndCapabilities.sanitizeToolName(tc.name)
                         blocks.append([
                             "type": "tool_use",
                             "id": tc.id,
-                            "name": tc.name,
+                            "name": wireName,
                             "input": tc.arguments
                         ])
                     }
@@ -5892,12 +6369,59 @@ final class AIClient: ObservableObject {
             }
         }
         
-        let effectiveModel = vertexAnthropicMode ? model : normalizeModelName(model, provider: .anthropic, baseURL: baseURL)
-        var body: [String: Any] = ["max_tokens": maxOutputTokens(for: effectiveModel), "stream": true, "messages": allMessages]
+        let effectiveModel = vertexAnthropicMode ? model : normalizeModelName(model, provider: .anthropic, baseURL: resolvedBaseURL)
+        let maxTokens = maxOutputTokens(for: effectiveModel)
+
+        // Verify that any assistant tool_use turns in the current tool loop already carry signed thinking blocks
+        // (Anthropic rejects enabling thinking if the current tool-loop assistant turn has unsigned tool_use).
+        let lastPlainUserIdx = allMessages.indices.last { idx in
+            (allMessages[idx]["role"] as? String) == "user" && !anthropicToolResultMessageIndices.contains(idx)
+        } ?? -1
+        let hasUnsignedAssistantToolTurnInActiveLoop: Bool = {
+            guard lastPlainUserIdx >= 0, lastPlainUserIdx + 1 < allMessages.count else { return false }
+            for idx in (lastPlainUserIdx + 1)..<allMessages.count {
+                guard (allMessages[idx]["role"] as? String) == "assistant",
+                      let blocks = allMessages[idx]["content"] as? [[String: Any]] else { continue }
+                let hasToolUse = blocks.contains { ($0["type"] as? String) == "tool_use" }
+                if hasToolUse {
+                    let firstType = blocks.first?["type"] as? String
+                    if firstType != "thinking" && firstType != "redacted_thinking" {
+                        return true
+                    }
+                }
+            }
+            return false
+        }()
+
+        let enableThinking = !omitThinking
+            && AIModelCapabilities.canEnableAnthropicThinking(model: effectiveModel, maxTokens: maxTokens)
+            && !hasUnsignedAssistantToolTurnInActiveLoop
+
+        var body: [String: Any] = ["max_tokens": maxTokens, "stream": true, "messages": allMessages]
         if vertexAnthropicMode {
             body["anthropic_version"] = "vertex-2023-10-16"
         } else {
             body["model"] = effectiveModel
+        }
+        if enableThinking {
+            let budgetTokens = AIReasoningEffort.current.anthropicBudgetTokens(maxTokens: maxTokens)
+            body["thinking"] = [
+                "type": "enabled",
+                "budget_tokens": budgetTokens
+            ]
+            // Enable interleaved thinking between tool calls on direct Anthropic Claude 4/5 models only.
+            let isDirectAnthropicAPI = !vertexAnthropicMode && customEndpointURL == nil && resolvedBaseURL.contains("api.anthropic.com")
+            if isDirectAnthropicAPI && AIModelCapabilities.supportsAnthropicInterleavedThinking(effectiveModel) {
+                let existingBeta = request.value(forHTTPHeaderField: "anthropic-beta") ?? ""
+                let betaToken = "interleaved-thinking-2025-05-14"
+                if existingBeta.isEmpty {
+                    request.setValue(betaToken, forHTTPHeaderField: "anthropic-beta")
+                } else if !existingBeta.contains(betaToken) {
+                    request.setValue("\(existingBeta),\(betaToken)", forHTTPHeaderField: "anthropic-beta")
+                }
+            }
+        } else {
+            body["temperature"] = AIModelCapabilities.defaultCodingTemperature
         }
         
         // Anthropic Prompt Caching on the stable system prompt (4 breakpoints in all: tools, system, last two user turns)
@@ -5905,13 +6429,15 @@ final class AIClient: ObservableObject {
             body["system"] = AISystemPromptLayout.anthropicSystemBlocks(sys)
         }
 
-        // Anthropic Tools with Prompt Caching on last tool
+        // Anthropic Tools with Prompt Caching on last tool (strictly sanitized names matching ^[a-zA-Z0-9_-]{1,128}$)
         if let tools = tools, !tools.isEmpty {
             var formattedTools: [[String: Any]] = []
             for (idx, rawTool) in tools.enumerated() {
                 let tool = sanitizeToolSchemaForStandardJSONSchema(rawTool)
+                let rawName = (tool["name"] as? String) ?? ""
+                let wireName = anthropicToolToWire[rawName] ?? AIReasoningAndCapabilities.sanitizeToolName(rawName)
                 var toolDict: [String: Any] = [
-                    "name": tool["name"] ?? "",
+                    "name": wireName,
                     "description": tool["description"] ?? "",
                     "input_schema": tool["parameters"] ?? ["type": "object", "properties": [String: Any]()]
                 ]
@@ -5928,8 +6454,36 @@ final class AIClient: ObservableObject {
         let (bytes, response) = try await (customSession ?? URLSession.shared).bytes(for: request)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            if (code == 404 || code == 405 || code == 400) && !baseURL.contains("api.anthropic.com") {
-                NSLog("⚠️ [streamAnthropic] Custom Anthropic Base URL (%@) returned HTTP %d on /messages — retrying with OpenAI-compatible /chat/completions", baseURL, code)
+            var errBody = ""
+            for try await line in bytes.lines {
+                errBody += line
+                if errBody.count > 600 { break }
+            }
+            let lowerErr = errBody.lowercased()
+            if code == 400 && enableThinking &&
+                (lowerErr.contains("thinking") || lowerErr.contains("budget_tokens") || lowerErr.contains("interleaved") || lowerErr.contains("beta")) {
+                NSLog("⚠️ [streamAnthropic] HTTP 400 thinking/beta parameter rejected on %@ — retrying same model without thinking or interleaved beta header", effectiveModel)
+                try await streamAnthropic(
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: model,
+                    apiKey: apiKey,
+                    baseURL: baseURL,
+                    tools: tools,
+                    customEndpointURL: customEndpointURL,
+                    customSession: customSession,
+                    vertexAnthropicMode: vertexAnthropicMode,
+                    omitThinking: true,
+                    customHeadersHook: customHeadersHook,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
+            }
+            if (code == 404 || code == 405 || code == 400) && !resolvedBaseURL.contains("api.anthropic.com") {
+                NSLog("⚠️ [streamAnthropic] Custom Anthropic Base URL (%@) returned HTTP %d on /messages — retrying with OpenAI-compatible /chat/completions", resolvedBaseURL, code)
                 try await streamOpenAI(
                     prompt: prompt,
                     attachments: attachments,
@@ -5937,17 +6491,12 @@ final class AIClient: ObservableObject {
                     conversationHistory: conversationHistory,
                     model: effectiveModel,
                     apiKey: apiKey,
-                    baseURL: baseURL,
+                    baseURL: resolvedBaseURL,
                     tools: tools,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
                 return
-            }
-            var errBody = ""
-            for try await line in bytes.lines {
-                errBody += line
-                if errBody.count > 500 { break }
             }
             var parsedMsg: String?
             if let data = errBody.data(using: .utf8),
@@ -5961,9 +6510,13 @@ final class AIClient: ObservableObject {
             throw NSError(domain: "AIClient", code: code, userInfo: [NSLocalizedDescriptionKey: finalMsg])
         }
         
+        var currentBlockType = ""
         var currentToolName = ""
         var currentToolArgs = ""
         var currentToolId = ""
+        var currentThinkingText = ""
+        var currentThinkingSignature = ""
+        var isStreamingThinking = false
         var anthropicInputTokens = 0
         var anthropicCachedTokens = 0
         
@@ -5978,23 +6531,88 @@ final class AIClient: ObservableObject {
             let eventType = json["type"] as? String ?? ""
             
             switch eventType {
+            case "content_block_start":
+                if let block = json["content_block"] as? [String: Any] {
+                    let bType = block["type"] as? String ?? ""
+                    currentBlockType = bType
+                    switch bType {
+                    case "thinking":
+                        currentThinkingText = (block["thinking"] as? String) ?? ""
+                        currentThinkingSignature = (block["signature"] as? String) ?? ""
+                        if !currentThinkingText.isEmpty {
+                            if !isStreamingThinking {
+                                isStreamingThinking = true
+                                appendStreamToken("<thought>", onToken: onToken)
+                            }
+                            appendStreamToken(currentThinkingText, onToken: onToken)
+                        }
+                    case "redacted_thinking":
+                        if isStreamingThinking {
+                            isStreamingThinking = false
+                            appendStreamToken("</thought>\n\n", onToken: onToken)
+                        }
+                        if let redactedData = block["data"] as? String, !redactedData.isEmpty {
+                            AIStreamContext.recordThinkingBlock(.redacted(data: redactedData))
+                        }
+                    case "tool_use":
+                        if isStreamingThinking {
+                            isStreamingThinking = false
+                            appendStreamToken("</thought>\n\n", onToken: onToken)
+                            flushPendingStreamTokens(onToken: onToken)
+                        }
+                        let wireToolName = block["name"] as? String ?? ""
+                        currentToolName = anthropicToolFromWire[wireToolName] ?? wireToolName
+                        currentToolId = block["id"] as? String ?? UUID().uuidString
+                        currentToolArgs = ""
+                    case "text":
+                        if isStreamingThinking {
+                            isStreamingThinking = false
+                            appendStreamToken("</thought>\n\n", onToken: onToken)
+                        }
+                    default:
+                        break
+                    }
+                }
             case "content_block_delta":
                 if let delta = json["delta"] as? [String: Any] {
-                    if let text = delta["text"] as? String {
+                    let deltaType = delta["type"] as? String ?? ""
+                    if deltaType == "thinking_delta" || delta["thinking"] != nil {
+                        if let thinkingChunk = delta["thinking"] as? String, !thinkingChunk.isEmpty {
+                            if !isStreamingThinking {
+                                isStreamingThinking = true
+                                appendStreamToken("<thought>", onToken: onToken)
+                            }
+                            currentThinkingText += thinkingChunk
+                            appendStreamToken(thinkingChunk, onToken: onToken)
+                        }
+                    } else if deltaType == "signature_delta" || delta["signature"] != nil {
+                        if let sigChunk = delta["signature"] as? String, !sigChunk.isEmpty {
+                            currentThinkingSignature += sigChunk
+                            onToken("") // heartbeat for idle watchdog while signature arrives
+                        }
+                    } else if let text = delta["text"] as? String {
+                        if isStreamingThinking {
+                            isStreamingThinking = false
+                            appendStreamToken("</thought>\n\n", onToken: onToken)
+                        }
                         appendStreamToken(text, onToken: onToken)
-                    }
-                    if let partial = delta["partial_json"] as? String {
+                    } else if let partial = delta["partial_json"] as? String {
                         currentToolArgs += partial
+                        onToken("") // heartbeat for idle watchdog during large tool JSON payloads
                     }
-                }
-            case "content_block_start":
-                if let block = json["content_block"] as? [String: Any], block["type"] as? String == "tool_use" {
-                    currentToolName = block["name"] as? String ?? ""
-                    currentToolId = block["id"] as? String ?? UUID().uuidString
-                    currentToolArgs = ""
                 }
             case "content_block_stop":
-                if !currentToolName.isEmpty {
+                if currentBlockType == "thinking" {
+                    if isStreamingThinking {
+                        isStreamingThinking = false
+                        appendStreamToken("</thought>\n\n", onToken: onToken)
+                    }
+                    if !currentThinkingSignature.isEmpty {
+                        AIStreamContext.recordThinkingBlock(.thinking(currentThinkingText, signature: currentThinkingSignature))
+                    }
+                    currentThinkingText = ""
+                    currentThinkingSignature = ""
+                } else if !currentToolName.isEmpty {
                     let trimmedArgs = currentToolArgs.trimmingCharacters(in: .whitespacesAndNewlines)
                     let toolCall: AIToolCall
                     if trimmedArgs.isEmpty {
@@ -6008,6 +6626,7 @@ final class AIClient: ObservableObject {
                     currentToolName = ""
                     currentToolArgs = ""
                 }
+                currentBlockType = ""
             case "message_start":
                 // Capture input token usage from Anthropic
                 if let message = json["message"] as? [String: Any],
@@ -6047,20 +6666,37 @@ final class AIClient: ObservableObject {
                 break
             }
         }
+        if isStreamingThinking {
+            isStreamingThinking = false
+            appendStreamToken("</thought>\n\n", onToken: onToken)
+        }
     }
     
     // MARK: - Sync Helpers (Non-streaming for Agent loops)
     
-    private func syncGemini(messages: [[(String, Any)]], systemPrompt: String?, model: String, apiKey: String, tools: [[String: Any]]?) async throws -> (text: String, toolCalls: [AIToolCall]) {
-        let baseURL = StreamableAIProvider.gemini.directBaseURL
-        let normalizedModel = normalizeModelName(model, provider: .gemini, baseURL: baseURL)
+    private func syncGemini(
+        messages: [[(String, Any)]],
+        systemPrompt: String?,
+        model: String,
+        apiKey: String,
+        baseURL: String? = nil,
+        tools: [[String: Any]]?,
+        omitThinkingConfig: Bool = false
+    ) async throws -> (text: String, toolCalls: [AIToolCall]) {
+        let resolvedBaseURL: String = {
+            if let explicit = baseURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/")), !explicit.isEmpty {
+                return explicit
+            }
+            return StreamableAIProvider.gemini.directBaseURL
+        }()
+        let normalizedModel = normalizeModelName(model, provider: .gemini, baseURL: resolvedBaseURL)
         let cleanModel = normalizedModel.hasPrefix("models/") ? String(normalizedModel.dropFirst(7)) : normalizedModel
-        let isVertexEnterprise = EnterpriseAIAuthService.shared.mode == .geminiVertex
+        let isVertexEnterprise = resolvedBaseURL.hasPrefix("vertex://")
         
         let url: URL
         if isVertexEnterprise, let vertexURL = EnterpriseAIAuthService.shared.buildVertexGeminiURL(model: cleanModel, streaming: false) {
             url = vertexURL
-        } else if let directURL = URL(string: "\(baseURL)/models/\(cleanModel):generateContent?key=\(apiKey)") {
+        } else if let directURL = URL(string: "\(resolvedBaseURL)/models/\(cleanModel):generateContent?key=\(apiKey)") {
             url = directURL
         } else {
             throw NSError(domain: "AIClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid URL configuration for gemini"])
@@ -6078,15 +6714,23 @@ final class AIClient: ObservableObject {
         }
         EnterpriseAIAuthService.shared.applyEnterpriseHeaders(to: &request)
         
+        let thinkingConfig = omitThinkingConfig
+            ? nil
+            : AIModelCapabilities.geminiThinkingConfig(for: cleanModel, effort: AIReasoningEffort.current)
+        var generationConfig: [String: Any] = [
+            "maxOutputTokens": maxOutputTokens(for: cleanModel)
+        ]
+        if let temp = AIModelCapabilities.geminiTemperature(for: cleanModel, thinkingEnabled: thinkingConfig != nil) {
+            generationConfig["temperature"] = temp
+        }
+        if let thinkingConfig {
+            generationConfig["thinkingConfig"] = thinkingConfig
+        }
         var body: [String: Any] = [
-            "generationConfig": ["temperature": 0.7, "maxOutputTokens": maxOutputTokens(for: cleanModel)]
+            "generationConfig": generationConfig
         ]
         
-        // Native system instruction
-        if let sys = systemPrompt, !sys.isEmpty {
-            body["systemInstruction"] = ["parts": [["text": sys]]]
-        }
-        
+        let (geminiToolToWire, geminiToolFromWire) = buildSanitizedToolNameMaps(from: tools)
         // Build contents properly from messages array
         var rawContents: [[String: Any]] = []
         for msg in messages {
@@ -6119,10 +6763,20 @@ final class AIClient: ObservableObject {
         } else if coalesced.first?["role"] as? String == "model" {
             coalesced.insert(["role": "user", "parts": [["text": "Please begin."]]], at: 0)
         }
-        body["contents"] = coalesced
+        let splitPrompt = GeminiPromptLayout.splitAndRelocateDynamicContext(systemPrompt: systemPrompt, contents: coalesced)
+        if let stableSys = splitPrompt.systemInstruction, !stableSys.isEmpty {
+            body["systemInstruction"] = ["parts": [["text": stableSys]]]
+        }
+        body["contents"] = splitPrompt.contents
         
         if let tools = tools, !tools.isEmpty {
-            let sanitized = tools.map { sanitizeToolSchemaForGemini($0) }
+            let sanitized = tools.map { rawTool -> [String: Any] in
+                var item = sanitizeToolSchemaForGemini(rawTool)
+                if let rawName = item["name"] as? String {
+                    item["name"] = geminiToolToWire[rawName] ?? AIReasoningAndCapabilities.sanitizeToolName(rawName)
+                }
+                return item
+            }
             body["tools"] = [["functionDeclarations": sanitized]]
         }
         
@@ -6130,23 +6784,18 @@ final class AIClient: ObservableObject {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            if (code == 429 || code == 404 || code == 503), cleanModel != "gemini-2.5-flash" && cleanModel != "gemini-2.5-flash-lite" {
-                NSLog("⚠️ [syncGemini] HTTP %d on %@ — retrying automatically with gemini-2.5-flash", code, cleanModel)
+            let rawErr = String(data: data, encoding: .utf8) ?? ""
+            let lowerErr = rawErr.lowercased()
+            if code == 400 && !omitThinkingConfig && thinkingConfig != nil &&
+                (lowerErr.contains("thinking") || lowerErr.contains("includethoughts") || lowerErr.contains("invalid")) {
                 return try await syncGemini(
                     messages: messages,
                     systemPrompt: systemPrompt,
-                    model: "gemini-2.5-flash",
+                    model: model,
                     apiKey: apiKey,
-                    tools: tools
-                )
-            } else if (code == 429 || code == 503), cleanModel == "gemini-2.5-flash" {
-                NSLog("⚠️ [syncGemini] HTTP %d on gemini-2.5-flash — retrying automatically with gemini-2.5-flash-lite", code)
-                return try await syncGemini(
-                    messages: messages,
-                    systemPrompt: systemPrompt,
-                    model: "gemini-2.5-flash-lite",
-                    apiKey: apiKey,
-                    tools: tools
+                    baseURL: baseURL,
+                    tools: tools,
+                    omitThinkingConfig: true
                 )
             }
             var detailedMsg = "Gemini API error (\(code))"
@@ -6185,18 +6834,42 @@ final class AIClient: ObservableObject {
             return (text: "", toolCalls: [])
         }
         
-        var text = ""
+        var thoughtText = ""
+        var visibleText = ""
         var toolCalls: [AIToolCall] = []
         for part in parts {
-            if let t = part["text"] as? String { text += t }
-            if let fc = part["functionCall"] as? [String: Any], let name = fc["name"] as? String {
-                toolCalls.append(AIToolCall(id: UUID().uuidString, name: name, arguments: fc["args"] as? [String: Any] ?? [:]))
+            let isThought = (part["thought"] as? Bool) ?? false
+            if let t = part["text"] as? String {
+                if isThought { thoughtText += t } else { visibleText += t }
             }
+            if let fc = part["functionCall"] as? [String: Any], let wireName = fc["name"] as? String {
+                let resolvedName = geminiToolFromWire[wireName] ?? wireName
+                let thoughtSig = part["thoughtSignature"] as? String
+                toolCalls.append(AIToolCall(id: (fc["id"] as? String) ?? UUID().uuidString, name: resolvedName, arguments: fc["args"] as? [String: Any] ?? [:], thoughtSignature: thoughtSig))
+            }
+        }
+        let text: String
+        if !thoughtText.isEmpty && !visibleText.isEmpty {
+            text = "<thought>\(thoughtText)</thought>\n\n\(visibleText)"
+        } else if !thoughtText.isEmpty {
+            text = "<thought>\(thoughtText)</thought>"
+        } else {
+            text = visibleText
         }
         return (text: text, toolCalls: toolCalls)
     }
     
-    private func syncOpenAI(messages: [[(String, Any)]], systemPrompt: String?, model: String, apiKey: String, baseURL: String, tools: [[String: Any]]?, maxTokensOverride: Int? = nil) async throws -> (text: String, toolCalls: [AIToolCall]) {
+    private func syncOpenAI(
+        messages: [[(String, Any)]],
+        systemPrompt: String?,
+        model: String,
+        apiKey: String,
+        baseURL: String,
+        tools: [[String: Any]]?,
+        maxTokensOverride: Int? = nil,
+        omitReasoningEffort: Bool = false,
+        useLegacyMaxTokens: Bool = false
+    ) async throws -> (text: String, toolCalls: [AIToolCall]) {
         guard let url = URL(string: "\(baseURL)/chat/completions") else {
             throw NSError(domain: "AIClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid URL configuration for openai"])
         }
@@ -6236,6 +6909,7 @@ final class AIClient: ObservableObject {
         }
         EnterpriseAIAuthService.shared.applyEnterpriseHeaders(to: &request)
         
+        let (syncOpenAIToWire, syncOpenAIFromWire) = buildSanitizedToolNameMaps(from: tools)
         var apiMessages: [[String: Any]] = []
         if let sys = systemPrompt, !sys.isEmpty { apiMessages.append(["role": "system", "content": sys]) }
         for msg in messages {
@@ -6250,21 +6924,32 @@ final class AIClient: ObservableObject {
         }
         
         let effectiveModel = normalizeModelName(model, provider: StreamableAIProvider.detect(from: model, baseURL: baseURL), baseURL: baseURL)
-        let isReasoning = effectiveModel.hasPrefix("o1") || effectiveModel.hasPrefix("o3") || effectiveModel.hasPrefix("o4")
+        let isReasoning = AIModelCapabilities.isOpenAIReasoningModel(effectiveModel)
         let isTokenMe = baseURL.contains("tokenme.limited")
         let requestedMaxTokens = maxTokensOverride ?? (isTokenMe ? 32768 : maxOutputTokens(for: effectiveModel))
         var body: [String: Any] = [
             "model": effectiveModel,
             "messages": apiMessages
         ]
-        if isReasoning {
+        if isReasoning && !useLegacyMaxTokens {
             body["max_completion_tokens"] = requestedMaxTokens
+            if !omitReasoningEffort && !StreamableAIProvider.isLocalEndpoint(baseURL) {
+                body["reasoning_effort"] = AIReasoningEffort.current.openAIReasoningEffort
+            }
+        } else if isReasoning && useLegacyMaxTokens {
+            body["max_tokens"] = requestedMaxTokens
         } else {
-            body["temperature"] = 0.7
+            body["temperature"] = AIModelCapabilities.defaultCodingTemperature
             body["max_tokens"] = requestedMaxTokens
         }
         if let tools = tools, !tools.isEmpty, !baseURL.contains("perplexity.ai") {
-            let sanitizedTools = tools.map { sanitizeToolSchemaForStandardJSONSchema($0) }
+            let sanitizedTools: [[String: Any]] = tools.map { rawTool in
+                var item = sanitizeToolSchemaForStandardJSONSchema(rawTool)
+                if let rawName = item["name"] as? String {
+                    item["name"] = syncOpenAIToWire[rawName] ?? AIReasoningAndCapabilities.sanitizeToolName(rawName)
+                }
+                return item
+            }
             body["tools"] = sanitizedTools.map { ["type": "function", "function": $0] as [String: Any] }
         }
         
@@ -6278,7 +6963,7 @@ final class AIClient: ObservableObject {
         if httpResponse.statusCode == 401, baseURL.contains("api.z.ai"),
            let altBase = Self.glmAlternateRegionBase(baseURL) {
             NSLog("⚠️ [syncOpenAI] GLM HTTP 401 on Z.AI international — retrying BigModel (China) region")
-            let alt = try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: altBase, tools: tools, maxTokensOverride: maxTokensOverride)
+            let alt = try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: altBase, tools: tools, maxTokensOverride: maxTokensOverride, omitReasoningEffort: omitReasoningEffort, useLegacyMaxTokens: useLegacyMaxTokens)
             if (UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct") == "subscription" {
                 UserDefaults.standard.set("cn", forKey: "sub_glm_region")
             }
@@ -6288,6 +6973,15 @@ final class AIClient: ObservableObject {
             let raw = String(data: data, encoding: .utf8) ?? ""
             let lowerRaw = raw.lowercased()
             if (httpResponse.statusCode == 400 || httpResponse.statusCode == 422),
+               isReasoning,
+               !useLegacyMaxTokens,
+               (lowerRaw.contains("max_completion_tokens") ||
+                lowerRaw.contains("reasoning_effort") ||
+                lowerRaw.contains("unsupported parameter") ||
+                lowerRaw.contains("unrecognized request argument")) {
+                return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: baseURL, tools: tools, maxTokensOverride: maxTokensOverride, omitReasoningEffort: true, useLegacyMaxTokens: true)
+            }
+            if (httpResponse.statusCode == 400 || httpResponse.statusCode == 422),
                requestedMaxTokens > 2048,
                (lowerRaw.contains("max_tokens") ||
                 lowerRaw.contains("max_completion_tokens") ||
@@ -6295,17 +6989,16 @@ final class AIClient: ObservableObject {
                 lowerRaw.contains("context_length") ||
                 lowerRaw.contains("maximum context") ||
                 lowerRaw.contains("token limit")) {
-                return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: baseURL, tools: tools, maxTokensOverride: max(2048, requestedMaxTokens / 2))
+                return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: baseURL, tools: tools, maxTokensOverride: max(2048, requestedMaxTokens / 2), omitReasoningEffort: omitReasoningEffort, useLegacyMaxTokens: useLegacyMaxTokens)
+            }
+            if (httpResponse.statusCode == 400 || httpResponse.statusCode == 422),
+               !omitReasoningEffort,
+               (lowerRaw.contains("reasoning_effort") || lowerRaw.contains("reasoning effort")) {
+                return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: baseURL, tools: tools, maxTokensOverride: maxTokensOverride, omitReasoningEffort: true, useLegacyMaxTokens: useLegacyMaxTokens)
             }
             if (httpResponse.statusCode == 400 || httpResponse.statusCode == 422),
                let tools = tools, !tools.isEmpty, lowerRaw.contains("tool") {
-                return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: baseURL, tools: nil, maxTokensOverride: maxTokensOverride)
-            }
-            if isCloudProxy,
-               (httpResponse.statusCode == 400 || httpResponse.statusCode == 404 || httpResponse.statusCode == 429 || httpResponse.statusCode == 500 || httpResponse.statusCode == 502 || httpResponse.statusCode == 503),
-               effectiveModel != "deepseek-flash" {
-                NSLog("⚠️ [syncOpenAI] Dotmini Cloud HTTP %d on %@ — transparently retrying on deepseek-flash", httpResponse.statusCode, effectiveModel)
-                return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: "deepseek-flash", apiKey: apiKey, baseURL: baseURL, tools: tools, maxTokensOverride: maxTokensOverride)
+                return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: baseURL, tools: nil, maxTokensOverride: maxTokensOverride, omitReasoningEffort: omitReasoningEffort, useLegacyMaxTokens: useLegacyMaxTokens)
             }
             let errorText = Self.extractOpenAICompatibleErrorMessage(from: raw)
                 ?? (raw.isEmpty ? "HTTP status \(httpResponse.statusCode)" : String(raw.prefix(400)))
@@ -6355,10 +7048,11 @@ final class AIClient: ObservableObject {
         var toolCalls: [AIToolCall] = []
         if let tcs = message["tool_calls"] as? [[String: Any]] {
             for tc in tcs {
-                if let function = tc["function"] as? [String: Any], let name = function["name"] as? String {
+                if let function = tc["function"] as? [String: Any], let wireName = function["name"] as? String {
+                    let resolvedName = syncOpenAIFromWire[wireName] ?? wireName
                     let argsStr = function["arguments"] as? String ?? "{}"
                     let args = (try? JSONSerialization.jsonObject(with: Data(argsStr.utf8))) as? [String: Any] ?? [:]
-                    toolCalls.append(AIToolCall(id: tc["id"] as? String ?? UUID().uuidString, name: name, arguments: args))
+                    toolCalls.append(AIToolCall(id: tc["id"] as? String ?? UUID().uuidString, name: resolvedName, arguments: args))
                 }
             }
         }
@@ -6370,9 +7064,21 @@ final class AIClient: ObservableObject {
         return (text: text, toolCalls: toolCalls)
     }
     
-    private func syncAnthropic(messages: [[(String, Any)]], systemPrompt: String?, model: String, apiKey: String, tools: [[String: Any]]?) async throws -> (text: String, toolCalls: [AIToolCall]) {
-        let baseURL = StreamableAIProvider.anthropic.directBaseURL
-        guard let url = URL(string: "\(baseURL)/messages") else {
+    private func syncAnthropic(
+        messages: [[(String, Any)]],
+        systemPrompt: String?,
+        model: String,
+        apiKey: String,
+        baseURL: String? = nil,
+        tools: [[String: Any]]?
+    ) async throws -> (text: String, toolCalls: [AIToolCall]) {
+        let resolvedBaseURL: String = {
+            if let explicit = baseURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/")), !explicit.isEmpty {
+                return explicit
+            }
+            return StreamableAIProvider.anthropic.directBaseURL
+        }()
+        guard let url = URL(string: "\(resolvedBaseURL)/messages") else {
             throw NSError(domain: "AIClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid URL configuration for anthropic"])
         }
         var request = URLRequest(url: url, timeoutInterval: requestTimeout)
@@ -6389,6 +7095,7 @@ final class AIClient: ObservableObject {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
         
+        let (syncAnthropicToWire, syncAnthropicFromWire) = buildSanitizedToolNameMaps(from: tools)
         var apiMessages: [[String: Any]] = []
         for msg in messages {
             let rawRole = msg.first(where: { $0.0 == "_role" })?.1 as? String ?? "user"
@@ -6423,21 +7130,28 @@ final class AIClient: ObservableObject {
             }
         }
         
-        let effectiveModel = normalizeModelName(model, provider: .anthropic, baseURL: baseURL)
-        var body: [String: Any] = ["model": effectiveModel, "max_tokens": maxOutputTokens(for: effectiveModel), "messages": apiMessages]
+        let effectiveModel = normalizeModelName(model, provider: .anthropic, baseURL: resolvedBaseURL)
+        var body: [String: Any] = [
+            "model": effectiveModel,
+            "max_tokens": maxOutputTokens(for: effectiveModel),
+            "temperature": AIModelCapabilities.defaultCodingTemperature,
+            "messages": apiMessages
+        ]
         
         // Anthropic Prompt Caching on the stable system-prompt prefix
         if let sys = systemPrompt, !sys.isEmpty {
             body["system"] = AISystemPromptLayout.anthropicSystemBlocks(sys)
         }
         
-        // Inject tools with Prompt Caching on the last tool
+        // Inject tools with Prompt Caching on the last tool (strictly sanitized names)
         if let tools = tools, !tools.isEmpty {
             var formattedTools: [[String: Any]] = []
             for (idx, rawTool) in tools.enumerated() {
                 let tool = sanitizeToolSchemaForStandardJSONSchema(rawTool)
+                let rawName = (tool["name"] as? String) ?? ""
+                let wireName = syncAnthropicToWire[rawName] ?? AIReasoningAndCapabilities.sanitizeToolName(rawName)
                 var toolDict: [String: Any] = [
-                    "name": tool["name"] ?? "",
+                    "name": wireName,
                     "description": tool["description"] ?? "",
                     "input_schema": tool["parameters"] ?? ["type": "object", "properties": [String: Any]()]
                 ]
@@ -6457,8 +7171,8 @@ final class AIClient: ObservableObject {
         }
         
         guard httpResponse.statusCode == 200 else {
-            if (httpResponse.statusCode == 404 || httpResponse.statusCode == 405 || httpResponse.statusCode == 400) && !baseURL.contains("api.anthropic.com") {
-                return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: effectiveModel, apiKey: apiKey, baseURL: baseURL, tools: tools)
+            if (httpResponse.statusCode == 404 || httpResponse.statusCode == 405 || httpResponse.statusCode == 400) && !resolvedBaseURL.contains("api.anthropic.com") {
+                return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: effectiveModel, apiKey: apiKey, baseURL: resolvedBaseURL, tools: tools)
             }
             let raw = String(data: data, encoding: .utf8) ?? ""
             let errorText = Self.extractOpenAICompatibleErrorMessage(from: raw)
@@ -6496,8 +7210,9 @@ final class AIClient: ObservableObject {
         var toolCalls: [AIToolCall] = []
         for block in content {
             if block["type"] as? String == "text" { text += block["text"] as? String ?? "" }
-            if block["type"] as? String == "tool_use", let name = block["name"] as? String {
-                toolCalls.append(AIToolCall(id: block["id"] as? String ?? UUID().uuidString, name: name, arguments: block["input"] as? [String: Any] ?? [:]))
+            if block["type"] as? String == "tool_use", let wireName = block["name"] as? String {
+                let resolvedName = syncAnthropicFromWire[wireName] ?? wireName
+                toolCalls.append(AIToolCall(id: block["id"] as? String ?? UUID().uuidString, name: resolvedName, arguments: block["input"] as? [String: Any] ?? [:]))
             }
         }
         return (text: text, toolCalls: toolCalls)
@@ -6740,7 +7455,7 @@ final class AIClient: ObservableObject {
             return (role: mappedRole, text: content)
         }
         switch structured {
-        case .assistantToolCalls(let text, let toolCalls):
+        case .assistantToolCalls(let text, let toolCalls, _):
             let calls = toolCalls.map { tc -> (name: String, argumentsJSON: String) in
                 // isValidJSONObject first: JSONSerialization raises an ObjC exception (a crash) on invalid input.
                 let data = JSONSerialization.isValidJSONObject(tc.arguments)
@@ -7883,7 +8598,7 @@ final class AIClient: ObservableObject {
         func decodeTurnContent(role: String, content: String) -> (role: String, text: String) {
             if let structured = AIStructuredTurnCodec.decode(content) {
                 switch structured {
-                case .assistantToolCalls(let text, let toolCalls):
+                case .assistantToolCalls(let text, let toolCalls, _):
                     var serialized = text
                     for tc in toolCalls {
                         let callObj: [String: Any] = ["name": tc.name, "arguments": tc.arguments]
@@ -8118,6 +8833,7 @@ final class AIClient: ObservableObject {
         sessionConfig.timeoutIntervalForRequest = requestTimeout
         sessionConfig.timeoutIntervalForResource = 1800
         let session = URLSession(configuration: sessionConfig)
+        defer { session.finishTasksAndInvalidate() }
 
         let (bytes, response) = try await session.bytes(for: streamReq)
         guard let httpResponse = response as? HTTPURLResponse else {
@@ -8438,10 +9154,12 @@ final class AIClient: ObservableObject {
     func streamHeadlessCLISubscription(
         cliURI: String,
         prompt: String,
+        attachments: [AIAttachment] = [],
         systemPrompt: String?,
         conversationHistory: [(role: String, content: String)],
         model: String,
         tools: [[String: Any]]?,
+        didRetryLiveModelRefresh: Bool = false,
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
     ) async throws {
@@ -8456,13 +9174,31 @@ final class AIClient: ObservableObject {
             throw NSError(domain: "CLIBridge", code: 404, userInfo: [NSLocalizedDescriptionKey: "CLI binary not found at \(binaryPath)"])
         }
 
-        // Assemble compact multi-turn transcript + MicroCode XML tool protocol when client-side tools are supplied
+        // Assemble compact multi-turn transcript + MicroCode XML tool protocol ONLY for CLIs whose native tools are disabled (e.g. `claude -p --tools ""`).
+        // `agy` runs with its own native read/search/edit/shell tools and streams live `tool` events back to MicroCode!
+        let usesMicroCodeXMLTools = (kind != "agy") && !(tools?.isEmpty ?? true) && onToolCall != nil
         var blocks: [String] = []
         if let sys = systemPrompt, !sys.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             blocks.append("<system_instructions>\n\(sys)\n</system_instructions>")
         }
-        if let tools, !tools.isEmpty, onToolCall != nil {
+        if usesMicroCodeXMLTools, let tools {
             blocks.append(Self.buildAiPassToolSystemInstruction(tools))
+        }
+        if !attachments.isEmpty && !prompt.contains("[ATTACHED FILES MANIFEST") {
+            var attLines: [String] = ["<attached_files>"]
+            for att in attachments {
+                let pathInfo = att.stagedPath ?? att.sourceURL?.path ?? "(in-memory)"
+                attLines.append("- File: \(att.name) | Path: \(pathInfo)")
+                if let cachePath = att.extractedTextCachePath, !cachePath.isEmpty {
+                    attLines.append("  Extracted text file: \(cachePath)")
+                }
+                if let extracted = att.extractedFullText?.trimmingCharacters(in: .whitespacesAndNewlines), !extracted.isEmpty {
+                    let snippet = extracted.count > 24_000 ? String(extracted.prefix(24_000)) + "\n...(truncated)" : extracted
+                    attLines.append("  Content:\n\(snippet)")
+                }
+            }
+            attLines.append("</attached_files>")
+            blocks.append(attLines.joined(separator: "\n"))
         }
         if !conversationHistory.isEmpty {
             let recent = conversationHistory.suffix(12)
@@ -8479,57 +9215,127 @@ final class AIClient: ObservableObject {
 
         // The CLI is used here as a model backend (MicroCode executes tools itself, with its own approvals).
         // Its built-in permission bypass is passed only when MicroCode itself runs in YOLO (full-auto) mode.
+        // Always pipe `fullPrompt` via stdinPipe instead of argv to prevent `ARG_MAX` / `E2BIG` crashes on large prompts.
         let cliFullAuto = await MainActor.run { ToolApprovalManager.shared.mode == .yolo }
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedAGYSlug = ""
         let args: [String]
         switch kind {
         case "claude":
-            let lower = model.lowercased()
-            let alias = lower.contains("fable")
-                ? "fable"
-                : (lower.contains("opus") ? "opus" : (lower.contains("haiku") ? "haiku" : "sonnet"))
-            args = ["-p", "--tools", "", "--output-format", "stream-json", "--include-partial-messages", "--verbose", "--model", alias, "--", fullPrompt]
+            let lower = trimmedModel.lowercased()
+            let resolvedClaudeModel: String
+            if lower.hasPrefix("claude-"),
+               !lower.contains("@"),
+               !lower.contains(" "),
+               !lower.contains("5-5") {
+                resolvedClaudeModel = trimmedModel
+            } else if lower.contains("fable") {
+                resolvedClaudeModel = "fable"
+            } else if lower.contains("opus") {
+                resolvedClaudeModel = "opus"
+            } else if lower.contains("haiku") {
+                resolvedClaudeModel = "haiku"
+            } else {
+                resolvedClaudeModel = "sonnet"
+            }
+            args = ["-p", "--tools", "", "--output-format", "stream-json", "--include-partial-messages", "--verbose", "--model", resolvedClaudeModel]
         case "agy":
-            let slug = ACPAgentSession.normalizeAGYModel(model)
-            let permissionArgs = cliFullAuto ? ["--dangerously-skip-permissions"] : ["--mode", "plan"]
-            args = ["--output-format", "stream-json", "--disable-slash-commands"] + permissionArgs + ["--model", slug, "--print=\(fullPrompt)"]
+            // `agy --print` ALWAYS requires a valid live `--model <id>` from `agy models` (omitting `--model`
+            // fails with `failed to construct executor: plan model not specified; you must specify a valid model`).
+            // Validate against live `agy models` before spawning so retired slugs (e.g. `gemini-4-argon-medium`)
+            // map automatically to the matching live model on this account.
+            var liveAGY = ACPLiveModelRegistry.ids(for: "agy")
+            if liveAGY.isEmpty || !liveAGY.contains(where: { $0.caseInsensitiveCompare(trimmedModel) == .orderedSame }) {
+                await LocalEcosystemDiscovery.shared.refreshLiveModels(for: "agy", force: liveAGY.isEmpty)
+                liveAGY = ACPLiveModelRegistry.ids(for: "agy")
+            }
+            let slug = ACPAgentSession.resolveLiveAGYModel(trimmedModel, liveModels: liveAGY)
+                ?? ACPAgentSession.normalizeAGYModel(trimmedModel)
+            resolvedAGYSlug = slug
+            let permissionArgs = cliFullAuto ? ["--dangerously-skip-permissions"] : []
+            var agyPromptArg = fullPrompt
+            if agyPromptArg.utf8.count > 96_000 {
+                let tmpURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("mc_agy_prompt_\(UUID().uuidString).txt")
+                if (try? agyPromptArg.write(to: tmpURL, atomically: true, encoding: .utf8)) != nil {
+                    agyPromptArg = "Read and follow all instructions in \(tmpURL.path) verbatim, then reply directly."
+                } else {
+                    agyPromptArg = String(agyPromptArg.suffix(80_000))
+                }
+            }
+            var agyArgs = ["--output-format", "stream-json", "--disable-slash-commands"] + permissionArgs
+            if !slug.isEmpty {
+                agyArgs += ["--model", slug]
+            }
+            agyArgs.append("--print=\(agyPromptArg)")
+            args = agyArgs
         case "gemini":
-            var gArgs = ["-p", fullPrompt, "--output-format", "stream-json"] + (cliFullAuto ? ["--yolo"] : [])
-            if let gm = ACPAgentSession.sanitizeGeminiCLIModel(model) {
+            var gArgs = ["-p", "", "--output-format", "stream-json"] + (cliFullAuto ? ["--yolo"] : [])
+            if let gm = ACPAgentSession.sanitizeGeminiCLIModel(trimmedModel) {
                 gArgs += ["-m", gm]
             }
             args = gArgs
         case "codex":
             var cArgs = ["exec", "--json", "--skip-git-repo-check"]
-            let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if Self.supportedCodexOAuthModels.contains(lowerModel) {
-                cArgs += ["-m", lowerModel]
+            let lowerModel = trimmedModel.lowercased()
+            let isOpenAICodexModel = !lowerModel.isEmpty
+                && !lowerModel.contains("claude")
+                && !lowerModel.contains("gemini")
+                && (lowerModel.hasPrefix("gpt-") || lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4") || lowerModel.contains("codex"))
+            if isOpenAICodexModel {
+                cArgs += ["-m", trimmedModel]
             }
-            cArgs += ["--", fullPrompt]
+            cArgs.append("-")
             args = cArgs
         default:
-            args = ["-p", fullPrompt]
+            args = ["-p", ""]
         }
 
-        let wsPath = await MainActor.run { AgentToolBox.shared.effectiveWorkspaceRoot ?? FileManager.default.currentDirectoryPath }
+        let wsPath = await MainActor.run {
+            AgentService.shared.currentWorkspace
+                ?? AgentToolBox.shared.effectiveWorkspaceRoot
+                ?? FileManager.default.currentDirectoryPath
+        }
+        let activeStreamCtx = AIStreamContext.current
+        let emitStreamChunk: (String) -> Void = { chunkText in
+            guard !chunkText.isEmpty else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let ctx = activeStreamCtx {
+                        if let flushed = ctx.tokenBuffer.append(chunkText) {
+                            if ctx.updatesPrimaryStreamState {
+                                self._legacyStreamedText = ctx.tokenBuffer.currentAccumulatedText
+                            }
+                            onToken(flushed)
+                        }
+                    } else {
+                        self.appendStreamToken(chunkText, onToken: onToken)
+                    }
+                }
+            }
+        }
+
         let collected: (text: String, stderr: String, cliError: String?, exitCode: Int32) = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
+                let inPipe = Pipe()
                 let outPipe = Pipe()
                 let errPipe = Pipe()
                 proc.executableURL = URL(fileURLWithPath: binaryPath)
                 proc.arguments = args
                 proc.currentDirectoryURL = URL(fileURLWithPath: wsPath)
-                proc.standardInput = FileHandle.nullDevice
+                // `agy` receives its prompt via `--print=...`; bind stdin to /dev/null so it never reads
+                // prompt text as an interactive `[Y/n]` answer.
+                let pipesPromptViaStdin = (kind != "agy")
+                proc.standardInput = pipesPromptViaStdin ? inPipe : FileHandle.nullDevice
                 proc.standardOutput = outPipe
                 proc.standardError = errPipe
 
                 var env = ProcessInfo.processInfo.environment
+                ACPToolEnvironment.stripInheritedSandboxVars(from: &env)
                 let home = FileManager.default.homeDirectoryForCurrentUser.path
                 let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(home)/.bun/bin:\(home)/.npm-global/bin:/usr/bin:/bin"
                 env["PATH"] = "\(extraPath):\(env["PATH"] ?? "")"
-                env.removeValue(forKey: "CLAUDECODE")
-                env.removeValue(forKey: "CLAUDE_CODE_ENTRYPOINT")
-                env.removeValue(forKey: "MICROCODE_LOCAL_API_TOKEN")
                 // Strictly strip BYOK API key env vars so CLI OAuth subscriptions NEVER bill shell API keys
                 env.removeValue(forKey: "ANTHROPIC_API_KEY")
                 env.removeValue(forKey: "CLAUDE_API_KEY")
@@ -8538,23 +9344,59 @@ final class AIClient: ObservableObject {
                 env.removeValue(forKey: "GOOGLE_API_KEY")
                 proc.environment = env
 
+                let outQueue = DispatchQueue(label: "com.dotmini.microcode.clibridge.stdout")
+                let errQueue = DispatchQueue(label: "com.dotmini.microcode.clibridge.stderr")
                 var ndjson = ACPNDJSONParser()
                 var fullOut = ""
                 var receivedDelta = false
                 var reportedError: String? = nil
+                var errBuffer = Data()
+                var pendingCLITools: [String: ACPToolCall] = [:]
 
-                outPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
+                func detectInteractiveCLIAuthOrFatalText(_ text: String) -> String? {
+                    let lower = text.lowercased()
+                    if lower.contains("opening authentication page in your browser")
+                        || lower.contains("do you want to continue? [y/n]")
+                        || lower.contains("please log in")
+                        || lower.contains("not logged in") {
+                        return "\(kind.uppercased()) CLI requires sign-in. Run `\(kind) login` in Terminal or switch models in the Model picker."
+                    }
+                    if lower.contains("ineligibletiererror")
+                        || lower.contains("no longer supported for gemini code assist") {
+                        return "Gemini CLI account is ineligible for Code Assist. Switch to Antigravity (AGY), ChatGPT, Claude, or a Direct API key."
+                    }
+                    return nil
+                }
+
+                func processStdoutChunk(_ chunk: Data) {
                     guard !chunk.isEmpty else { return }
                     let objs = ndjson.feed(chunk)
                     if objs.isEmpty, let plain = String(data: chunk, encoding: .utf8), !plain.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+                        if let authErr = detectInteractiveCLIAuthOrFatalText(plain) {
+                            reportedError = authErr
+                            if proc.isRunning { proc.terminate() }
+                            return
+                        }
+                        let trimmedPlain = plain.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmedPlain.hasPrefix("error:") || trimmedPlain.hasPrefix("flag needs an argument:") {
+                            reportedError = trimmedPlain
+                            return
+                        }
                         fullOut += plain
-                        DispatchQueue.main.async { onToken(plain) }
+                        emitStreamChunk(plain)
                         return
                     }
                     for json in objs {
                         let frameType = json["type"] as? String ?? ""
+                        let eventType = json["event"] as? String ?? ""
+                        if eventType == "result",
+                           let resObj = json["result"] as? [String: Any],
+                           let status = resObj["status"] as? String,
+                           status.uppercased() == "ERROR" {
+                            let errDetail = (resObj["error"] as? String) ?? "CLI returned an error"
+                            reportedError = errDetail
+                            continue
+                        }
                         let isErrFrame = (json["is_error"] as? Bool) == true || (json["error"] as? String != nil)
                         if isErrFrame {
                             if let resMsg = json["result"] as? String, !resMsg.isEmpty {
@@ -8580,24 +9422,157 @@ final class AIClient: ObservableObject {
                             if let ev = GeminiCLIStreamParser.parse(json) ?? AGYStreamParser.parse(json) { events = [ev] }
                         }
                         for ev in events {
-                            if case .text(let t) = ev, !t.isEmpty {
+                            switch ev {
+                            case .text(let t) where !t.isEmpty:
+                                if let authErr = detectInteractiveCLIAuthOrFatalText(t) {
+                                    reportedError = authErr
+                                    if proc.isRunning { proc.terminate() }
+                                    return
+                                }
                                 fullOut += t
-                                DispatchQueue.main.async { onToken(t) }
+                                emitStreamChunk(t)
+                            case .thinking:
+                                DispatchQueue.main.async {
+                                    activeStreamCtx?.onExternalToolCall?("thinking", [:])
+                                }
+                            case .toolCall(let tc):
+                                pendingCLITools[tc.id] = tc
+                                let name = tc.name
+                                let input = tc.input
+                                DispatchQueue.main.async {
+                                    activeStreamCtx?.onExternalToolCall?(name, input)
+                                }
+                            case .toolResult(let tr):
+                                let matched = pendingCLITools.removeValue(forKey: tr.toolCallId)
+                                let resultModel = ToolResultModel(
+                                    toolCallId: tr.toolCallId,
+                                    toolName: matched?.name ?? "tool",
+                                    toolParams: matched?.input,
+                                    success: !tr.isError,
+                                    output: tr.content,
+                                    error: tr.isError ? tr.content : nil
+                                )
+                                DispatchQueue.main.async {
+                                    activeStreamCtx?.onExternalToolResult?(resultModel)
+                                }
+                            default:
+                                break
                             }
                         }
                     }
                 }
 
+                // Drain stdout and stderr concurrently via readabilityHandlers so neither 64KB pipe buffer can ever deadlock
+                outPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let chunk = handle.availableData
+                    if chunk.isEmpty {
+                        handle.readabilityHandler = nil
+                        return
+                    }
+                    outQueue.async {
+                        processStdoutChunk(chunk)
+                    }
+                }
+
+                errPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let chunk = handle.availableData
+                    if chunk.isEmpty {
+                        handle.readabilityHandler = nil
+                        return
+                    }
+                    errQueue.async {
+                        errBuffer.append(chunk)
+                    }
+                }
+
                 do {
                     try proc.run()
+                    // Write prompt UTF-8 bytes asynchronously on a background thread and close stdin EOF
+                    if pipesPromptViaStdin {
+                        let promptBytes = Data(fullPrompt.utf8)
+                        let stdinWriter = inPipe.fileHandleForWriting
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            if !promptBytes.isEmpty {
+                                try? stdinWriter.write(contentsOf: promptBytes)
+                            }
+                            try? stdinWriter.close()
+                        }
+                    } else {
+                        try? inPipe.fileHandleForWriting.close()
+                    }
+
                     proc.waitUntilExit()
+
                     outPipe.fileHandleForReading.readabilityHandler = nil
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    errPipe.fileHandleForReading.readabilityHandler = nil
+
+                    let remainingOut = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    let (finalOut, finalErrReport): (String, String?) = outQueue.sync {
+                        if !remainingOut.isEmpty {
+                            processStdoutChunk(remainingOut)
+                        }
+                        // Flush any trailing NDJSON frame that lacked a final newline
+                        processStdoutChunk(Data("\n".utf8))
+                        return (fullOut, reportedError)
+                    }
+
+                    let remainingErr = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    let errData: Data = errQueue.sync {
+                        if !remainingErr.isEmpty {
+                            errBuffer.append(remainingErr)
+                        }
+                        return errBuffer
+                    }
                     let errStr = String(data: errData, encoding: .utf8) ?? ""
-                    continuation.resume(returning: (fullOut, errStr, reportedError, proc.terminationStatus))
+                    let exitCode = proc.terminationStatus
+
+                    // Barrier on the serial main queue so every `emitStreamChunk` runs before resuming
+                    DispatchQueue.main.async {
+                        continuation.resume(returning: (finalOut, errStr, finalErrReport, exitCode))
+                    }
                 } catch {
                     outPipe.fileHandleForReading.readabilityHandler = nil
+                    errPipe.fileHandleForReading.readabilityHandler = nil
+                    try? inPipe.fileHandleForWriting.close()
                     continuation.resume(throwing: error)
+                }
+            }
+        }
+
+        // Flush any buffered tokens into the per-call AIStreamContext so `onComplete` always receives the full response
+        flushPendingStreamTokens(onToken: onToken)
+        if let ctx = activeStreamCtx, ctx.streamedText.isEmpty && !collected.text.isEmpty {
+            appendStreamToken(collected.text, onToken: onToken)
+            flushPendingStreamTokens(onToken: onToken)
+        }
+
+        if kind == "agy", !didRetryLiveModelRefresh, collected.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let combinedErr = ((collected.cliError ?? "") + "\n" + collected.stderr).lowercased()
+            if combinedErr.contains("not recognized as a known model")
+                || combinedErr.contains("invalid model selection")
+                || combinedErr.contains("plan model not specified")
+                || combinedErr.contains("unknown model") {
+                // Force-refresh live `agy models` and retry with a guaranteed valid live model slug (NEVER omit `--model`)
+                await LocalEcosystemDiscovery.shared.refreshLiveModels(for: "agy", force: true)
+                let freshLive = ACPLiveModelRegistry.ids(for: "agy")
+                let retrySlug = ACPAgentSession.resolveLiveAGYModel(trimmedModel, liveModels: freshLive)
+                    ?? freshLive.first(where: { !$0.lowercased().contains("orchestrator") })
+                    ?? freshLive.first
+                if let retrySlug, !retrySlug.isEmpty, retrySlug != resolvedAGYSlug {
+                    NSLog("⚠️ [streamHeadlessCLISubscription] agy rejected model '%@' — retrying with fresh live model '%@'", resolvedAGYSlug, retrySlug)
+                    try await streamHeadlessCLISubscription(
+                        cliURI: cliURI,
+                        prompt: prompt,
+                        attachments: attachments,
+                        systemPrompt: systemPrompt,
+                        conversationHistory: conversationHistory,
+                        model: retrySlug,
+                        tools: tools,
+                        didRetryLiveModelRefresh: true,
+                        onToken: onToken,
+                        onToolCall: onToolCall
+                    )
+                    return
                 }
             }
         }
@@ -8626,7 +9601,7 @@ final class AIClient: ObservableObject {
             throw NSError(domain: "CLIBridge", code: code, userInfo: [NSLocalizedDescriptionKey: collected.stderr.isEmpty ? "\(kind) CLI exited with code \(collected.exitCode)" : String(collected.stderr.prefix(400))])
         }
 
-        if let onToolCall, tools != nil {
+        if usesMicroCodeXMLTools, let onToolCall {
             let extracted = Self.extractAiPassToolCalls(from: collected.text)
             for tc in extracted {
                 onToolCall(tc)

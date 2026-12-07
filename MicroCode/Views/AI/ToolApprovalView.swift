@@ -119,27 +119,58 @@ struct ToolApprovalView: View {
                     
                     Spacer()
                     
-                    // Always Allow Button
-                    Button(action: {
-                        manager.alwaysAllow(toolName: request.toolName)
-                    }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "lock.open")
-                                .font(.system(size: 8.5))
-                            Text("Always Allow")
-                                .font(.system(size: 10.5, weight: .medium))
+                    // Always Allow Prefix (for shell commands) or Always Allow Tool
+                    if (request.toolName == "shell" || request.toolName == "run_command"),
+                       request.riskLevel != .critical,
+                       let cmd = request.arguments["command"] ?? request.arguments["CommandLine"],
+                       let suggestedPrefix = ToolApprovalManager.suggestedPrefixPattern(for: cmd) {
+                        Button(action: {
+                            manager.alwaysAllowCommandPrefix(suggestedPrefix)
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark.shield")
+                                    .font(.system(size: 8.5))
+                                Text("Allow '\(suggestedPrefix)'")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(.accentColor)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.accentColor.opacity(0.10))
+                            .cornerRadius(5)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .stroke(Color.accentColor.opacity(0.25), lineWidth: 0.5)
+                            )
                         }
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.04))
-                        .cornerRadius(5)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
-                        )
+                        .buttonStyle(.plain)
+                        .help("Auto-approve future shell commands matching '\(suggestedPrefix)'")
                     }
-                    .buttonStyle(.plain)
+
+                    // Always Allow Button (hidden for .critical destructive operations)
+                    if request.riskLevel != .critical {
+                        Button(action: {
+                            manager.alwaysAllow(toolName: request.toolName)
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "lock.open")
+                                    .font(.system(size: 8.5))
+                                Text("Always Allow")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.white.opacity(0.04))
+                            .cornerRadius(5)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
                     
                     // Approve Button (Native Accent Button)
                     Button(action: {
@@ -220,6 +251,18 @@ struct ToolApprovalModePickerView: View {
                                 Spacer()
                                 Image(systemName: "checkmark")
                             }
+                        }
+                    }
+                }
+            }
+            if !manager.allowedCommandPrefixes.isEmpty {
+                Divider()
+                Section("Allowed Shell Prefixes (\(manager.allowedCommandPrefixes.count))") {
+                    ForEach(manager.allowedCommandPrefixes, id: \.self) { prefix in
+                        Button(role: .destructive) {
+                            manager.removeCommandPrefix(prefix)
+                        } label: {
+                            Label("Remove '\(prefix)'", systemImage: "minus.circle")
                         }
                     }
                 }

@@ -43,7 +43,12 @@ final class DeviceStreamDecoder {
     /// Feed raw H.264 Annex B data (may contain multiple NAL units).
     /// This handles start code detection, NAL unit extraction, and
     /// SPS/PPS tracking automatically.
+    private static let maxNALBufferBytes = 4 * 1024 * 1024
+
     func decodeNALUnit(_ data: Data) {
+        if nalBuffer.count + data.count > Self.maxNALBufferBytes {
+            nalBuffer.removeAll(keepingCapacity: false)
+        }
         nalBuffer.append(data)
         extractAndProcessNALUnits()
     }
@@ -201,17 +206,7 @@ final class DeviceStreamDecoder {
         }
 
         // Create format description from SPS/PPS
-        let spsPointer = [UInt8](sps)
-        let ppsPointer = [UInt8](pps)
-
         var newFormat: CMVideoFormatDescription?
-        let parameterSetPointers: [UnsafePointer<UInt8>] = spsPointer.withUnsafeBufferPointer { spsBuf in
-            ppsPointer.withUnsafeBufferPointer { ppsBuf in
-                [spsBuf.baseAddress!, ppsBuf.baseAddress!]
-            }
-        }
-
-        // We need stable pointers for the C API
         let spsArray = [UInt8](sps)
         let ppsArray = [UInt8](pps)
         let parameterSetSizes = [spsArray.count, ppsArray.count]
@@ -298,31 +293,31 @@ final class DeviceStreamDecoder {
         }
         avccData.replaceSubrange(4..<4 + nalData.count, with: nalData)
 
-        // Create CMBlockBuffer
+        // Create CMBlockBuffer using CoreFoundation-owned memory (avoids Swift/CF allocator mismatch & leaks)
         var blockBuffer: CMBlockBuffer?
         let avccCount = avccData.count
-        avccData.withUnsafeMutableBytes { rawPtr in
-            guard let baseAddress = rawPtr.baseAddress else { return }
-            let memoryBlock = UnsafeMutableRawPointer.allocate(
-                byteCount: avccCount,
-                alignment: MemoryLayout<UInt8>.alignment
-            )
-            memoryBlock.copyMemory(from: baseAddress, byteCount: avccCount)
-
-            CMBlockBufferCreateWithMemoryBlock(
-                allocator: kCFAllocatorDefault,
-                memoryBlock: memoryBlock,
-                blockLength: avccCount,
-                blockAllocator: kCFAllocatorDefault,
-                customBlockSource: nil,
-                offsetToData: 0,
-                dataLength: avccCount,
-                flags: 0,
-                blockBufferOut: &blockBuffer
+        let createStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: avccCount,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: avccCount,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &blockBuffer
+        )
+        guard createStatus == kCMBlockBufferNoErr, let buffer = blockBuffer else { return }
+        let copyStatus: OSStatus = avccData.withUnsafeBytes { rawPtr in
+            guard let baseAddress = rawPtr.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+            return CMBlockBufferReplaceDataBytes(
+                with: baseAddress,
+                blockBuffer: buffer,
+                offsetIntoDestination: 0,
+                dataLength: avccCount
             )
         }
-
-        guard let buffer = blockBuffer else { return }
+        guard copyStatus == kCMBlockBufferNoErr else { return }
 
         // Create CMSampleBuffer with real microsecond PTS (masking scrcpy top 2 flags bits)
         var sampleBuffer: CMSampleBuffer?

@@ -13,6 +13,7 @@
 import SwiftUI
 import Combine
 import MicroCodeSupport
+import MicroCodeAgentKit
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
@@ -22,9 +23,28 @@ import AVFoundation
 
 // MARK: - Unified Agent Workspace Bar State
 
+enum AgentWorkspaceKind: String, CaseIterable {
+    case work = "work"
+    case code = "code"
+}
+
 @MainActor
 final class AgentWorkspaceBarState: ObservableObject {
     static let shared = AgentWorkspaceBarState()
+
+    private static let workspaceKindDefaultsKey = "microcode.agentWorkspaceKind"
+
+    @Published var workspaceKind: AgentWorkspaceKind = {
+        if let raw = UserDefaults.standard.string(forKey: "microcode.agentWorkspaceKind"),
+           let parsed = AgentWorkspaceKind(rawValue: raw) {
+            return parsed
+        }
+        return .code
+    }() {
+        didSet {
+            UserDefaults.standard.set(workspaceKind.rawValue, forKey: Self.workspaceKindDefaultsKey)
+        }
+    }
 
     @Published var isPlanMode: Bool = false
     @Published var isPaperMode: Bool = false
@@ -104,6 +124,10 @@ final class AgentWorkspaceBarState: ObservableObject {
 
     static func switchToACPConfig(_ config: ACPAgentConfig, appState: AppState) {
         let acpHost = ACPHostService.shared
+        let prevMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? ""
+        if !prevMode.isEmpty && prevMode != "acp" {
+            UserDefaults.standard.set(prevMode, forKey: "lastNativeKeyMode")
+        }
         UserDefaults.standard.set("acp", forKey: "aiKeyMode")
         acpHost.activeAgentId = config.id
         let engineId = config.type.engineId
@@ -119,11 +143,14 @@ final class AgentWorkspaceBarState: ObservableObject {
     static func switchToNativeAgent(appState: AppState) {
         let acpHost = ACPHostService.shared
         let agent = AgentService.shared
-        let mode = UserDefaults.standard.string(forKey: "aiKeyMode").flatMap { $0 == "acp" ? nil : $0 } ?? "direct"
+        let savedNative = UserDefaults.standard.string(forKey: "lastNativeKeyMode")
+        let fallback = SubscriptionAuthManager.shared.hasAnyConnected ? "subscription" : "direct"
+        let mode = (savedNative?.isEmpty == false && savedNative != "acp") ? savedNative! : fallback
         acpHost.stopActiveAgent()
         agent.isLoading = false
         acpHost.activeAgentId = nil
         UserDefaults.standard.set(mode, forKey: "aiKeyMode")
+        UserDefaults.standard.set(mode, forKey: "lastNativeKeyMode")
         if mode == "subscription" {
             if let first = SubscriptionAuthManager.shared.connectedModelInfos().first {
                 appState.aiProvider = first.aiProviderID
@@ -286,6 +313,7 @@ struct AIAgentView: View {
     @State private var showProjectDropdown = false
     @State private var showSubAgentDropdown = false
     @State private var showingAddServerSheet = false
+    @State private var subscriptionLoginProvider: SubscriptionProviderType? = nil
     @State private var selectedSubAgentType: String = "main"
     @State private var localIsPlanMode = false
     @State private var localIsTaskMode = false
@@ -505,16 +533,8 @@ struct AIAgentView: View {
         if rawMode == "subscription" || rawMode == "direct" || rawMode == "cloud" || rawMode == "local" || rawMode == "enterprise" {
             return nil
         }
-        if appState.aiProvider == "agy" {
-            return acpHost.registeredConfigs.first(where: { $0.type == .agy })
-        } else if appState.aiProvider == "codex" {
-            return acpHost.registeredConfigs.first(where: { $0.type == .codexEngine })
-        } else if appState.aiProvider == "claude_code" {
-            return acpHost.registeredConfigs.first(where: { $0.type == .claudeCode })
-        } else if appState.aiProvider == "opencode" {
-            return acpHost.registeredConfigs.first(where: { $0.type == .openCode })
-        } else if appState.aiProvider == "zed" {
-            return acpHost.registeredConfigs.first(where: { $0.type == .zedEngine })
+        if let matchedType = ACPAgentType.allCases.first(where: { $0.engineId == appState.aiProvider }) {
+            return acpHost.registeredConfigs.first(where: { $0.type == matchedType })
         }
         return nil
     }
@@ -638,7 +658,6 @@ struct AIAgentView: View {
     private var currentModelDisplayName: String {
         if let activeAgent = activeExternalAgentConfig {
             let engineId = activeAgent.type.engineId
-            let providerName = activeAgentShortName(for: activeAgent)
             let engineModels = LocalEcosystemDiscovery.shared.models(for: engineId)
             let modelName: String = {
                 if let matched = engineModels.first(where: { $0.id == appState.aiModel }) {
@@ -652,40 +671,41 @@ struct AIAgentView: View {
                 }
                 return appState.aiModel.isEmpty ? activeAgent.name : AIModelCatalog.formatModelName(appState.aiModel)
             }()
-            return "\(providerName) : \(modelName)"
+            let cleanModel = ModelPickerLabelFormatter.cleanModelName(modelName, stripProviderPrefix: true, stripEffort: false)
+            let shortAgent = activeAgentShortName(for: activeAgent)
+            if cleanModel.lowercased().contains(shortAgent.lowercased()) || cleanModel == activeAgent.name {
+                return cleanModel
+            }
+            return "\(shortAgent) · \(cleanModel)"
         }
         
         if currentExecutionMode == .enterprise, let prof = EnterpriseAIAuthService.shared.activeProfile {
             let modelName = appState.aiModel.isEmpty ? prof.defaultModel : appState.aiModel
-            return "\(prof.name) : \(modelName)"
+            return ModelPickerLabelFormatter.cleanModelName(modelName, stripProviderPrefix: true, stripEffort: true)
         }
         if currentKeyMode == "subscription" {
             let activeSub = UserDefaults.standard.string(forKey: "subscriptionActiveProvider")
             let provType = activeSub.flatMap { SubscriptionProviderType(rawValue: $0) }
-            let (provName, modelName): (String, String) = {
+            let rawModelName: String = {
                 if let info = SubscriptionAuthManager.shared.findModel(id: appState.aiModel, provider: provType) {
-                    let pName = provType?.displayName.components(separatedBy: " ").first ?? "Subscription"
-                    return (pName, info.name)
+                    return info.name
                 }
                 if let info = SubscriptionAuthManager.shared.findModel(id: appState.aiModel) {
-                    return (info.provider.displayName.components(separatedBy: " ").first ?? "Subscription", info.name)
+                    return info.name
                 }
-                let fallbackModel = appState.aiModel.isEmpty ? "Default Model" : AIModelCatalog.formatModelName(appState.aiModel)
-                return ("Subscription", fallbackModel)
+                return appState.aiModel.isEmpty ? "Default Model" : AIModelCatalog.formatModelName(appState.aiModel)
             }()
-            return "\(provName) : \(modelName)"
+            return ModelPickerLabelFormatter.cleanModelName(rawModelName, stripProviderPrefix: true, stripEffort: true)
         } else if currentExecutionMode == .local || appState.aiProvider == "local" {
-            let modelName = LocalLLMService.shared.availableModels.first(where: { $0.id == appState.aiModel })?.displayName ?? (appState.aiModel.isEmpty ? "Local Model" : appState.aiModel)
-            return "Local : \(modelName)"
+            let strippedID = appState.aiModel.components(separatedBy: "||").last ?? appState.aiModel
+            let modelName = LocalLLMService.shared.availableModels.first(where: { $0.id == strippedID || $0.id == appState.aiModel })?.displayName
+                ?? (strippedID.isEmpty ? "Local Model" : strippedID)
+            return ModelPickerLabelFormatter.cleanModelName(modelName, stripProviderPrefix: true, stripEffort: true)
         } else {
             let modelDef = AIModelCatalog.shared.model(id: appState.aiModel)
             let fallbackName = AIModelCatalog.shared.provider(appState.aiProvider)?.models.first?.name
-            let resolvedModelName = modelDef?.name ?? (appState.aiModel.isEmpty ? fallbackName : nil)
-            return AIModelCatalog.formatFullDisplayName(
-                provider: appState.aiProvider,
-                modelId: appState.aiModel,
-                modelName: resolvedModelName
-            )
+            let resolvedModelName = modelDef?.name ?? (appState.aiModel.isEmpty ? fallbackName : nil) ?? AIModelCatalog.formatModelName(appState.aiModel)
+            return ModelPickerLabelFormatter.cleanModelName(resolvedModelName, stripProviderPrefix: true, stripEffort: true)
         }
     }
     
@@ -826,6 +846,8 @@ struct AIAgentView: View {
                                             isLoading: agent.isLoading,
                                             domain: agent.domain,
                                             currentToolExecution: agent.currentToolExecution,
+                                            liveShellExecutions: agent.activeLiveShellExecutions,
+                                            rowAppearance: ChatRowAppearance.from(appState),
                                             hasEarlierMessages: agent.hasEarlierMessages,
                                             queuedMessages: agent.messageQueue,
                                             activeChatId: agent.activeChatId,
@@ -1025,6 +1047,9 @@ struct AIAgentView: View {
         .sheet(isPresented: $subAgentHarness.showSquadBuilderSheet) {
             AgentSquadBuilderSheet()
         }
+        .sheet(item: $subscriptionLoginProvider) { prov in
+            WebSubscriptionLoginSheet(provider: prov)
+        }
         .onChange(of: unifiedBarState.clearChatAttachmentsTrigger) { _ in
             if usesUnifiedWindowToolbar {
                 attachments.removeAll()
@@ -1121,45 +1146,154 @@ struct AIAgentView: View {
         }
     }
 
-    // MARK: - Centered Empty State View
-    private var centeredEmptyStateView: some View {
-        VStack(spacing: 0) {
-            Spacer()
-            
-            VStack(alignment: .leading, spacing: 8) {
-                // Project Workspace Pill Selector
-                Button(action: {
-                    if sessionScope == .editor { showProjectDropdown.toggle() }
-                }) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                        Text(currentProjectName)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.primary.opacity(0.85))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                            .foregroundColor(.secondary.opacity(0.7))
+    // MARK: - Centered Empty State View (Separated Work vs Code Agent)
+    private var isWorkMode: Bool {
+        sessionScope == .editor && unifiedBarState.workspaceKind == .work
+    }
+
+    private var emptyStateGreetingText: String {
+        if sessionScope == .science {
+            return "MicroCode Science Workspace"
+        }
+        let accountName = AuthService.shared.currentUser?.displayName
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawName: String
+        if !accountName.isEmpty && accountName.lowercased() != "user" {
+            rawName = accountName
+        } else {
+            rawName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let firstName = rawName
+            .components(separatedBy: CharacterSet.whitespaces)
+            .first(where: { !$0.isEmpty }) ?? ""
+
+        if isWorkMode {
+            return firstName.isEmpty ? "How can I help today?" : "How can I help, \(firstName)?"
+        }
+        if !currentProjectName.isEmpty && currentProjectName != "No Folder" {
+            return "What are we building in \(currentProjectName)?"
+        }
+        return firstName.isEmpty ? "What are we building today?" : "What are we building, \(firstName)?"
+    }
+
+    private var emptyStateSubtitleText: String {
+        if sessionScope == .science {
+            return "Explore datasets, run computations, and analyze literature in one place."
+        }
+        if isWorkMode {
+            return "Ask anything, draft documents, summarize files, or organize your work."
+        }
+        if !currentProjectName.isEmpty && currentProjectName != "No Folder" {
+            return "Edit code, run commands, inspect diffs, or delegate to coding agents in \(currentProjectName)."
+        }
+        return "Edit code, run commands, inspect diffs, or delegate to coding agents."
+    }
+
+    @ViewBuilder
+    private var coWorkStarterChips: some View {
+        let starters: [(icon: String, title: String, prompt: String)] = isWorkMode
+            ? [
+                ("doc.text", "Draft a document", "Help me write a clear, well-structured document about: "),
+                ("doc.text.magnifyingglass", "Summarize a file", "Summarize the attached document or notes into key takeaways and action items."),
+                ("tablecells", "Organize data", "Help me structure and analyze this data into a clean table or report: "),
+                ("lightbulb", "Brainstorm & research", "Let's research and brainstorm structured ideas on: ")
+            ]
+            : [
+                ("checkmark.circle", "Review changes", "Review the recent changes in this workspace and highlight any bugs, regressions, or improvements."),
+                ("magnifyingglass", "Investigate issue", "Help me investigate and fix an issue in this project: "),
+                ("list.bullet.indent", "Plan a feature", "Let's design and plan a new feature together before editing any files: "),
+                ("doc.text", "Explain codebase", "Give me a concise architecture map of this project and its key entry points.")
+            ]
+        HStack(spacing: 8) {
+            ForEach(starters, id: \.title) { item in
+                Button {
+                    inputText = item.prompt
+                    isInputFocused = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: item.icon)
+                            .font(.system(size: 10.5, weight: .regular))
+                            .foregroundColor(.secondary.opacity(0.85))
+                        Text(item.title)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundColor(.primary.opacity(0.82))
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.primary.opacity(0.04))
-                    .cornerRadius(6)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.primary.opacity(0.04))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(Color.primary.opacity(0.09), lineWidth: 0.7)
+                    )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(sessionScope == .science)
-                .popover(isPresented: $showProjectDropdown, arrowEdge: .top) {
-                    ProjectWorkspaceSelectorMenu(isPresented: $showProjectDropdown)
-                        .environmentObject(appState)
-                }
-                .padding(.leading, 2)
+            }
+        }
+    }
 
-                // Feature #8: "Where Was I?" Instant Project Briefing Card
-                if sessionScope == .editor, let briefing = agent.projectBriefing, appState.isCurrentAIConnected {
+    private var centeredEmptyStateView: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 32)
+
+            // MicroCode Work / Code Hero
+            VStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    if let appIcon = NSApp.applicationIconImage {
+                        Image(nsImage: appIcon)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 16, height: 16)
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    Text(sessionScope == .science ? "MicroCode Science" : (isWorkMode ? "MicroCode Work" : "MicroCode Agent"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary.opacity(0.9))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.primary.opacity(0.055))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+                )
+
+                Text(emptyStateGreetingText)
+                    .font(.system(size: 24, weight: .semibold))
+                    .tracking(-0.4)
+                    .foregroundColor(.primary.opacity(0.95))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+
+                Text(emptyStateSubtitleText)
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundColor(.secondary.opacity(0.85))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 26)
+
+            VStack(alignment: .leading, spacing: 8) {
+                // Show Project Briefing ONLY in Code Agent mode when there are actionable uncommitted files or pending tasks
+                if sessionScope == .editor,
+                   !isWorkMode,
+                   let briefing = agent.projectBriefing,
+                   appState.isCurrentAIConnected,
+                   (!briefing.modifiedFiles.isEmpty || !briefing.pendingTasks.isEmpty),
+                   !briefing.lastConversationSummary.contains("Execution error"),
+                   !briefing.lastConversationSummary.contains("HTTP 40") {
                     projectBriefingCardView(briefing)
                 }
-                
+
                 activeAgentStatusHUD
 
                 securityAndFailoverAlertsBar
@@ -1202,14 +1336,20 @@ struct AIAgentView: View {
                     .transition(.opacity)
                     .padding(.bottom, 4)
                 }
-                
-                // Clean Floating Input Box
+
+                // CoWork Floating Composer Card
                 inputCardView
+
+                if sessionScope == .editor {
+                    coWorkStarterChips
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.top, 8)
+                }
             }
-            .frame(maxWidth: 880)
+            .frame(maxWidth: 760)
             .padding(.horizontal, 28)
-            
-            Spacer()
+
+            Spacer(minLength: 48)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1620,16 +1760,6 @@ struct AIAgentView: View {
 
                             Button {
                                 withAnimation(.easeInOut(duration: 0.2)) {
-                                    isTaskMode = true; activeTaskTab = 7
-                                    isPlanMode = false; planManager.isPlanVisible = false
-                                    isPaperMode = false; isCellMode = false; isWalkthroughMode = false; isPlanFullscreen = false
-                                }
-                            } label: {
-                                Label("Background Worktree Agents", systemImage: "arrow.triangle.branch")
-                            }
-
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
                                     isTaskMode = true; activeTaskTab = 4
                                     isPlanMode = false; planManager.isPlanVisible = false
                                     isPaperMode = false; isCellMode = false; isWalkthroughMode = false; isPlanFullscreen = false
@@ -1648,24 +1778,30 @@ struct AIAgentView: View {
                                 Label("Diagnostic Logs (\(agent.activityLog.count))", systemImage: "terminal")
                             }
 
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    isTaskMode = true; activeTaskTab = 5
-                                    isPlanMode = false; planManager.isPlanVisible = false
-                                    isPaperMode = false; isCellMode = false; isWalkthroughMode = false; isPlanFullscreen = false
-                                }
-                            } label: {
-                                Label("Audit Log (Flight Recorder)", systemImage: "shield.checkered")
-                            }
+                            Divider()
 
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    isTaskMode = true; activeTaskTab = 6
-                                    isPlanMode = false; planManager.isPlanVisible = false
-                                    isPaperMode = false; isCellMode = false; isWalkthroughMode = false; isPlanFullscreen = false
+                            Menu {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        isTaskMode = true; activeTaskTab = 5
+                                        isPlanMode = false; planManager.isPlanVisible = false
+                                        isPaperMode = false; isCellMode = false; isWalkthroughMode = false; isPlanFullscreen = false
+                                    }
+                                } label: {
+                                    Label("Audit Log (Flight Recorder)", systemImage: "shield.checkered")
+                                }
+
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        isTaskMode = true; activeTaskTab = 6
+                                        isPlanMode = false; planManager.isPlanVisible = false
+                                        isPaperMode = false; isCellMode = false; isWalkthroughMode = false; isPlanFullscreen = false
+                                    }
+                                } label: {
+                                    Label("Consensus Engine", systemImage: "checkmark.shield")
                                 }
                             } label: {
-                                Label("Consensus Engine", systemImage: "checkmark.shield")
+                                Label("Advanced & Experimental", systemImage: "flask")
                             }
                         } label: {
                             Text(secondaryLabel)
@@ -1691,8 +1827,7 @@ struct AIAgentView: View {
                         }
 
                         if appState.agentMode {
-                            if let external = activeExternalAgentConfig,
-                               external.type == .codexEngine || external.type == .claudeCode || external.type == .agy {
+                            if let external = activeExternalAgentConfig {
                                 Menu {
                                     ForEach(ACPPermissionMode.allCases, id: \.self) { mode in
                                         Button {
@@ -1708,7 +1843,7 @@ struct AIAgentView: View {
                                 }
                                 .disabled(agent.isLoading)
                                 .help("Autonomy for \(external.name): \(external.permissionMode.cliBehaviorSummary)")
-                            } else if activeExternalAgentConfig == nil {
+                            } else {
                                 ToolApprovalModePickerView(manager: toolApprovalManager)
                             }
                         }
@@ -1983,16 +2118,16 @@ struct AIAgentView: View {
             .fixedSize(horizontal: true, vertical: false)
             .help("Return to AI Chat")
 
-            HStack(spacing: 6) {
-                Image(systemName: "list.bullet.clipboard.fill")
-                    .font(.system(size: 12))
-                    .foregroundColor(.accentColor)
+            HStack(spacing: 5) {
+                Image(systemName: "list.bullet.clipboard")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
                 
-                Text("Implementation Plan")
-                    .font(.system(size: 12, weight: .bold))
+                Text("Plan")
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.primary)
                     .lineLimit(1)
-                    .layoutPriority(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 
                 if let plan = planManager.currentPlan {
                     approvalBadge(for: plan.approvalState)
@@ -2000,10 +2135,6 @@ struct AIAgentView: View {
             }
             
             Spacer(minLength: 4)
-
-            if usesUnifiedWindowToolbar && appState.agentMode {
-                autonomyControlView
-            }
             
             if let plan = planManager.currentPlan {
                 Button(action: {
@@ -2145,31 +2276,39 @@ struct AIAgentView: View {
                             .lineSpacing(3)
                     }
                     
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         HStack(spacing: 4) {
                             Image(systemName: "calendar")
-                                .font(.system(size: 10))
+                                .font(.system(size: 9.5))
                             Text(plan.createdAt, style: .date)
                                 .font(.system(size: 10, design: .monospaced))
+                                .lineLimit(1)
                         }
                         .foregroundColor(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                         
                         HStack(spacing: 4) {
                             Image(systemName: "clock")
-                                .font(.system(size: 10))
+                                .font(.system(size: 9.5))
                             Text(plan.createdAt, style: .time)
                                 .font(.system(size: 10, design: .monospaced))
+                                .lineLimit(1)
                         }
                         .foregroundColor(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                        
+                        Spacer(minLength: 4)
                         
                         if plan.totalSteps > 0 {
                             HStack(spacing: 4) {
                                 Image(systemName: "checklist")
-                                    .font(.system(size: 10))
-                                Text("\(plan.completedSteps)/\(plan.totalSteps) steps completed (\(Int(plan.progress * 100))%)")
+                                    .font(.system(size: 9.5))
+                                Text("\(plan.completedSteps)/\(plan.totalSteps) steps (\(Int(plan.progress * 100))%)")
                                     .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .lineLimit(1)
                             }
-                            .foregroundColor(plan.progress >= 1.0 ? .green : .accentColor)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundColor(plan.progress >= 1.0 ? .green : .secondary)
                         }
                     }
                     .padding(.top, 4)
@@ -2484,9 +2623,18 @@ struct AIAgentView: View {
                 }
                 
                 if let fileLink = step.fileLink, !fileLink.isEmpty {
+                    let cleanPath = fileLink.replacingOccurrences(of: "file://", with: "")
+                    let displayPath: String = {
+                        if let ws = appState.workspaceFolder?.path, !ws.isEmpty {
+                            let prefix = ws.hasSuffix("/") ? ws : ws + "/"
+                            if cleanPath.hasPrefix(prefix) {
+                                return String(cleanPath.dropFirst(prefix.count))
+                            }
+                        }
+                        return cleanPath
+                    }()
                     Button(action: {
                         if !PreviewDockService.shared.openFileFromReference(fileLink, workspacePath: appState.workspaceFolder?.path) {
-                            let cleanPath = fileLink.replacingOccurrences(of: "file://", with: "")
                             let targetURL: URL
                             if cleanPath.hasPrefix("/") {
                                 targetURL = URL(fileURLWithPath: cleanPath)
@@ -2498,16 +2646,18 @@ struct AIAgentView: View {
                             PreviewDockService.shared.openFile(url: targetURL, makeActive: true)
                         }
                     }) {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 4) {
                             Image(systemName: "arrow.up.right.square")
                                 .font(.system(size: 9))
-                            Text(fileLink.replacingOccurrences(of: "file://", with: ""))
+                            Text(displayPath)
                                 .font(.system(size: 10, design: .monospaced))
-                                .underline()
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
-                        .foregroundColor(.accentColor)
+                        .foregroundColor(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .help(cleanPath)
                     .padding(.top, 2)
                 }
             }
@@ -2686,8 +2836,6 @@ struct AIAgentView: View {
                             taskEditorTab("Audit", icon: "airplane.circle", idx: 5)
                         } else if activeTaskTab == 6 {
                             taskEditorTab("Consensus", icon: "shield.checkered", idx: 6)
-                        } else if activeTaskTab == 7 {
-                            taskEditorTab("PNS 24/7", icon: "point.3.connected.trianglepath.dotted", idx: 7)
                         }
                     }
                     .padding(.vertical, 2)
@@ -2965,10 +3113,6 @@ struct AIAgentView: View {
             } else if activeTaskTab == 6 {
                 // Phase 1: Dual-Agent Consensus Engine
                 ConsensusEngineView()
-            } else if activeTaskTab == 7 {
-                // PNS — Pseudo Neural System 24/7 Console
-                PNSNeuralDashboardView()
-                    .environmentObject(appState)
             }
         }
         .onAppear { loadTaskFiles() }
@@ -3165,133 +3309,288 @@ struct AIAgentView: View {
         agent.setWorkspace(workspace)
     }
     
-    // MARK: - Input Area
-    
+    // MARK: - Input Area (2-Tier Calm Composer)
+
+    @ViewBuilder
+    private var composerContextHeaderStrip: some View {
+        let hasActiveScopeGuard = !scopeGuard.lockedPaths.isEmpty || scopeGuard.strictMentionOnlyScope
+        let hasSpecializedSubAgent = selectedSubAgentType != "main"
+        HStack(spacing: 6) {
+            Button(action: {
+                if sessionScope == .editor { showProjectDropdown.toggle() }
+            }) {
+                HStack(spacing: 5) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 10.5, weight: .regular))
+                        .foregroundColor(.secondary.opacity(0.85))
+                    Text(currentProjectName)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.primary.opacity(0.86))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7.5, weight: .semibold))
+                        .foregroundColor(.secondary.opacity(0.65))
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.primary.opacity(0.045))
+                .cornerRadius(6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(sessionScope == .science)
+            .popover(isPresented: $showProjectDropdown, arrowEdge: .top) {
+                ProjectWorkspaceSelectorMenu(isPresented: $showProjectDropdown)
+                    .environmentObject(appState)
+            }
+            .help("Switch Active Workspace Folder")
+
+            Text("·")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.secondary.opacity(0.45))
+
+            AgentTargetEnvironmentMenu(showingAddServer: $showingAddServerSheet)
+                .fixedSize()
+
+            Spacer(minLength: 4)
+
+            if hasActiveScopeGuard {
+                scopeLockMenuPill
+            }
+
+            if hasSpecializedSubAgent {
+                subAgentPickerButton
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+    }
+
     @ViewBuilder
     private var inputCardView: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // Antigravity-style inline attachment & @context strip at top of composer card
-            if isDropTargeted {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.down.doc.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.accentColor)
-                    Text("Drop PDF, Code, Images, or Folders to attach instantly")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.accentColor)
-                    Spacer()
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-            }
-
-            if !attachments.isEmpty || isIngestingAttachments || !contextProviderService.attachedContexts.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !attachments.isEmpty || isIngestingAttachments {
-                        attachmentsBar
-                    }
-                    if !contextProviderService.attachedContexts.isEmpty {
-                        attachedContextsBar
-                    }
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            // Tier 1: Code Agent Workspace & Target Strip (Hidden in clean Work Chat unless a subagent/scope badge is active)
+            if sessionScope == .editor && !isWorkMode {
+                composerContextHeaderStrip
                 Divider()
-                    .opacity(0.25)
+                    .opacity(0.14)
+            } else if selectedSubAgentType != "main" {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 4)
+                    subAgentPickerButton
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                Divider()
+                    .opacity(0.14)
             }
 
-            // Native AppKit Auto-Growing & Scrollable Prompt Editor (1 line -> ~240pt dynamic growth, then smooth NSScrollView with scrollbar)
-            DynamicGrowingPromptEditor(
-                text: $inputText,
-                isFocused: $isInputFocused,
-                measuredHeight: $composerDynamicHeight,
-                placeholder: composerPlaceholderText,
-                minHeight: 24,
-                maxHeight: 240,
-                onSubmit: {
-                    if showSlashSuggestions && !slashCommandService.suggestions.isEmpty {
-                        let cmd = slashCommandService.suggestions[min(slashSelectedIndex, slashCommandService.suggestions.count - 1)]
-                        showSlashSuggestions = false
-                        slashSelectedIndex = 0
-                        let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if trimmed == "/\(cmd.rawValue)" && !cmd.requiresArgument {
-                            sendMessage()
+            // Tier 2: Prompt Editor + Minimal Action Strip
+            VStack(alignment: .leading, spacing: 8) {
+                if isDropTargeted {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.doc.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.accentColor)
+                        Text("Drop PDF, Code, Images, or Folders to attach instantly")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.accentColor)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                }
+
+                if !attachments.isEmpty || isIngestingAttachments || !contextProviderService.attachedContexts.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !attachments.isEmpty || isIngestingAttachments {
+                            attachmentsBar
+                        }
+                        if !contextProviderService.attachedContexts.isEmpty {
+                            attachedContextsBar
+                        }
+                    }
+                    Divider()
+                        .opacity(0.20)
+                }
+
+                // Native AppKit Auto-Growing & Scrollable Prompt Editor (1 line -> ~240pt dynamic growth, then smooth NSScrollView with scrollbar)
+                DynamicGrowingPromptEditor(
+                    text: $inputText,
+                    isFocused: $isInputFocused,
+                    measuredHeight: $composerDynamicHeight,
+                    placeholder: composerPlaceholderText,
+                    minHeight: 26,
+                    maxHeight: 240,
+                    onSubmit: {
+                        if showSlashSuggestions && !slashCommandService.suggestions.isEmpty {
+                            let cmd = slashCommandService.suggestions[min(slashSelectedIndex, slashCommandService.suggestions.count - 1)]
+                            showSlashSuggestions = false
+                            slashSelectedIndex = 0
+                            let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if trimmed == "/\(cmd.rawValue)" && !cmd.requiresArgument {
+                                sendMessage()
+                                return
+                            }
+                            inputText = "/\(cmd.rawValue) "
                             return
                         }
-                        inputText = "/\(cmd.rawValue) "
-                        return
+                        if !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty {
+                            sendMessage()
+                        }
+                    },
+                    onPasteboardAttachment: { pb in
+                        let consumed = ingestPasteboard(pb, allowPathStrings: !inputText.trimmingCharacters(in: .whitespaces).hasPrefix("/"))
+                        if consumed {
+                            isInputFocused = true
+                        }
+                        return consumed
+                    },
+                    onDropTargetChanged: { targeted in
+                        if isDropTargeted != targeted {
+                            isDropTargeted = targeted
+                        }
                     }
-                    if !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty {
-                        sendMessage()
+                )
+                .frame(height: composerDynamicHeight)
+                .padding(.horizontal, 2)
+                .padding(.top, 2)
+                .onChange(of: inputText) { newValue in
+                    slashCommandService.updateSuggestions(for: newValue)
+                    let shouldShowSlash = slashCommandService.isShowingSuggestions
+                    if showSlashSuggestions != shouldShowSlash {
+                        showSlashSuggestions = shouldShowSlash
                     }
-                },
-                onPasteboardAttachment: { pb in
-                    let consumed = ingestPasteboard(pb, allowPathStrings: !inputText.trimmingCharacters(in: .whitespaces).hasPrefix("/"))
-                    if consumed {
-                        isInputFocused = true
+                    if !shouldShowSlash && slashSelectedIndex != 0 {
+                        slashSelectedIndex = 0
                     }
-                    return consumed
-                },
-                onDropTargetChanged: { targeted in
-                    if isDropTargeted != targeted {
-                        isDropTargeted = targeted
+
+                    var nextShowContext = false
+                    var nextContextPrefix = contextSearchPrefix
+                    if newValue.count <= 2000, let atIdx = newValue.lastIndex(of: "@") {
+                        let afterAt = String(newValue[newValue.index(after: atIdx)...])
+                        if afterAt.count <= 48 && !afterAt.contains(" ") && !afterAt.contains("\n") && !afterAt.contains("/") && (atIdx == newValue.startIndex || newValue[newValue.index(before: atIdx)] == " " || newValue[newValue.index(before: atIdx)] == "\n") {
+                            nextShowContext = true
+                            nextContextPrefix = afterAt
+                        }
                     }
-                }
-            )
-            .frame(height: composerDynamicHeight)
-            .padding(.horizontal, 2)
-            .padding(.top, 2)
-            .onChange(of: inputText) { newValue in
-                slashCommandService.updateSuggestions(for: newValue)
-                let shouldShowSlash = slashCommandService.isShowingSuggestions
-                if showSlashSuggestions != shouldShowSlash {
-                    showSlashSuggestions = shouldShowSlash
-                }
-                if !shouldShowSlash && slashSelectedIndex != 0 {
-                    slashSelectedIndex = 0
-                }
-                
-                var nextShowContext = false
-                var nextContextPrefix = contextSearchPrefix
-                if newValue.count <= 2000, let atIdx = newValue.lastIndex(of: "@") {
-                    let afterAt = String(newValue[newValue.index(after: atIdx)...])
-                    if afterAt.count <= 48 && !afterAt.contains(" ") && !afterAt.contains("\n") && !afterAt.contains("/") && (atIdx == newValue.startIndex || newValue[newValue.index(before: atIdx)] == " " || newValue[newValue.index(before: atIdx)] == "\n") {
-                        nextShowContext = true
-                        nextContextPrefix = afterAt
+                    if showContextSuggestions != nextShowContext {
+                        showContextSuggestions = nextShowContext
+                    }
+                    if nextShowContext && contextSearchPrefix != nextContextPrefix {
+                        contextSearchPrefix = nextContextPrefix
                     }
                 }
-                if showContextSuggestions != nextShowContext {
-                    showContextSuggestions = nextShowContext
-                }
-                if nextShowContext && contextSearchPrefix != nextContextPrefix {
-                    contextSearchPrefix = nextContextPrefix
-                }
+
+                // Bottom Action Strip inside the Input Box
+                inputBottomToolbar
             }
-            
-            // Bottom Toolbar inside the Input Box (Single consolidated row)
-            inputBottomToolbar
+            .padding(.horizontal, 12)
+            .padding(.top, 9)
+            .padding(.bottom, 10)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(isDropTargeted ? Color.primary.opacity(0.09) : Color.white.opacity(0.04))
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .fill(isDropTargeted ? Color.primary.opacity(0.085) : Color.primary.opacity(0.035))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(isDropTargeted ? Color.primary.opacity(0.45) : (isInputFocused ? Color.primary.opacity(0.24) : Color.primary.opacity(0.10)), lineWidth: isDropTargeted ? 1.5 : 1)
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(isDropTargeted ? Color.primary.opacity(0.42) : (isInputFocused ? Color.primary.opacity(0.22) : Color.primary.opacity(0.10)), lineWidth: isDropTargeted ? 1.5 : 1)
         )
+        .background(alignment: .bottomLeading) {
+            // Single stable non-duplicated anchors for composer popovers (never inside ViewThatFits!)
+            HStack(spacing: 0) {
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .padding(.leading, 18)
+                    .padding(.bottom, 12)
+                    .popover(isPresented: $showSubAgentDropdown, arrowEdge: .top) {
+                        SubAgentSelectorMenu(
+                            selectedType: $selectedSubAgentType,
+                            isPresented: $showSubAgentDropdown
+                        )
+                        .environmentObject(appState)
+                    }
+
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .padding(.leading, 56)
+                    .padding(.bottom, 12)
+                    .popover(isPresented: $showModelPicker, arrowEdge: .top) {
+                        MicroCodeModelPickerPopover(
+                            isPresented: $showModelPicker,
+                            currentKeyMode: currentKeyMode,
+                            activeExternalAgentId: activeExternalAgentConfig?.type.engineId,
+                            hasActiveKey: { hasActiveKey($0) },
+                            onSelectSubscription: { subModel in
+                                switchToNativeMode(mode: "subscription")
+                                appState.aiProvider = subModel.aiProviderID
+                                appState.aiModel = subModel.modelID
+                                SubscriptionAuthManager.shared.activeProvider = subModel.provider
+                                UserDefaults.standard.set(subModel.provider.rawValue, forKey: "subscriptionActiveProvider")
+                                UserDefaults.standard.set("subscription", forKey: "aiKeyMode")
+                                appState.saveSettings()
+                            },
+                            onSelectBYOK: { providerID, modelID in
+                                switchToNativeMode(mode: "direct")
+                                setModel(providerID, modelID)
+                            },
+                            onSelectLocal: { modelID, endpoint, isMultiServer in
+                                switchToNativeMode(mode: "local")
+                                appState.aiProvider = "local"
+                                let effectiveID = (isMultiServer && endpoint != nil) ? "\(endpoint!)||\(modelID)" : modelID
+                                appState.aiModel = effectiveID
+                                if let ep = endpoint {
+                                    LocalLLMService.shared.selectModelAcrossServers(modelId: modelID, endpointHint: ep)
+                                    LocalLLMService.cachedEndpoint = ep
+                                }
+                                LocalLLMService.cachedModel = modelID
+                                appState.saveSettings()
+                            },
+                            onSelectACP: { engineID, modelID in
+                                switchToEngine(engineID, modelId: modelID)
+                            },
+                            onSelectCloud: { providerID, modelID in
+                                switchToNativeMode(mode: "cloud")
+                                appState.aiProvider = providerID
+                                appState.aiModel = modelID
+                                UserDefaults.standard.set("cloud", forKey: "aiKeyMode")
+                                appState.saveSettings()
+                            },
+                            onSelectEnterprise: { profileID, modelID in
+                                EnterpriseAIAuthService.shared.activateEnterpriseSelection(profileId: profileID, modelId: modelID)
+                            },
+                            onSignInSubscription: { prov in
+                                DispatchQueue.main.async {
+                                    subscriptionLoginProvider = prov
+                                }
+                            },
+                            onPromptCustomModel: { providerID, isSub in
+                                DispatchQueue.main.async {
+                                    promptCustomModel(provider: providerID, isSubscription: isSub)
+                                }
+                            },
+                            onOpenConnections: {
+                                showingAgentConnections = true
+                            },
+                            onOpenSettings: {
+                                appState.settingsSelectedTab = 2
+                                appState.showingSettingsDialog = true
+                            }
+                        )
+                        .environmentObject(appState)
+                    }
+            }
+        }
         .animation(.easeOut(duration: 0.12), value: composerDynamicHeight)
     }
-    
+
     private var composerPlaceholderText: String {
-        let isSplitOpen = previewDock.isDockVisible
-            || deviceRuntime.showingEmbeddedDeviceDock
-            || appState.agenticContextVisible
-            || isPlanMode
-            || planManager.isPlanVisible
-        if isSplitOpen || (measuredRootWidth > 0 && measuredRootWidth < 920) {
-            return "Ask anything, @ to mention, / for commands"
+        if isWorkMode {
+            return "Ask anything, attach documents, or describe a task…"
         }
-        return "Ask anything, @ to mention, / for commands — paste (⌘V) or drop files"
+        return "Ask anything, @ to mention, / for actions"
     }
 
     // MARK: - Compact Agent Activity & Queue Indicator
@@ -3626,8 +3925,7 @@ struct AIAgentView: View {
 
     @ViewBuilder
     private var autonomyControlView: some View {
-        if let external = activeExternalAgentConfig,
-           external.type == .codexEngine || external.type == .claudeCode || external.type == .agy {
+        if let external = activeExternalAgentConfig {
             Menu {
                 ForEach(ACPPermissionMode.allCases, id: \.self) { mode in
                     Button {
@@ -3657,14 +3955,14 @@ struct AIAgentView: View {
             .fixedSize()
             .disabled(agent.isLoading)
             .help("Autonomy for \(external.name): \(external.permissionMode.cliBehaviorSummary)")
-        } else if activeExternalAgentConfig == nil {
+        } else {
             ToolApprovalModePickerView(manager: toolApprovalManager)
                 .fixedSize()
         }
     }
 
     private var subAgentPickerButton: some View {
-        Button(action: { showSubAgentDropdown.toggle() }) {
+        Button(action: { showSubAgentDropdown = true }) {
             HStack(spacing: 3) {
                 let runningCount = SubAgentHarness.shared.activeSubagents.filter { $0.state == .running }.count
                 if runningCount > 0 {
@@ -3686,20 +3984,16 @@ struct AIAgentView: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .popover(isPresented: $showSubAgentDropdown, arrowEdge: .bottom) {
-            SubAgentSelectorMenu(
-                selectedType: $selectedSubAgentType,
-                isPresented: $showSubAgentDropdown
-            )
-            .environmentObject(appState)
-        }
+        .help("Change Active SubAgent Persona")
     }
 
     @ViewBuilder
     private func inputBottomToolbarRow(includeEnvPills: Bool, includeModePills: Bool) -> some View {
-        HStack(spacing: 5) {
+        let _ = includeEnvPills
+        HStack(spacing: 6) {
             plusActionMenu
                 .fixedSize()
+
             modelSelectorDropdown
 
             if usesUnifiedWindowToolbar, let activeAgent = activeExternalAgentConfig {
@@ -3718,19 +4012,10 @@ struct AIAgentView: View {
                 .help("Running via \(activeAgent.name). Click to return to Native AI.")
             }
 
-            if includeEnvPills && sessionScope == .editor {
-                scopeLockMenuPill
-                AgentTargetEnvironmentMenu(showingAddServer: $showingAddServerSheet)
-                    .fixedSize()
-            }
+            Spacer(minLength: 6)
 
-            Spacer(minLength: 4)
-
-            if includeModePills {
-                if usesUnifiedWindowToolbar && appState.agentMode {
-                    autonomyControlView
-                }
-                subAgentPickerButton
+            if includeModePills && usesUnifiedWindowToolbar && appState.agentMode && (!isWorkMode || activeExternalAgentConfig != nil) {
+                autonomyControlView
             }
 
             voiceInputButton
@@ -3842,14 +4127,23 @@ struct AIAgentView: View {
         VStack(alignment: .leading, spacing: 4) {
             if let failoverBanner = agent.lastFailoverBanner {
                 HStack(spacing: 6) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10.5))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(.orange)
                     Text(failoverBanner)
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(.primary.opacity(0.9))
-                        .lineLimit(1)
+                        .foregroundColor(.primary.opacity(0.95))
+                        .lineLimit(2)
                     Spacer()
+                    if agent.autoFailoverEnabled {
+                        Button("Disable Failover") {
+                            agent.autoFailoverEnabled = false
+                            agent.lastFailoverBanner = nil
+                        }
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(.orange)
+                        .buttonStyle(.plain)
+                    }
                     Button {
                         agent.lastFailoverBanner = nil
                     } label: {
@@ -3860,12 +4154,12 @@ struct AIAgentView: View {
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.primary.opacity(0.04))
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.10))
                 .cornerRadius(6)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.primary.opacity(0.1), lineWidth: 0.8)
+                        .stroke(Color.orange.opacity(0.32), lineWidth: 0.8)
                 )
             }
 
@@ -3957,11 +4251,11 @@ struct AIAgentView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 HStack(spacing: 4) {
-                    Image(systemName: "sparkles.rectangle.stack")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(.accentColor)
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.secondary)
                     Text("Project Briefing")
-                        .font(.system(size: 10.5, weight: .bold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundColor(.primary.opacity(0.9))
                 }
 
@@ -4008,16 +4302,20 @@ struct AIAgentView: View {
                 Button {
                     executeMessage(briefing.suggestedNextPrompt)
                 } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 8))
-                        Text("Resume Next Step")
-                            .font(.system(size: 9.5, weight: .semibold))
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text("Resume")
+                            .font(.system(size: 10, weight: .medium))
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.16))
-                    .foregroundColor(.accentColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Color.primary.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(Color.primary.opacity(0.12), lineWidth: 0.6)
+                    )
+                    .foregroundColor(.primary.opacity(0.9))
                     .cornerRadius(5)
                 }
                 .buttonStyle(.plain)
@@ -4214,6 +4512,56 @@ struct AIAgentView: View {
             }) {
                 Label("Code Review (/review)", systemImage: "checkmark.shield")
             }
+            Button(action: {
+                inputText = "/compact"
+                sendMessage()
+            }) {
+                Label("Compact Conversation (/compact)", systemImage: "arrow.down.right.and.arrow.up.left")
+            }
+            Divider()
+            Menu {
+                let ws = agent.currentWorkspace ?? scopedWorkspacePath
+                if let file = appState.currentFile {
+                    let isLocked = scopeGuard.isLocked(file.path, workspaceRoot: ws)
+                    Button {
+                        scopeGuard.toggleLock(file.path, workspaceRoot: ws)
+                    } label: {
+                        Label(isLocked ? "Unlock \(file.name)" : "Lock \(file.name)", systemImage: isLocked ? "lock.open" : "lock.fill")
+                    }
+                }
+                Button {
+                    scopeGuard.strictMentionOnlyScope.toggle()
+                } label: {
+                    Label(scopeGuard.strictMentionOnlyScope ? "Disable Strict @Mention Scope" : "Enable Strict @Mention Scope", systemImage: "scope")
+                }
+                if let root = ws, !root.isEmpty {
+                    Button {
+                        _ = scopeGuard.lockCoreConfigFiles(in: root)
+                    } label: {
+                        Label("Lock Core Configs (.env, Package.swift, Cargo.toml)", systemImage: "shield.lefthalf.filled")
+                    }
+                }
+                if !scopeGuard.lockedPaths.isEmpty {
+                    Divider()
+                    Button(role: .destructive) {
+                        scopeGuard.unlockAll(workspaceRoot: ws)
+                    } label: {
+                        Label("Unlock All Files (\(scopeGuard.lockedPaths.count))", systemImage: "lock.open.fill")
+                    }
+                }
+            } label: {
+                Label("Scope Lock & Protected Files", systemImage: "lock.shield")
+            }
+            Button(action: {
+                DispatchQueue.main.async {
+                    showSubAgentDropdown = true
+                }
+            }) {
+                Label(
+                    selectedSubAgentType == "main" ? "SubAgent Persona (Main Agent)" : "SubAgent Persona (\(selectedSubAgentDisplayName))",
+                    systemImage: "person.2.wave.2"
+                )
+            }
             Divider()
             Button(action: {
                 showingAgentConnections = true
@@ -4224,15 +4572,14 @@ struct AIAgentView: View {
                 agentEcosystemTab = .rules
                 showingAgentEcosystem = true
             }) {
-                Label("Rules, MCP & Context Settings…", systemImage: "slider.horizontal.3")
+                Label("Rules, Skills & MCP Toolkit…", systemImage: "puzzlepiece.extension")
             }
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.secondary)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(.secondary.opacity(0.9))
                 .frame(width: 24, height: 24)
-                .background(Color.primary.opacity(0.055))
-                .clipShape(Circle())
+                .contentShape(Circle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -4271,44 +4618,47 @@ struct AIAgentView: View {
     
     private var modelSelectorDropdown: some View {
         Button(action: {
-            if !appState.isCurrentAIConnected {
-                showingAgentConnections = true
-            } else {
-                presentNativeModelMenu()
-            }
+            showModelPicker.toggle()
         }) {
             HStack(spacing: 5) {
                 if !appState.isCurrentAIConnected {
                     Image(systemName: "link")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(.secondary)
-                    Text("Connect AI")
-                        .font(.system(size: 11, weight: .medium))
+                    Text("Select Model")
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(.primary)
                         .lineLimit(1)
                 } else {
                     AIProviderBrandIcon(provider: activeBrandIconKey, size: 13)
-                    Text("\(currentExecutionMode.badgeTitle) · \(currentModelDisplayName)")
-                        .font(.system(size: 11, weight: .medium))
+                    Text(currentModelDisplayName)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.primary.opacity(0.92))
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    if activeExternalAgentConfig == nil {
+                        Text(appState.aiReasoningEffort.shortLabel)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundColor(.secondary.opacity(0.72))
+                            .lineLimit(1)
+                    } else {
+                        Text("ACP")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.secondary.opacity(0.75))
+                            .lineLimit(1)
+                    }
                 }
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundColor(.secondary)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundColor(.secondary.opacity(0.7))
             }
-            .frame(minWidth: 64, maxWidth: 220, alignment: .leading)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(Color.primary.opacity(0.06))
-            .cornerRadius(6)
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(Color.white.opacity(0.1), lineWidth: 1)
-            )
+            .frame(minWidth: 64, maxWidth: 260, alignment: .leading)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help("Select AI Model & Thinking Effort (\(currentExecutionMode.badgeTitle) · \(appState.aiReasoningEffort.displayName))")
     }
     
     private var sendOrStopButton: some View {
@@ -4369,14 +4719,19 @@ struct AIAgentView: View {
                     .help("Stop active AI task")
                 }
             } else {
+                let isDarkTheme = appState.appTheme.isDark
                 Button(action: sendMessage) {
                     ZStack {
-                        Circle()
-                            .fill(canSubmitNow ? Color.accentColor : Color.primary.opacity(0.12))
-                            .frame(width: 26, height: 26)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(canSubmitNow
+                                  ? (isDarkTheme ? Color.white.opacity(0.94) : Color.primary)
+                                  : Color.primary.opacity(0.09))
+                            .frame(width: 28, height: 28)
                         Image(systemName: "arrow.up")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(canSubmitNow ? .white : .secondary.opacity(0.6))
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(canSubmitNow
+                                             ? (isDarkTheme ? Color.black : Color(nsColor: .windowBackgroundColor))
+                                             : .secondary.opacity(0.55))
                     }
                 }
                 .buttonStyle(.plain)
@@ -4866,17 +5221,19 @@ struct AIAgentView: View {
                     agent.clearCurrentChat()
                     return
                 case .compact:
-                    // Keep only the last 10 messages to save context
-                    if agent.messages.count > 10 {
-                        let keep = Array(agent.messages.suffix(10))
-                        agent.messages = keep
+                    let compactFocus = parsed.argument.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let compactModel = appState.aiModel.isEmpty ? "gemini-2.5-flash" : appState.aiModel
+                    let compactProvider = StreamableAIProvider(rawValue: appState.aiProvider.lowercased())
+                        ?? StreamableAIProvider.detect(from: compactModel)
+                    let compactApiKey = appState.resolveApiKey(for: compactProvider.rawValue)
+                    Task {
+                        _ = await agent.compactCurrentConversation(
+                            focus: compactFocus,
+                            provider: compactProvider,
+                            model: compactModel,
+                            apiKey: compactApiKey
+                        )
                     }
-                    let compactMsg = AgentMessageModel(
-                        id: UUID().uuidString, role: .assistant,
-                        content: "💡 Chat compacted — kept last \(min(agent.messages.count, 10)) messages.",
-                        toolResults: [], pendingChanges: [], timestamp: Date()
-                    )
-                    agent.messages.append(compactMsg)
                     return
                 case .help:
                     if let helpText = slashCommandService.executeCommand(.help, argument: "") {
@@ -4988,30 +5345,6 @@ struct AIAgentView: View {
                         return
                     }
                     runCEOSquadMessage(arg, attachments: currentAttachments)
-                    return
-                case .pns:
-                    let arg = parsed.argument.trimmingCharacters(in: .whitespacesAndNewlines)
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isTaskMode = true
-                        activeTaskTab = 7
-                        isPlanMode = false
-                        planManager.isPlanVisible = false
-                        isPaperMode = false
-                        isCellMode = false
-                        isWalkthroughMode = false
-                    }
-                    if !arg.isEmpty {
-                        let ws = appState.workspaceFolder?.path ?? agent.currentWorkspace ?? FileManager.default.currentDirectoryPath
-                        Task { @MainActor in
-                            _ = await PNSOrchestrator.shared.dispatchMarathonMission(
-                                objective: arg,
-                                workspacePath: ws,
-                                branchPolicy: .isolatedWorktreeBranch,
-                                verificationCommand: nil,
-                                preferOutOfProcessDaemon: true
-                            )
-                        }
-                    }
                     return
                 default:
                     // Transform slash command into a prompt
@@ -5214,7 +5547,8 @@ struct AIAgentView: View {
         
         // Native ChatGPT Plus / Pro OAuth stream (~/.codex/auth.json -> chatgpt.com/backend-api/codex/responses)
         var useDirectCodexOAuth = false
-        let chatgptSubToken = SubscriptionAuthManager.shared.getAccount(.chatgpt)?.sessionToken ?? ""
+        let chatgptSubAccount = SubscriptionAuthManager.shared.getAccount(.chatgpt)
+        let chatgptSubToken = chatgptSubAccount?.sessionToken ?? ""
         let isSubscriptionChatGPT = (currentKeyMode == "subscription" && appState.aiProvider == "openai" && !chatgptSubToken.hasPrefix("sk-"))
         if isSubscriptionChatGPT, AIClient.loadCodexOAuthCredentials(fallbackToken: chatgptSubToken) != nil {
             useDirectCodexOAuth = true
@@ -5253,7 +5587,7 @@ struct AIAgentView: View {
                     if !appState.aiModel.isEmpty {
                         return ACPAgentSession.normalizeAGYModel(appState.aiModel)
                     }
-                    return agyModels.first ?? "gemini-4-argon-high"
+                    return agyModels.first ?? ACPAgentSession.agyFallbackModel
                 case .openCode:
                     let isAuthed = LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == "opencode" })?.isAuthenticated ?? false
                     let openCodeModels = LocalEcosystemDiscovery.shared.models(for: "opencode").map(\.id)
@@ -5287,7 +5621,8 @@ struct AIAgentView: View {
             }
             
             Task { @MainActor in
-                let stream = session.eventStream
+                // Await mention expansion and attachment ingestion BEFORE grabbing `session.eventStream`
+                // and calling `session.start(...)` so no async gap exists between stream creation and launch.
                 let mentionContext = await AgentContextProtocolBridge.shared.expandMentions(prompt: userText, workspaceRoot: workspace)
                 var acpTaskPrompt = mentionContext.expandedPrompt
                 if !currentAttachments.isEmpty {
@@ -5299,6 +5634,7 @@ struct AIAgentView: View {
                             : (acpTaskPrompt + "\n\n" + grounded)
                     }
                 }
+                let stream = session.eventStream
                 session.start(task: acpTaskPrompt, workspacePath: workspace, model: chosenModel)
                 
                 var accumulatedThinking = ""
@@ -5484,15 +5820,32 @@ struct AIAgentView: View {
         let providerString = useDirectCodexOAuth ? "openai" : appState.aiProvider
         let model: String = {
             if useDirectCodexOAuth {
-                let lower = appState.aiModel.lowercased()
-                if !lower.isEmpty && (lower.hasPrefix("gpt") || lower.contains("codex")) {
-                    return appState.aiModel
+                let trimmed = appState.aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = trimmed.lowercased()
+                if !lower.isEmpty && (lower.hasPrefix("gpt") || lower.contains("codex") || lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4")) {
+                    return trimmed
                 }
-                return AIClient.loadCodexOAuthCredentials(fallbackToken: "")?.defaultModel ?? "gpt-6-luna"
+                if let liveModel = SubscriptionProviderType.chatgpt.modelInfos.first?.modelID, !liveModel.isEmpty {
+                    return liveModel
+                }
+                if let codexDefault = AIClient.loadCodexOAuthCredentials(fallbackToken: chatgptSubToken)?.defaultModel,
+                   !codexDefault.isEmpty, codexDefault != "gpt-6-luna" {
+                    return codexDefault
+                }
+                return "gpt-5.3-codex"
             }
             return appState.aiModel.isEmpty ? (AIModelCatalog.shared.provider(providerString)?.models.first?.id ?? "") : appState.aiModel
         }()
-        let apiKey = useDirectCodexOAuth ? "codex_oauth" : appState.resolveApiKey(for: providerString)
+        let apiKey: String = {
+            if useDirectCodexOAuth {
+                if currentKeyMode == "subscription",
+                   let subToken = chatgptSubAccount?.sessionToken, !subToken.isEmpty {
+                    return subToken
+                }
+                return "codex_oauth"
+            }
+            return appState.resolveApiKey(for: providerString)
+        }()
         
         if appState.agentMode {
             // Agent Mode: Synchronously append the user message & set isLoading = true on @MainActor
@@ -5778,6 +6131,10 @@ struct AIAgentView: View {
     // MARK: - Engine & Agent Switching Helpers
     
     private func switchToConfig(_ config: ACPAgentConfig) {
+        let prevMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? ""
+        if !prevMode.isEmpty && prevMode != "acp" {
+            UserDefaults.standard.set(prevMode, forKey: "lastNativeKeyMode")
+        }
         UserDefaults.standard.set("acp", forKey: "aiKeyMode")
         activeACPAgent = config
         acpHost.activeAgentId = config.id
@@ -5793,6 +6150,10 @@ struct AIAgentView: View {
     }
     
     private func switchToEngine(_ engineId: String, modelId: String) {
+        let prevMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? ""
+        if !prevMode.isEmpty && prevMode != "acp" {
+            UserDefaults.standard.set(prevMode, forKey: "lastNativeKeyMode")
+        }
         UserDefaults.standard.set("acp", forKey: "aiKeyMode")
         let type: ACPAgentType
         switch engineId {
@@ -5833,12 +6194,23 @@ struct AIAgentView: View {
         appState.saveSettings()
     }
     
-    private func switchToNativeMode(mode: String) {
+    private func switchToNativeMode(mode rawMode: String) {
+        let mode: String = {
+            if rawMode.isEmpty || rawMode == "acp" {
+                if let saved = UserDefaults.standard.string(forKey: "lastNativeKeyMode"),
+                   !saved.isEmpty, saved != "acp" {
+                    return saved
+                }
+                return SubscriptionAuthManager.shared.hasAnyConnected ? "subscription" : "direct"
+            }
+            return rawMode
+        }()
         acpHost.stopActiveAgent()
         agent.isLoading = false
         acpHost.activeAgentId = nil
         activeACPAgent = nil
         UserDefaults.standard.set(mode, forKey: "aiKeyMode")
+        UserDefaults.standard.set(mode, forKey: "lastNativeKeyMode")
         if mode == "subscription" {
             if let first = SubscriptionAuthManager.shared.connectedModelInfos().first {
                 appState.aiProvider = first.aiProviderID
@@ -5878,7 +6250,10 @@ struct AIAgentView: View {
     }
     
     private func switchToNativeAgent() {
-        switchToNativeMode(mode: UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct")
+        let savedNative = UserDefaults.standard.string(forKey: "lastNativeKeyMode")
+        let fallback = SubscriptionAuthManager.shared.hasAnyConnected ? "subscription" : "direct"
+        let targetMode = (savedNative?.isEmpty == false && savedNative != "acp") ? savedNative! : fallback
+        switchToNativeMode(mode: targetMode)
     }
     
     // MARK: - Model Selector
@@ -5889,11 +6264,7 @@ struct AIAgentView: View {
     
     private var modelSelector: some View {
         Button(action: {
-            if !appState.isCurrentAIConnected {
-                showingAgentConnections = true
-            } else {
-                presentNativeModelMenu()
-            }
+            showModelPicker.toggle()
         }) {
             HStack(spacing: 4) {
                 if !appState.isCurrentAIConnected {
@@ -5994,10 +6365,18 @@ struct AIAgentView: View {
         return item
     }
     
-    private func makeSubscriptionModelMenuItem(_ subModel: SubscriptionModelInfo) -> NSMenuItem {
-        let title = subModel.badge.isEmpty ? subModel.name : "\(subModel.name) [\(subModel.badge)]"
-        let isChecked = (currentExecutionMode == .subscription && SubscriptionAuthManager.shared.activeProvider == subModel.provider && appState.aiModel == subModel.modelID)
+    private func makeSubscriptionModelMenuItem(_ subModel: SubscriptionModelInfo, isConnected: Bool = true) -> NSMenuItem {
+        let baseTitle = subModel.badge.isEmpty ? subModel.name : "\(subModel.name) [\(subModel.badge)]"
+        let title = isConnected ? baseTitle : "\(baseTitle) — Sign In…"
+        let isChecked = isConnected && (currentExecutionMode == .subscription && SubscriptionAuthManager.shared.activeProvider == subModel.provider && appState.aiModel == subModel.modelID)
         return makeActionMenuItem(title, brandKey: subModel.provider.rawValue, checked: isChecked) {
+            guard isConnected else {
+                // Unconnected subscription provider: launch 1-Click Sign-In sheet instead of silently selecting a broken provider.
+                DispatchQueue.main.async {
+                    subscriptionLoginProvider = subModel.provider
+                }
+                return
+            }
             switchToNativeMode(mode: "subscription")
             appState.aiProvider = subModel.aiProviderID
             appState.aiModel = subModel.modelID
@@ -6016,6 +6395,29 @@ struct AIAgentView: View {
         defer { liveBinder.stop() }
         let rootMenu = NSMenu(title: "Select AI Model")
         rootMenu.autoenablesItems = false
+
+        // Reasoning Effort quick selector right inside the unified Model + Effort menu
+        if activeExternalAgentConfig == nil {
+            let effortMenu = NSMenu(title: "Reasoning Effort")
+            effortMenu.autoenablesItems = false
+            for level in AIReasoningEffort.allCases {
+                let isSelected = (appState.aiReasoningEffort == level)
+                effortMenu.addItem(makeActionMenuItem(
+                    "\(level.displayName) — \(level.subtitle)",
+                    systemImage: level.iconName,
+                    checked: isSelected
+                ) {
+                    appState.aiReasoningEffort = level
+                })
+            }
+            rootMenu.addItem(makeSubmenuItem(
+                "Reasoning Effort: \(appState.aiReasoningEffort.displayName)",
+                systemImage: appState.aiReasoningEffort.iconName,
+                checked: false,
+                submenu: effortMenu
+            ))
+            rootMenu.addItem(.separator())
+        }
 
         // 0. Enterprise API & Corporate Gateways (Vertex AI, Azure OpenAI, AWS Bedrock, LiteLLM, Agentspace)
         let entService = EnterpriseAIAuthService.shared
@@ -6105,31 +6507,31 @@ struct AIAgentView: View {
                     if prov == .aipass {
                         let groups = Self.groupedAiPassModels(from: infos)
                         let chatSub = NSMenu(title: "Chat")
-                        groups.chat.forEach { chatSub.addItem(makeSubscriptionModelMenuItem($0)) }
+                        groups.chat.forEach { chatSub.addItem(makeSubscriptionModelMenuItem($0, isConnected: isConnected)) }
                         menu.addItem(makeSubmenuItem("Chat, Coding & Reasoning (\(groups.chat.count))", brandKey: "aipass", submenu: chatSub))
 
                         let imgSub = NSMenu(title: "Image")
-                        groups.image.forEach { imgSub.addItem(makeSubscriptionModelMenuItem($0)) }
+                        groups.image.forEach { imgSub.addItem(makeSubscriptionModelMenuItem($0, isConnected: isConnected)) }
                         menu.addItem(makeSubmenuItem("Image Generation (\(groups.image.count))", brandKey: "aipass", submenu: imgSub))
 
                         let vidSub = NSMenu(title: "Video")
-                        groups.video.forEach { vidSub.addItem(makeSubscriptionModelMenuItem($0)) }
+                        groups.video.forEach { vidSub.addItem(makeSubscriptionModelMenuItem($0, isConnected: isConnected)) }
                         menu.addItem(makeSubmenuItem("Video Generation (\(groups.video.count))", brandKey: "aipass", submenu: vidSub))
 
                         let musSub = NSMenu(title: "Music")
-                        groups.music.forEach { musSub.addItem(makeSubscriptionModelMenuItem($0)) }
+                        groups.music.forEach { musSub.addItem(makeSubscriptionModelMenuItem($0, isConnected: isConnected)) }
                         menu.addItem(makeSubmenuItem("Audio & Music Generation (\(groups.music.count))", brandKey: "aipass", submenu: musSub))
                     } else if let families = AIModelCatalog.menuFamilyGroups(infos, id: { $0.modelID }) {
                         // Long lists are grouped by family instead of being cut off.
                         for family in families {
                             let familyMenu = NSMenu(title: family.title)
                             familyMenu.autoenablesItems = false
-                            family.items.forEach { familyMenu.addItem(makeSubscriptionModelMenuItem($0)) }
+                            family.items.forEach { familyMenu.addItem(makeSubscriptionModelMenuItem($0, isConnected: isConnected)) }
                             menu.addItem(makeSubmenuItem(family.title, brandKey: prov.rawValue, submenu: familyMenu))
                         }
                     } else {
                         for subModel in infos {
-                            menu.addItem(makeSubscriptionModelMenuItem(subModel))
+                            menu.addItem(makeSubscriptionModelMenuItem(subModel, isConnected: isConnected))
                         }
                     }
                     menu.addItem(.separator())
@@ -6142,7 +6544,12 @@ struct AIAgentView: View {
                         })
                     } else {
                         menu.addItem(.separator())
-                        menu.addItem(makeActionMenuItem("Connect \(prov.displayName) in Settings...") {
+                        menu.addItem(makeActionMenuItem("Sign In to \(prov.displayName)…", systemImage: "person.badge.key.fill") {
+                            DispatchQueue.main.async {
+                                subscriptionLoginProvider = prov
+                            }
+                        })
+                        menu.addItem(makeActionMenuItem("Open Subscription Settings…", systemImage: "gearshape") {
                             UserDefaults.standard.set("subscription", forKey: "aiKeyMode")
                             appState.settingsSelectedTab = 2
                             appState.showingSettingsDialog = true
@@ -6838,12 +7245,38 @@ private enum PromptPasteboardClassifier {
         return urls
     }
 
+    private static var cachedHasPayloadChangeCount: Int = -1
+    private static var cachedHasPayloadAllowPaths: Bool = false
+    private static var cachedHasPayloadResult: Bool = false
+
+    /// Lightweight metadata-only check for standalone PDF pasteboard payload (avoids copying multi-MB PDF bytes on every render).
+    private static func hasStandalonePDFType(in pb: NSPasteboard) -> Bool {
+        let adobePDF = NSPasteboard.PasteboardType("com.adobe.pdf")
+        guard pb.availableType(from: [.pdf, adobePDF]) != nil else { return false }
+        let plain = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return plain.isEmpty
+    }
+
     static func hasAttachablePayload(_ pb: NSPasteboard, allowPathStrings: Bool) -> Bool {
-        if !extractExistingFileURLs(from: pb).isEmpty { return true }
-        if extractStandalonePDFData(from: pb) != nil { return true }
-        if hasStandaloneImagePayload(from: pb) { return true }
-        if allowPathStrings && !extractExistingFilePathStrings(from: pb).isEmpty { return true }
-        return false
+        let currentChangeCount = pb.changeCount
+        if pb === NSPasteboard.general,
+           currentChangeCount == cachedHasPayloadChangeCount,
+           allowPathStrings == cachedHasPayloadAllowPaths {
+            return cachedHasPayloadResult
+        }
+        let result: Bool = {
+            if !extractExistingFileURLs(from: pb).isEmpty { return true }
+            if hasStandalonePDFType(in: pb) { return true }
+            if hasStandaloneImagePayload(from: pb) { return true }
+            if allowPathStrings && !extractExistingFilePathStrings(from: pb).isEmpty { return true }
+            return false
+        }()
+        if pb === NSPasteboard.general {
+            cachedHasPayloadChangeCount = currentChangeCount
+            cachedHasPayloadAllowPaths = allowPathStrings
+            cachedHasPayloadResult = result
+        }
+        return result
     }
 }
 

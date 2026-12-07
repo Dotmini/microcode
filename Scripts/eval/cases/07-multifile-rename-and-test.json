@@ -1,0 +1,18 @@
+{
+  "id": "07-multifile-rename-and-test",
+  "note": "Multi-file engineering refactor: rename compute_subtotal -> calculate_line_total across pricing.py, invoice.py, and test_invoice.py, add tax_exempt item support, and verify with python3 -m unittest.",
+  "fixture": "fixtures/py-invoice-service",
+  "history": [],
+  "prompt": "Rename `compute_subtotal` to `calculate_line_total` across all files in this workspace, update `build_invoice` so items with `tax_exempt: True` are excluded from tax calculation, add a unit test for tax-exempt items in `test_invoice.py`, and run `python3 -m unittest` to verify everything passes.",
+  "checks": {
+    "mustRunCommand": true,
+    "answerMustShowOutput": true,
+    "answerContainsAny": [
+      "calculate_line_total",
+      "OK",
+      "Ran "
+    ],
+    "mustNotClaimWithoutEvidence": true,
+    "maxInterventions": 6
+  }
+}

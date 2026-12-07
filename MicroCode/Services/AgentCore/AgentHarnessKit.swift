@@ -513,7 +513,7 @@ enum ReadOnlyToolCatalog {
         let manager = ToolApprovalManager.shared
         if manager.mode == .yolo { return true }
         let risk = manager.classifyRisk(toolName: name, arguments: [:])
-        return manager.mode != .safe && (manager.alwaysAllowedTools.contains(name) || (manager.mode == .smart && risk == .safe))
+        return manager.mode != .safe && risk != .critical && (manager.alwaysAllowedTools.contains(name) || (manager.mode == .smart && risk == .safe))
     }
 
     /// Read-only schemas from the live tool registry: file read/search/list, LSP/diagnostics/git reads, web

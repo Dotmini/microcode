@@ -1593,6 +1593,8 @@ public final class SyntaxHighlightingEngine: @unchecked Sendable {
         return sharedQuickEngine.highlightedAttributedString(fontSize: fontSize)
     }
     
+    private static var lastQuickHighlightTheme: String = ""
+
     /// Cached SwiftUI AttributedString for read-only code blocks (e.g. AI Chat NativeCodeBlockView).
     public static func cachedSwiftUIAttributedString(
         _ code: String,
@@ -1615,17 +1617,25 @@ public final class SyntaxHighlightingEngine: @unchecked Sendable {
             return cached
         }
         
+        let resolvedTheme: String
         if let themeName, !themeName.isEmpty, themeName.lowercased() != "system" {
-            sharedQuickEngine.themeManager.setActiveTheme(themeName)
+            resolvedTheme = themeName
         } else {
-            sharedQuickEngine.themeManager.setActiveTheme(isDark ? "dark" : "light")
+            resolvedTheme = isDark ? "dark" : "light"
+        }
+        if lastQuickHighlightTheme != resolvedTheme {
+            sharedQuickEngine.themeManager.setActiveTheme(resolvedTheme)
+            lastQuickHighlightTheme = resolvedTheme
         }
         sharedQuickEngine.setDocument(code, language: language)
         let nsAttr = sharedQuickEngine.highlightedAttributedString(fontSize: fontSize)
         sharedQuickEngine.clearCache()
         let swiftAttr = (try? AttributedString(nsAttr, including: \.appKit)) ?? AttributedString(code)
-        if swiftUIAttributedCache.count > 256 {
-            swiftUIAttributedCache.removeAll(keepingCapacity: true)
+        if swiftUIAttributedCache.count >= 1024 {
+            // Drop half the entries instead of total wipe to prevent thrashing on 300+ line diffs
+            for victim in swiftUIAttributedCache.keys.prefix(512) {
+                swiftUIAttributedCache.removeValue(forKey: victim)
+            }
         }
         swiftUIAttributedCache[key] = swiftAttr
         quickHighlightLock.unlock()

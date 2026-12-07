@@ -149,7 +149,7 @@ impl Drop for ShmSegment {
     fn drop(&mut self) {
         let refs = self.ref_count.fetch_sub(1, Ordering::SeqCst);
         if refs <= 1 {
-            // Last reference dropped -> Unmap buffer from address space
+            // Last reference dropped -> Unmap buffer, close FD, and unlink POSIX SHM object so kernel never leaks segments
             if !self.ptr.is_null() {
                 unsafe {
                     libc::munmap(self.ptr as *mut libc::c_void, self.size);
@@ -158,6 +158,11 @@ impl Drop for ShmSegment {
             if self.fd >= 0 {
                 unsafe {
                     libc::close(self.fd);
+                }
+            }
+            if let Ok(c_name) = CString::new(self.metadata.shm_name.clone()) {
+                unsafe {
+                    libc::shm_unlink(c_name.as_ptr());
                 }
             }
         }
@@ -289,12 +294,20 @@ impl ShmBroker {
         let segment_arc = Arc::new(RwLock::new(segment));
         let key = format!("{}:{}", session_id, var_name);
 
-        {
+        let replaced = {
             let mut segs = self.segments.write().map_err(|_| {
                 AppError::InternalError("Lock poisoned on shm segments".to_string())
             })?;
-            // If an older epoch existed for this variable, it will be unlinked once callers drop it
-            segs.insert(key, Arc::clone(&segment_arc));
+            segs.insert(key, Arc::clone(&segment_arc))
+        };
+        if let Some(old_arc) = replaced {
+            if let Ok(old_seg) = old_arc.read() {
+                if let Ok(c_name) = CString::new(old_seg.metadata.shm_name.clone()) {
+                    unsafe {
+                        libc::shm_unlink(c_name.as_ptr());
+                    }
+                }
+            }
         }
 
         info!(
@@ -353,12 +366,11 @@ impl ShmBroker {
 
     /// Clear all shared memory variables for a session (e.g. when notebook is closed or reset)
     pub fn clear_session(&self, session_id: &str) {
+        let prefix = format!("{}:", session_id);
         let vars_to_remove: Vec<String> = {
             if let Ok(segs) = self.segments.read() {
-                let prefix = format!("{}:", session_id);
                 segs.keys()
-                    .filter(|k| k.starts_with(&prefix))
-                    .map(|k| k.split(':').nth(1).unwrap_or("").to_string())
+                    .filter_map(|k| k.strip_prefix(&prefix).map(|v| v.to_string()))
                     .collect()
             } else {
                 Vec::new()
@@ -367,6 +379,9 @@ impl ShmBroker {
 
         for var in vars_to_remove {
             let _ = self.remove(session_id, &var);
+        }
+        if let Ok(mut epochs) = self.session_epochs.write() {
+            epochs.retain(|k, _| !k.starts_with(&prefix));
         }
     }
 

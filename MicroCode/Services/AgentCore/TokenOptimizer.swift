@@ -205,7 +205,7 @@ class TokenOptimizer: ObservableObject {
     nonisolated private static func isAssistantToolCallTurn(_ msg: (role: String, content: String)) -> Bool {
         guard msg.role == "assistant" else { return false }
         if msg.content.contains(AIStructuredTurnCodec.markerKey),
-           case .assistantToolCalls(_, let calls) = AIStructuredTurnCodec.decode(msg.content) {
+           case .assistantToolCalls(_, let calls, _) = AIStructuredTurnCodec.decode(msg.content) {
             return !calls.isEmpty
         }
         return false
@@ -487,9 +487,9 @@ class TokenOptimizer: ObservableObject {
                         let compacted = AIStructuredTurnCodec.compactToolOutputsIfNeeded(msg.content, maxCharsPerOutput: perMessageBudget * 3)
                         result.append((role: msg.role, content: compacted))
                     } else if msg.role == "assistant",
-                              case .assistantToolCalls(let text, let toolCalls) = AIStructuredTurnCodec.decode(msg.content) {
+                              case .assistantToolCalls(let text, let toolCalls, let thinkingBlocks) = AIStructuredTurnCodec.decode(msg.content) {
                         let compressedText = compressTextStatic(text, targetTokens: max(500, perMessageBudget / 2))
-                        let reencoded = AIStructuredTurnCodec.encodeAssistantTurn(text: compressedText, toolCalls: toolCalls)
+                        let reencoded = AIStructuredTurnCodec.encodeAssistantTurn(text: compressedText, toolCalls: toolCalls, thinkingBlocks: thinkingBlocks)
                         result.append((role: "assistant", content: reencoded))
                     } else {
                         result.append(msg)
@@ -761,7 +761,7 @@ class TokenOptimizer: ObservableObject {
             if msg.content.contains(AIStructuredTurnCodec.markerKey),
                let decoded = AIStructuredTurnCodec.decode(msg.content) {
                 switch decoded {
-                case .assistantToolCalls(let text, let toolCalls):
+                case .assistantToolCalls(let text, let toolCalls, _):
                     let toolNames = toolCalls.map(\.name).joined(separator: ", ")
                     let note = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     let shortNote = note.isEmpty ? "" : " (\(String(note.prefix(140))))"
@@ -1049,10 +1049,10 @@ class TokenOptimizer: ObservableObject {
                     let compacted = AIStructuredTurnCodec.compactToolOutputsIfNeeded(item.content, maxCharsPerOutput: 3_500)
                     optimized.append((role: "user", content: compacted))
                 } else if item.role == "assistant",
-                          case .assistantToolCalls(let text, let toolCalls) = AIStructuredTurnCodec.decode(item.content),
+                          case .assistantToolCalls(let text, let toolCalls, let thinkingBlocks) = AIStructuredTurnCodec.decode(item.content),
                           text.count > 1_500 {
                     let trimmedText = String(text.prefix(1_500)) + "... [earlier response compacted]"
-                    let reencoded = AIStructuredTurnCodec.encodeAssistantTurn(text: trimmedText, toolCalls: toolCalls)
+                    let reencoded = AIStructuredTurnCodec.encodeAssistantTurn(text: trimmedText, toolCalls: toolCalls, thinkingBlocks: thinkingBlocks)
                     optimized.append((role: "assistant", content: reencoded))
                 } else {
                     optimized.append(item)

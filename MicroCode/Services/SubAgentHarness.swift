@@ -364,13 +364,14 @@ public final class SubAgentHarness: ObservableObject {
         var iteration = 0
         var finalSummary = ""
         
-        let resolvedEndpoint = endpointOverride ?? resolveRoleEndpoint(forTypeName: definition.name, preferredModel: preferredModel, definition: definition)
-        let primaryRoute = resolveExecutionRoute(for: resolvedEndpoint, explicitApiKey: apiKey)
+        var resolvedEndpoint = endpointOverride ?? resolveRoleEndpoint(forTypeName: definition.name, preferredModel: preferredModel, definition: definition)
+        var primaryRoute = resolveExecutionRoute(for: resolvedEndpoint, explicitApiKey: apiKey)
+        var fallbackRouteOverride: ResolvedAgentRoute? = nil
         if let idx2 = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
             activeSubagents[idx2].endpointBadge = primaryRoute.badgeLabel
         }
-        let provider = primaryRoute.provider
-        let model = primaryRoute.model
+        var provider = primaryRoute.provider
+        var model = primaryRoute.model
         let kernelRunID = instanceId
         let kernelOnline = await AgentKernelClient.shared.createOrResume(
             runID: kernelRunID,
@@ -389,16 +390,32 @@ public final class SubAgentHarness: ObservableObject {
         var evidence = AgentExecutionEvidence()
 
         // Cross-Vendor Real ACP CLI Execution:
-        // When `authSource == .acpCLI` and the corresponding external CLI harness (`claude`, `codex`, `agy`, `opencode`, `goose`)
+        // When `authSource == .acpCLI` (or global mode is `"acp"`) and the corresponding external CLI harness (`claude`, `codex`, `agy`, `opencode`, `goose`)
         // is installed locally, execute genuinely via `ACPAgentSession` (with `MCP-over-ACP` IDE tools auto-injected!).
-        // Falls back seamlessly to `dispatchModelTurnWithFailover` if the CLI binary is unavailable or fails pre-flight.
-        if resolvedEndpoint.authSource == .acpCLI {
+        // Falls back seamlessly to a valid non-ACP route if the CLI binary is unavailable or fails pre-flight.
+        if resolvedEndpoint.authSource == .acpCLI || primaryRoute.authSource == .acpCLI {
+            let acpProviderHint: String = {
+                if resolvedEndpoint.provider != "inherit", !resolvedEndpoint.provider.isEmpty {
+                    return resolvedEndpoint.provider
+                }
+                if let activeEngine = ACPHostService.shared.activeSession?.config.type.engineId {
+                    return activeEngine
+                }
+                return UserDefaults.standard.string(forKey: "aiProvider") ?? primaryRoute.provider.rawValue
+            }()
+            let acpModelHint: String = {
+                if resolvedEndpoint.model != "inherit", !resolvedEndpoint.model.isEmpty {
+                    return resolvedEndpoint.model
+                }
+                return primaryRoute.model
+            }()
+            let acpEndpoint = AgentModelEndpoint(authSource: .acpCLI, provider: acpProviderHint, model: acpModelHint)
             let acpOutcome = await executeACPCLISubagentIfAvailable(
                 instanceId: instanceId,
                 definition: definition,
                 systemPrompt: systemPrompt,
                 taskPrompt: taskPrompt,
-                endpoint: resolvedEndpoint,
+                endpoint: acpEndpoint,
                 executionWorkspace: executionWorkspace
             )
             if acpOutcome.completed {
@@ -418,6 +435,20 @@ public final class SubAgentHarness: ObservableObject {
                 }
                 runningTasks.removeValue(forKey: instanceId)
                 return
+            }
+            // Re-resolve a valid non-ACP endpoint so AIClient never receives `keyModeOverride: "acp"`.
+            let nonACPFallback = resolveNonACPFallbackRoute(preferredProvider: primaryRoute.provider, preferredModel: primaryRoute.model)
+            primaryRoute = nonACPFallback
+            fallbackRouteOverride = nonACPFallback
+            resolvedEndpoint = AgentModelEndpoint(
+                authSource: nonACPFallback.authSource,
+                provider: nonACPFallback.provider.rawValue,
+                model: nonACPFallback.model
+            )
+            provider = nonACPFallback.provider
+            model = nonACPFallback.model
+            if let idx2 = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
+                activeSubagents[idx2].endpointBadge = nonACPFallback.badgeLabel
             }
         }
 
@@ -476,6 +507,7 @@ public final class SubAgentHarness: ObservableObject {
                         explicitApiKey: apiKey,
                         tools: toolSchemas,
                         instanceId: instanceId,
+                        routeOverride: fallbackRouteOverride,
                         onToken: { full in streamProgress.submit(full) }
                     )
                     streamProgress.cancel()
@@ -516,14 +548,23 @@ public final class SubAgentHarness: ObservableObject {
                         success: nil,
                         output: result.text
                     ) : nil
-                    let hasAnswer = !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    let canVerify = hasAnswer && evidence.satisfies(requiresMutation: requiresMutation || evidence.hasMutation)
+                    let trimmedAnswer = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let hasAnswer = !trimmedAnswer.isEmpty
+                    let needsMutation = requiresMutation || evidence.hasMutation
+                    // Non-mutating advisory, review, research, and explainer runs with a substantive summary
+                    // do not need `successfulTools > 0` to complete cleanly.
+                    let canVerify = hasAnswer && evidence.satisfies(
+                        requiresMutation: needsMutation,
+                        allowSubstantiveAdvisory: !needsMutation
+                    )
                     if canVerify {
                         let verified = kernelOnline ? await AgentKernelClient.shared.observe(
                             runID: kernelRunID,
                             kind: "verification",
                             success: true,
-                            output: "Subagent produced a report backed by \(evidence.successfulTools) successful tool results",
+                            output: evidence.successfulTools > 0
+                                ? "Subagent produced a report backed by \(evidence.successfulTools) successful tool results"
+                                : "Subagent produced a substantive non-mutating advisory report",
                             madeProgress: true
                         ) : nil
                         if !kernelOnline || verified?.directive.action == "complete" || candidate?.directive.action == "complete" {
@@ -540,6 +581,28 @@ public final class SubAgentHarness: ObservableObject {
                             to: &history
                         )
                         continue
+                    }
+                    // When the subagent produced a non-empty summary and verification is only partial after recovery attempts,
+                    // preserve the summary in `finalReport` with a concise non-fatal note and mark `.completed` instead of dropping it.
+                    if hasAnswer {
+                        let missingLabel = needsMutation ? "post-change build/test verification" : "tool verification"
+                        let preservedReport = "\(trimmedAnswer)\n\n---\n_Verification note: Completed with partial verification (\(missingLabel) was not observed after \(recoveryAttempts) recovery attempt(s))._"
+                        if let idxDone = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
+                            var snapshot = activeSubagents[idxDone]
+                            snapshot.state = .completed
+                            if evidence.hasMutation && evidence.hasVerifiedMutation {
+                                verifiedChanges.insert(instanceId)
+                            }
+                            snapshot.stateDetail = "Completed with partial verification (\(missingLabel) pending)"
+                            snapshot.finalReport = preservedReport
+                            snapshot.finishedAt = Date()
+                            snapshot.currentToolExecution = nil
+                            activeSubagents[idxDone] = snapshot
+                            log("[DONE] SubAgent #\(instanceId.prefix(6)) [\(definition.role)] completed with partial verification (preserved final summary).")
+                            emitEvent(.completed, instanceId: instanceId, role: definition.role, typeName: definition.name, detail: String(trimmedAnswer.prefix(80)))
+                        }
+                        runningTasks.removeValue(forKey: instanceId)
+                        return
                     }
                     updateSubagentState(
                         instanceId: instanceId,
@@ -715,8 +778,8 @@ public final class SubAgentHarness: ObservableObject {
             // Single mutation: copy → modify → assign back. @Published fires once.
             var snapshot = activeSubagents[idx]
             snapshot.state = .completed
-            if evidence.hasVerifiedMutation { verifiedChanges.insert(instanceId) }
-            snapshot.stateDetail = evidence.hasVerifiedMutation
+            if evidence.hasMutation && evidence.hasVerifiedMutation { verifiedChanges.insert(instanceId) }
+            snapshot.stateDetail = (evidence.hasMutation && evidence.hasVerifiedMutation)
                 ? "Finished successfully with verified workspace change"
                 : "Finished successfully"
             snapshot.finalReport = finalSummary
@@ -906,12 +969,73 @@ public final class SubAgentHarness: ObservableObject {
         let apiKey: String
         let keyModeOverride: String?
         let authSource: AgentAuthSource
+        var customAuthBadge: String? = nil
         
         var badgeLabel: String {
-            "\(model) • \(authSource.shortBadge)"
+            "\(model) • \(customAuthBadge ?? authSource.shortBadge)"
         }
     }
     
+    private static func streamableProvider(for dialect: EnterpriseProviderDialect, model: String) -> StreamableAIProvider {
+        switch dialect {
+        case .vertexGemini, .geminiEnterpriseAgentspace: return .gemini
+        case .anthropicGateway: return .anthropic
+        case .openaiGateway, .azureOpenAI: return .openai
+        case .awsBedrock: return model.lowercased().contains("claude") ? .anthropic : .openai
+        case .dotminiEnterprise: return .omni
+        }
+    }
+
+    private static func mapACPEngineToProvider(_ engineId: String, model: String) -> StreamableAIProvider {
+        switch engineId.lowercased() {
+        case "claude_code", "claude": return .anthropic
+        case "codex": return .openai
+        case "agy", "gemini_cli": return .gemini
+        case "qwen": return .qwen
+        case "copilot": return .copilot
+        case "opencode":
+            return StreamableAIProvider.detect(from: model)
+        default:
+            return StreamableAIProvider(rawValue: engineId) ?? StreamableAIProvider.detect(from: model)
+        }
+    }
+
+    /// Resolves the best valid non-ACP fallback route (Subscription -> Enterprise -> BYOK -> Local -> Cloud).
+    /// Guaranteed NEVER to return `keyModeOverride == "acp"`.
+    private func resolveNonACPFallbackRoute(preferredProvider: StreamableAIProvider, preferredModel: String) -> ResolvedAgentRoute {
+        let fallbackModel = preferredModel.isEmpty || preferredModel == "inherit" ? preferredProvider.defaultModel : preferredModel
+        if hasActiveSubscription(for: preferredProvider) {
+            let subKey = resolveSubscriptionToken(for: preferredProvider)
+            return ResolvedAgentRoute(provider: preferredProvider, model: fallbackModel, apiKey: subKey, keyModeOverride: "subscription", authSource: .subscription)
+        }
+        if let firstSub = SubscriptionAuthManager.shared.connectedProviders().first {
+            let subProv = StreamableAIProvider(rawValue: firstSub.aiProviderID) ?? preferredProvider
+            let subModel = firstSub.modelInfos.first?.modelID ?? firstSub.defaultModel
+            let subKey = resolveSubscriptionToken(for: subProv)
+            return ResolvedAgentRoute(provider: subProv, model: subModel, apiKey: subKey, keyModeOverride: "subscription", authSource: .subscription)
+        }
+        if let prof = EnterpriseAIAuthService.shared.activeProfile {
+            let entModel = prof.defaultModel.isEmpty ? (prof.availableModels.first ?? "gpt-4o") : prof.defaultModel
+            let entProv = Self.streamableProvider(for: prof.dialect, model: entModel)
+            return ResolvedAgentRoute(provider: entProv, model: entModel, apiKey: "enterprise_profile:\(prof.id)", keyModeOverride: "enterprise", authSource: .byok, customAuthBadge: "Enterprise")
+        }
+        let directKey = AIModelCatalog.resolveKey(preferredProvider.rawValue)
+        if !directKey.isEmpty {
+            return ResolvedAgentRoute(provider: preferredProvider, model: fallbackModel, apiKey: directKey, keyModeOverride: "direct", authSource: .byok)
+        }
+        for candidate in [StreamableAIProvider.gemini, .anthropic, .openai, .deepseek, .openrouter] {
+            let key = AIModelCatalog.resolveKey(candidate.rawValue)
+            if !key.isEmpty {
+                return ResolvedAgentRoute(provider: candidate, model: candidate.defaultModel, apiKey: key, keyModeOverride: "direct", authSource: .byok)
+            }
+        }
+        if LocalLLMService.shared.activeServer?.isOnline == true || LocalLLMService.shared.detectedServers.contains(where: { $0.isOnline }) {
+            let localModel = LocalLLMService.shared.activeModel.isEmpty ? "local-model" : LocalLLMService.shared.activeModel
+            return ResolvedAgentRoute(provider: .local, model: localModel, apiKey: "", keyModeOverride: "local", authSource: .local)
+        }
+        return ResolvedAgentRoute(provider: preferredProvider, model: fallbackModel, apiKey: "", keyModeOverride: "cloud", authSource: .dotminiCloud)
+    }
+
     public func resolveRoleEndpoint(
         forTypeName typeName: String,
         preferredModel: String? = nil,
@@ -937,12 +1061,15 @@ public final class SubAgentHarness: ObservableObject {
     ) -> ResolvedAgentRoute {
         let globalKeyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
         let subActiveProvider = UserDefaults.standard.string(forKey: "subscriptionActiveProvider") ?? ""
+        let subActiveType = SubscriptionProviderType(rawValue: subActiveProvider)
         let globalProviderStr: String = {
-            if globalKeyMode == "subscription" && (subActiveProvider == "aipass" || subActiveProvider == "thai_gemini_enterprise") {
-                return "aipass"
-            }
-            if globalKeyMode == "subscription" && subActiveProvider == "tokenme" {
-                return "tokenme"
+            if globalKeyMode == "subscription" {
+                if subActiveType == .aipass || subActiveType == .thai_gemini_enterprise || subActiveProvider == "aipass" {
+                    return "aipass"
+                }
+                if subActiveType == .tokenme {
+                    return "tokenme"
+                }
             }
             return UserDefaults.standard.string(forKey: "aiProvider") ?? "gemini"
         }()
@@ -956,11 +1083,12 @@ public final class SubAgentHarness: ObservableObject {
         let model = normalized.model
         
         if let explicit = explicitApiKey, !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let safeOverride = endpoint.authSource.keyModeOverride == "acp" ? "direct" : endpoint.authSource.keyModeOverride
             return ResolvedAgentRoute(
                 provider: provider,
                 model: model,
                 apiKey: explicit,
-                keyModeOverride: endpoint.authSource.keyModeOverride,
+                keyModeOverride: safeOverride,
                 authSource: endpoint.authSource == .auto ? .byok : endpoint.authSource
             )
         }
@@ -973,20 +1101,52 @@ public final class SubAgentHarness: ObservableObject {
             let subKey = resolveSubscriptionToken(for: provider)
             return ResolvedAgentRoute(provider: provider, model: model, apiKey: subKey, keyModeOverride: "subscription", authSource: .subscription)
         case .acpCLI:
-            if globalKeyMode == "subscription" {
-                let subKey = resolveSubscriptionToken(for: provider)
-                return ResolvedAgentRoute(provider: provider, model: model, apiKey: subKey, keyModeOverride: "subscription", authSource: .acpCLI)
-            } else {
-                let byokKey = AIModelCatalog.resolveKey(provider.rawValue)
-                return ResolvedAgentRoute(provider: provider, model: model, apiKey: byokKey, keyModeOverride: globalKeyMode == "direct" ? "direct" : globalKeyMode, authSource: .acpCLI)
-            }
+            let mappedProvider = Self.mapACPEngineToProvider(rawProvider, model: model)
+            let fallback = resolveNonACPFallbackRoute(preferredProvider: mappedProvider, preferredModel: model)
+            return ResolvedAgentRoute(
+                provider: mappedProvider,
+                model: model,
+                apiKey: fallback.apiKey,
+                keyModeOverride: fallback.keyModeOverride,
+                authSource: .acpCLI
+            )
         case .dotminiCloud:
             return ResolvedAgentRoute(provider: provider, model: model, apiKey: "", keyModeOverride: "cloud", authSource: .dotminiCloud)
         case .local:
             return ResolvedAgentRoute(provider: .local, model: model, apiKey: "", keyModeOverride: "local", authSource: .local)
         case .auto:
-            // Strict Mode Isolation between Subscription (`aiKeyMode == "subscription"`) and BYOK (`aiKeyMode == "direct"`):
-            if globalKeyMode == "subscription" {
+            // Strict Mode Isolation across ACP, Enterprise, Subscription, BYOK, Cloud, and Local:
+            if globalKeyMode == "acp" {
+                let activeEngineId = ACPHostService.shared.activeSession?.config.type.engineId ?? rawProvider
+                let mappedProvider = Self.mapACPEngineToProvider(activeEngineId, model: rawModel)
+                let fallback = resolveNonACPFallbackRoute(preferredProvider: mappedProvider, preferredModel: rawModel)
+                return ResolvedAgentRoute(
+                    provider: mappedProvider,
+                    model: rawModel.isEmpty ? fallback.model : rawModel,
+                    apiKey: fallback.apiKey,
+                    keyModeOverride: fallback.keyModeOverride,
+                    authSource: .acpCLI
+                )
+            } else if globalKeyMode == "enterprise" {
+                if let prof = EnterpriseAIAuthService.shared.activeProfile {
+                    let chosenModel: String = {
+                        if endpoint.model != "inherit", !endpoint.model.isEmpty { return endpoint.model }
+                        if !globalModel.isEmpty { return globalModel }
+                        if !prof.defaultModel.isEmpty { return prof.defaultModel }
+                        return prof.availableModels.first ?? "gpt-4o"
+                    }()
+                    let entProv = Self.streamableProvider(for: prof.dialect, model: chosenModel)
+                    return ResolvedAgentRoute(
+                        provider: entProv,
+                        model: chosenModel,
+                        apiKey: "enterprise_profile:\(prof.id)",
+                        keyModeOverride: "enterprise",
+                        authSource: .byok,
+                        customAuthBadge: "Enterprise"
+                    )
+                }
+                return resolveNonACPFallbackRoute(preferredProvider: provider, preferredModel: model)
+            } else if globalKeyMode == "subscription" {
                 if hasActiveSubscription(for: provider) {
                     let subKey = resolveSubscriptionToken(for: provider)
                     return ResolvedAgentRoute(provider: provider, model: model, apiKey: subKey, keyModeOverride: "subscription", authSource: .subscription)
@@ -1013,7 +1173,8 @@ public final class SubAgentHarness: ObservableObject {
             } else {
                 let fallbackProv = StreamableAIProvider(rawValue: globalProviderStr) ?? provider
                 let fallbackAuth: AgentAuthSource = globalKeyMode == "cloud" ? .dotminiCloud : .local
-                return ResolvedAgentRoute(provider: fallbackProv, model: globalModel, apiKey: "", keyModeOverride: globalKeyMode, authSource: fallbackAuth)
+                let safeMode = globalKeyMode == "cloud" ? "cloud" : "local"
+                return ResolvedAgentRoute(provider: fallbackProv, model: globalModel, apiKey: "", keyModeOverride: safeMode, authSource: fallbackAuth)
             }
         }
     }
@@ -1089,16 +1250,30 @@ public final class SubAgentHarness: ObservableObject {
 
     private func candidateRoutes(for endpoint: AgentModelEndpoint, explicitApiKey: String?) -> [ResolvedAgentRoute] {
         let primaryRoute = resolveExecutionRoute(for: endpoint, explicitApiKey: explicitApiKey)
-        var candidateRoutes: [ResolvedAgentRoute] = [primaryRoute]
+        let sanitizedPrimary: ResolvedAgentRoute = {
+            if primaryRoute.keyModeOverride == "acp" {
+                return resolveNonACPFallbackRoute(preferredProvider: primaryRoute.provider, preferredModel: primaryRoute.model)
+            }
+            return primaryRoute
+        }()
+        var candidateRoutes: [ResolvedAgentRoute] = [sanitizedPrimary]
         
         let globalKeyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
         let globalProvStr = UserDefaults.standard.string(forKey: "aiProvider") ?? "gemini"
         let globalModel = UserDefaults.standard.string(forKey: "aiModel") ?? "gemini-2.5-flash"
         let globalProv = StreamableAIProvider(rawValue: globalProvStr) ?? .gemini
 
-        if primaryRoute.keyModeOverride == "subscription" || globalKeyMode == "subscription" {
+        if sanitizedPrimary.keyModeOverride == "enterprise" || globalKeyMode == "enterprise" {
+            // Enterprise mode stays strictly pinned to the active Enterprise profile.
+            return candidateRoutes
+        } else if globalKeyMode == "acp" || sanitizedPrimary.authSource == .acpCLI {
+            let backup = resolveNonACPFallbackRoute(preferredProvider: sanitizedPrimary.provider, preferredModel: sanitizedPrimary.model)
+            if backup.provider != sanitizedPrimary.provider || backup.model != sanitizedPrimary.model || backup.keyModeOverride != sanitizedPrimary.keyModeOverride {
+                candidateRoutes.append(backup)
+            }
+        } else if sanitizedPrimary.keyModeOverride == "subscription" || globalKeyMode == "subscription" {
             // Subscription-only backup route (never touches BYOK keys)
-            if primaryRoute.provider != globalProv || primaryRoute.model != globalModel {
+            if sanitizedPrimary.provider != globalProv || sanitizedPrimary.model != globalModel {
                 candidateRoutes.append(ResolvedAgentRoute(
                     provider: globalProv,
                     model: globalModel,
@@ -1107,10 +1282,10 @@ public final class SubAgentHarness: ObservableObject {
                     authSource: .subscription
                 ))
             }
-        } else if primaryRoute.keyModeOverride == "direct" || globalKeyMode == "direct" {
+        } else if sanitizedPrimary.keyModeOverride == "direct" || globalKeyMode == "direct" {
             // BYOK-only backup route (never jumps to Subscription OAuth/CLI)
             let globalKey = AIModelCatalog.resolveKey(globalProv.rawValue)
-            if !globalKey.isEmpty && (primaryRoute.provider != globalProv || primaryRoute.model != globalModel) {
+            if !globalKey.isEmpty && (sanitizedPrimary.provider != globalProv || sanitizedPrimary.model != globalModel) {
                 candidateRoutes.append(ResolvedAgentRoute(
                     provider: globalProv,
                     model: globalModel,
@@ -1125,10 +1300,13 @@ public final class SubAgentHarness: ObservableObject {
     }
 
     /// A route can use the streaming transport when it does not need a key mode other than the global one
-    /// (`AIClient.sendMessage` reads the global mode). Cross-auth routes keep the per-call override via `sendSync`.
+    /// (`AIClient.sendMessage` reads the global mode). Cross-auth routes (and non-ACP fallbacks while global
+    /// mode is `"acp"`) keep the per-call override via `sendSync`.
     private func routeSupportsStreaming(_ route: ResolvedAgentRoute) -> Bool {
+        let globalKeyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
+        if globalKeyMode == "acp" { return false }
         guard let override = route.keyModeOverride else { return true }
-        return override == (UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct")
+        return override == globalKeyMode
     }
 
     /// One model turn over structured history (native tool_use / tool_result turns), streamed through AIClient with
@@ -1140,9 +1318,13 @@ public final class SubAgentHarness: ObservableObject {
         explicitApiKey: String? = nil,
         tools: [[String: Any]]? = nil,
         instanceId: String? = nil,
+        routeOverride: ResolvedAgentRoute? = nil,
         onToken: ((String) -> Void)? = nil
     ) async throws -> (text: String, toolCalls: [AIToolCall]) {
-        let routes = candidateRoutes(for: endpoint, explicitApiKey: explicitApiKey)
+        var routes = candidateRoutes(for: endpoint, explicitApiKey: explicitApiKey)
+        if let routeOverride, routeOverride.keyModeOverride != "acp" {
+            routes.insert(routeOverride, at: 0)
+        }
         let streamKey = "subagent-\(instanceId ?? UUID().uuidString)"
         let hasTools = !(tools?.isEmpty ?? true)
         var lastError: Error?
@@ -1834,25 +2016,24 @@ public final class SubAgentHarness: ObservableObject {
     /// 2) an installed ACP adapter binary, or the CLI's own ACP flag when its `--help` documents it.
     private static func realACPConfig(for type: ACPAgentType) async -> ACPAgentConfig? {
         let registered = ACPHostService.shared.registeredConfigs
-        if let match = registered.first(where: {
-            $0.type == type && $0.isEnabled
-                && ACPAgentDetection.isACP(command: $0.command, arguments: $0.arguments)
-                && ACPHostService.resolveExecutablePath($0.command) != nil
-        }) {
-            var config = ACPAgentConfig.defaultConfig(for: type, command: match.command)
-            config.name = match.name
-            config.arguments = match.arguments
-            config.environment = match.environment
-            config.permissionMode = match.permissionMode
-            return config
+        for candidate in registered where candidate.type == type && candidate.isEnabled && ACPAgentDetection.isACP(command: candidate.command, arguments: candidate.arguments) {
+            if let resolvedPath = await ACPLoginShellPATH.resolve(candidate.command) {
+                var config = ACPAgentConfig.defaultConfig(for: type, command: resolvedPath)
+                config.name = candidate.name
+                config.arguments = candidate.arguments
+                config.environment = candidate.environment
+                config.permissionMode = candidate.permissionMode
+                return config
+            }
         }
-        // Adapter names / ACP entry points published by each agent (Zed ACP adapters, `--experimental-acp`, `acp`).
+        // Adapter names / ACP entry points published by each agent (Zed ACP adapters, `agy acp --stdio`, `--acp`, `opencode acp`).
         let candidates: [(command: String, arguments: [String], probeFlag: String?)]
         switch type {
         case .claudeCode: candidates = [("claude-code-acp", [], nil), ("claude-agent-acp", [], nil)]
+        case .agy: candidates = [("agy", ["acp", "--stdio"], "acp")]
         case .codexEngine: candidates = [("codex-acp", [], nil)]
-        case .geminiCLI: candidates = [("gemini", ["--experimental-acp"], "--experimental-acp")]
-        case .qwenCode: candidates = [("qwen", ["--experimental-acp"], "--experimental-acp")]
+        case .geminiCLI: candidates = [("gemini", ["--acp"], "--acp"), ("gemini", ["--experimental-acp"], "--experimental-acp")]
+        case .qwenCode: candidates = [("qwen", ["--acp"], "--acp"), ("qwen", ["--experimental-acp"], "--experimental-acp")]
         case .openCode: candidates = [("opencode", ["acp"], "acp")]
         case .goose: candidates = [("goose", ["acp"], nil)]
         default: candidates = []
@@ -1860,7 +2041,7 @@ public final class SubAgentHarness: ObservableObject {
         // Sub-agent edits go through the same approval policy as native tools unless the user chose otherwise.
         let permission = registered.first(where: { $0.type == type })?.permissionMode ?? .autoApproveReads
         for candidate in candidates {
-            guard let path = ACPHostService.resolveExecutablePath(candidate.command) else { continue }
+            guard let path = await ACPLoginShellPATH.resolve(candidate.command) else { continue }
             if let flag = candidate.probeFlag {
                 // Await the (cached, time-capped, off-main) `--help` probe so the first sub-agent gets the same
                 // decision as later ones instead of falling back to the headless full-auto CLI on a cold cache.
@@ -1887,7 +2068,10 @@ public final class SubAgentHarness: ObservableObject {
             return (false, "", false, "")
         }
         let realACP = await Self.realACPConfig(for: acpType)
-        let headlessBinary = ACPHostService.resolveAgentBinary(for: acpType)
+        var headlessBinary = ACPHostService.resolveAgentBinary(for: acpType)
+        if headlessBinary == nil, acpType != .zedEngine, acpType != .custom, !acpType.defaultCommand.isEmpty {
+            headlessBinary = await ACPLoginShellPATH.resolve(acpType.defaultCommand)
+        }
         guard realACP != nil || headlessBinary != nil else {
             return (false, "", false, "")
         }
@@ -1906,15 +2090,15 @@ public final class SubAgentHarness: ObservableObject {
         }
 
         let acpSession = ACPAgentSession(config: config)
-        let isRealACP = acpSession.isStandardACPProtocol
-        let badge = "\(acpType.displayName) • \(isRealACP ? "ACP" : "CLI")"
+        let expectedACP = (realACP != nil) || acpSession.isStandardACPProtocol
+        var currentBadge = "\(acpType.displayName) • \(expectedACP ? "ACP" : "CLI")"
         if let idx = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
-            activeSubagents[idx].endpointBadge = badge
-            activeSubagents[idx].logMessages.append(isRealACP
+            activeSubagents[idx].endpointBadge = currentBadge
+            activeSubagents[idx].logMessages.append(expectedACP
                 ? "⚡ Starting ACP session: \(acpType.displayName) (\(([config.command] + config.arguments).joined(separator: " ")))"
                 : "⚡ No ACP adapter found; spawning headless CLI: \(acpType.displayName) (\(binaryPath))")
         }
-        updateSubagentState(instanceId: instanceId, state: .running, detail: "Running \(acpType.displayName) \(isRealACP ? "ACP session" : "CLI")...")
+        updateSubagentState(instanceId: instanceId, state: .running, detail: "Running \(acpType.displayName) \(expectedACP ? "ACP session" : "CLI")...")
 
         let fullDirective = """
         [Role: \(definition.role)]
@@ -1951,6 +2135,12 @@ public final class SubAgentHarness: ObservableObject {
                     break
                 }
                 switch event {
+                case .sessionInit:
+                    // Refresh badge from the live launch transport (avoid stale pre-start `isStandardACPProtocol`).
+                    currentBadge = "\(acpType.displayName) • \(acpSession.isStandardACPProtocol ? "ACP" : "CLI")"
+                    if let idx = activeSubagents.firstIndex(where: { $0.id == instanceId }) {
+                        activeSubagents[idx].endpointBadge = currentBadge
+                    }
                 case .text(let chunk):
                     collectedText += chunk
                     let approxTokens = TokenOptimizer.shared.estimateTokens(chunk)
@@ -1980,7 +2170,7 @@ public final class SubAgentHarness: ObservableObject {
                         activeSubagents[idx].logMessages.append("\(icon) [\(acpType.displayName)] \(tr.toolName ?? "tool"): \(tr.content.prefix(90))")
                     }
                 case .permissionRequest(let pr):
-                    // Honour the agent's configured permission mode (Review Each by default) instead of auto-approving.
+                    // Honour the agent's configured permission mode instead of blindly auto-approving.
                     acpSession.resolvePermission(pr)
                 case .complete(let res):
                     if collectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2004,9 +2194,10 @@ public final class SubAgentHarness: ObservableObject {
 
         await withTaskCancellationHandler {
             await consumeTurn(stream)
-            // A real ACP session is persistent: team/CEO messages that arrived meanwhile continue the same session.
+            // Read `acpSession.isStandardACPProtocol` dynamically after `start()` so persistent ACP sessions
+            // (including auto-resolved adapters) can receive team/CEO follow-up directives.
             var followUps = 0
-            while isRealACP, followUps < 3, !Task.isCancelled, !hadFatalError,
+            while acpSession.isStandardACPProtocol, followUps < 3, !Task.isCancelled, !hadFatalError,
                   let inbox = subagentInboxes[instanceId], !inbox.isEmpty {
                 subagentInboxes[instanceId]?.removeAll()
                 followUps += 1
@@ -2034,7 +2225,7 @@ public final class SubAgentHarness: ObservableObject {
         let parsed = parseUniversalFallbackToolCalls(
             from: trimmedSummary,
             senderRole: definition.role,
-            senderBadge: badge
+            senderBadge: currentBadge
         )
         return (true, parsed.cleanedText, observedMutation, acpType.displayName)
     }

@@ -210,12 +210,13 @@ class ImplementationPlanManager: ObservableObject {
     @Published var currentPlan: ImplementationPlan?
     @Published var isPlanVisible: Bool = false
     @Published var planHistory: [ImplementationPlan] = []
+    private(set) var lastDecisionTimedOut: Bool = false
     
     private var approvalContinuation: CheckedContinuation<Bool, Never>?
     
     private init() {}
     
-    /// Present a plan and wait for user approval. Returns true if approved, false if rejected.
+    /// Present a plan and wait for user approval. Returns true if approved, false if rejected or timed out.
     func presentPlan(_ plan: ImplementationPlan) async -> Bool {
         // Safely cancel any pre-existing waiting continuation
         if let existing = self.approvalContinuation {
@@ -223,6 +224,7 @@ class ImplementationPlanManager: ObservableObject {
             self.approvalContinuation = nil
         }
         
+        self.lastDecisionTimedOut = false
         self.currentPlan = plan
         self.isPlanVisible = true
         NotificationCenter.default.post(name: NSNotification.Name("MicroCodePlanUpdated"), object: plan)
@@ -230,11 +232,13 @@ class ImplementationPlanManager: ObservableObject {
         return await withCheckedContinuation { continuation in
             self.approvalContinuation = continuation
             
-            // Auto-timeout after 5 minutes for plans (longer than tool approval)
+            // Generous 30-minute review window; on timeout do NOT mark the plan as rejected by the user.
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 300_000_000_000)
+                try? await Task.sleep(nanoseconds: 1_800_000_000_000)
                 if let self = self, self.currentPlan?.id == plan.id, self.currentPlan?.approvalState == .pending {
-                    self.reject()
+                    self.lastDecisionTimedOut = true
+                    self.approvalContinuation?.resume(returning: false)
+                    self.approvalContinuation = nil
                 }
             }
         }
@@ -272,6 +276,7 @@ class ImplementationPlanManager: ObservableObject {
     
     func approve() {
         guard var plan = currentPlan else { return }
+        lastDecisionTimedOut = false
         plan.approvalState = .approved
         // Mark the first pending step as in-progress immediately upon approval
         outer: for sIdx in plan.sections.indices {
@@ -293,6 +298,7 @@ class ImplementationPlanManager: ObservableObject {
     
     func reject() {
         guard var plan = currentPlan else { return }
+        lastDecisionTimedOut = false
         plan.approvalState = .rejected
         currentPlan = plan
         isPlanVisible = false

@@ -187,6 +187,30 @@ public final class AgentDesktopFFILoader: @unchecked Sendable {
 
     private let lock = NSLock()
     private var adaptersBySession: [String: OpaquePointer] = [:]
+    private var adapterAccessOrder: [String] = []
+    private let maxCachedAdapters = 16
+
+    public func evictAllSessions() {
+        lock.lock()
+        let all = Array(adaptersBySession.values)
+        adaptersBySession.removeAll(keepingCapacity: false)
+        adapterAccessOrder.removeAll(keepingCapacity: false)
+        lock.unlock()
+        for ptr in all {
+            fnAdapterDestroy?(ptr)
+        }
+    }
+
+    public func destroySession(_ sessionId: String) {
+        let normalized = Self.sanitizeSessionId(sessionId)
+        lock.lock()
+        let ptr = adaptersBySession.removeValue(forKey: normalized)
+        adapterAccessOrder.removeAll { $0 == normalized }
+        lock.unlock()
+        if let ptr {
+            fnAdapterDestroy?(ptr)
+        }
+    }
 
     private init() {
         loadIfAvailable()
@@ -283,9 +307,12 @@ public final class AgentDesktopFFILoader: @unchecked Sendable {
     private func adapter(for sessionId: String?) -> OpaquePointer? {
         guard isReady else { return nil }
         let normalized = Self.sanitizeSessionId(sessionId)
+        var evictedPtrs: [OpaquePointer] = []
         lock.lock()
-        defer { lock.unlock() }
         if let existing = adaptersBySession[normalized] {
+            adapterAccessOrder.removeAll { $0 == normalized }
+            adapterAccessOrder.append(normalized)
+            lock.unlock()
             return existing
         }
         let created: OpaquePointer?
@@ -298,6 +325,18 @@ public final class AgentDesktopFFILoader: @unchecked Sendable {
         }
         if let created {
             adaptersBySession[normalized] = created
+            adapterAccessOrder.append(normalized)
+            while adaptersBySession.count > maxCachedAdapters, let oldest = adapterAccessOrder.first {
+                adapterAccessOrder.removeFirst()
+                if oldest == normalized { continue }
+                if let oldPtr = adaptersBySession.removeValue(forKey: oldest) {
+                    evictedPtrs.append(oldPtr)
+                }
+            }
+        }
+        lock.unlock()
+        for ptr in evictedPtrs {
+            fnAdapterDestroy?(ptr)
         }
         return created
     }

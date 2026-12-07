@@ -13,6 +13,7 @@ import SwiftUI
 import Combine
 import UserNotifications
 import MicroCodeSupport
+import MicroCodeAgentKit
 
 enum AgentDomain: String {
     case software
@@ -252,6 +253,66 @@ class AgentService: ObservableObject {
             if runningWorkspacesByChatId != oldValue { AgentSessionSummaryStore.shared.bump() }
         }
     }
+    /// Background conversations that finished while the user was viewing another chat (cleared on open).
+    @Published private(set) var unreadCompletedChatIds: Set<String> = [] {
+        didSet {
+            if unreadCompletedChatIds != oldValue { AgentSessionSummaryStore.shared.bump() }
+        }
+    }
+    private var chatNavBackStack: [String] = []
+    private var chatNavForwardStack: [String] = []
+    private var isNavigatingChatHistory: Bool = false
+
+    var canNavigateChatBack: Bool {
+        chatNavBackStack.contains(where: { id in chatSessions.contains(where: { $0.id == id }) })
+    }
+
+    var canNavigateChatForward: Bool {
+        chatNavForwardStack.contains(where: { id in chatSessions.contains(where: { $0.id == id }) })
+    }
+
+    func navigateChatBack() {
+        while let targetId = chatNavBackStack.popLast() {
+            guard targetId != activeChatId,
+                  chatSessions.contains(where: { $0.id == targetId }) else { continue }
+            if let currentId = activeChatId {
+                chatNavForwardStack.append(currentId)
+                if chatNavForwardStack.count > 40 { chatNavForwardStack.removeFirst() }
+            }
+            isNavigatingChatHistory = true
+            switchChat(to: targetId)
+            isNavigatingChatHistory = false
+            AgentSessionSummaryStore.shared.bump()
+            return
+        }
+        AgentSessionSummaryStore.shared.bump()
+    }
+
+    func navigateChatForward() {
+        while let targetId = chatNavForwardStack.popLast() {
+            guard targetId != activeChatId,
+                  chatSessions.contains(where: { $0.id == targetId }) else { continue }
+            if let currentId = activeChatId {
+                chatNavBackStack.append(currentId)
+                if chatNavBackStack.count > 40 { chatNavBackStack.removeFirst() }
+            }
+            isNavigatingChatHistory = true
+            switchChat(to: targetId)
+            isNavigatingChatHistory = false
+            AgentSessionSummaryStore.shared.bump()
+            return
+        }
+        AgentSessionSummaryStore.shared.bump()
+    }
+
+    private func recordChatNavigationOrigin(_ previousChatId: String?) {
+        guard !isNavigatingChatHistory, let prevId = previousChatId, !prevId.isEmpty else { return }
+        if chatNavBackStack.last != prevId {
+            chatNavBackStack.append(prevId)
+            if chatNavBackStack.count > 40 { chatNavBackStack.removeFirst() }
+        }
+        chatNavForwardStack.removeAll()
+    }
     private var runningChatScope: AgentSessionScope = .editor
     private var runningScopesByChatId: [String: AgentSessionScope] = [:]
     private var runningTasksByChatId: [String: Task<Void, Never>] = [:]
@@ -284,8 +345,8 @@ class AgentService: ObservableObject {
         return isCancelled
     }
 
-    // Feature #3, #5, #8: Auto-Failover, Token Shield, Pinned Constraints & Project Briefing
-    @Published var autoFailoverEnabled: Bool = (UserDefaults.standard.object(forKey: "MicroCode.AutoFailoverEnabled") as? Bool) ?? true {
+    // Feature #3, #5, #8: Auto-Failover (strictly opt-in; never silently downgrades models), Token Shield, Pinned Constraints & Project Briefing
+    @Published var autoFailoverEnabled: Bool = (UserDefaults.standard.object(forKey: "MicroCode.AutoFailoverEnabled") as? Bool) ?? false {
         didSet { UserDefaults.standard.set(autoFailoverEnabled, forKey: "MicroCode.AutoFailoverEnabled") }
     }
     @Published var tokenShieldEnabled: Bool = (UserDefaults.standard.object(forKey: "MicroCode.TokenShieldEnabled") as? Bool) ?? true {
@@ -299,6 +360,47 @@ class AgentService: ObservableObject {
     @Published var lastFailoverBanner: String? = nil
     @Published var pinnedConstraints: [String] = []
     @Published var projectBriefing: ProjectBriefingSnapshot? = nil
+
+    // Live streaming shell stdout/stderr cards (keyed by chatId or "__foreground__")
+    @Published var liveShellExecutionsByChat: [String: [LiveShellExecution]] = [:]
+
+    var activeLiveShellExecutions: [LiveShellExecution] {
+        let key = activeChatId ?? "__foreground__"
+        if let list = liveShellExecutionsByChat[key], !list.isEmpty { return list }
+        return liveShellExecutionsByChat["__foreground__"] ?? []
+    }
+
+    func beginLiveShellOutput(chatId: String?, runId: String, command: String, cwd: String) {
+        let key = chatId ?? activeChatId ?? "__foreground__"
+        var list = liveShellExecutionsByChat[key] ?? []
+        list.removeAll { $0.id == runId }
+        list.append(LiveShellExecution(id: runId, command: command, cwd: cwd, outputTail: "", startedAt: Date(), isRunning: true))
+        liveShellExecutionsByChat[key] = list
+    }
+
+    func appendLiveShellOutput(chatId: String?, runId: String, chunk: String) {
+        let key = chatId ?? activeChatId ?? "__foreground__"
+        guard var list = liveShellExecutionsByChat[key],
+              let idx = list.firstIndex(where: { $0.id == runId }) else { return }
+        list[idx].appendOutput(chunk)
+        liveShellExecutionsByChat[key] = list
+    }
+
+    func endLiveShellOutput(chatId: String?, runId: String) {
+        let key = chatId ?? activeChatId ?? "__foreground__"
+        guard var list = liveShellExecutionsByChat[key] else { return }
+        list.removeAll { $0.id == runId }
+        if list.isEmpty {
+            liveShellExecutionsByChat.removeValue(forKey: key)
+        } else {
+            liveShellExecutionsByChat[key] = list
+        }
+    }
+
+    func clearLiveShellOutputs(forChatId chatId: String?) {
+        let key = chatId ?? activeChatId ?? "__foreground__"
+        liveShellExecutionsByChat.removeValue(forKey: key)
+    }
     
     // Services
     private let aiClient = AIClient.shared
@@ -438,16 +540,20 @@ class AgentService: ObservableObject {
             let msg = buffer[idx]
             if msg.id == "streaming" {
                 let trimmed = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty && msg.toolResults.isEmpty && msg.pendingChanges.isEmpty {
+                if trimmed.isEmpty && msg.toolResults.isEmpty && msg.pendingChanges.isEmpty && msg.timelineSegments.isEmpty {
                     buffer.remove(at: idx)
                     didModify = true
                     continue
                 } else {
                     var updatedContent = msg.content
+                    var updatedSegments = msg.timelineSegments
                     if appendStopMarker && !updatedContent.contains("Generation stopped") {
                         updatedContent = updatedContent.isEmpty
                             ? "⏹ *Generation stopped*"
                             : updatedContent + "\n\n⏹ *Generation stopped*"
+                        if !updatedSegments.isEmpty {
+                            updatedSegments.append(.prose(id: "stopped-\(UUID().uuidString.prefix(8))", text: "⏹ *Generation stopped*"))
+                        }
                     }
                     buffer[idx] = AgentMessageModel(
                         id: UUID().uuidString,
@@ -455,7 +561,12 @@ class AgentService: ObservableObject {
                         content: updatedContent,
                         toolResults: msg.toolResults,
                         pendingChanges: msg.pendingChanges,
-                        timestamp: msg.timestamp
+                        timestamp: msg.timestamp,
+                        turnTelemetryLabel: msg.turnTelemetryLabel,
+                        attachmentHistoryContext: msg.attachmentHistoryContext,
+                        attachments: msg.attachments,
+                        harnessTrace: msg.harnessTrace,
+                        timelineSegments: updatedSegments
                     )
                     didModify = true
                 }
@@ -465,13 +576,22 @@ class AgentService: ObservableObject {
         if appendStopMarker, !didModify, let lastIdx = buffer.lastIndex(where: { $0.role == .assistant }) {
             let current = buffer[lastIdx].content
             if !current.contains("Generation stopped") {
+                var updatedSegments = buffer[lastIdx].timelineSegments
+                if !updatedSegments.isEmpty {
+                    updatedSegments.append(.prose(id: "stopped-\(UUID().uuidString.prefix(8))", text: "⏹ *Generation stopped*"))
+                }
                 buffer[lastIdx] = AgentMessageModel(
                     id: buffer[lastIdx].id,
                     role: .assistant,
                     content: current + "\n\n⏹ *Generation stopped*",
                     toolResults: buffer[lastIdx].toolResults,
                     pendingChanges: buffer[lastIdx].pendingChanges,
-                    timestamp: buffer[lastIdx].timestamp
+                    timestamp: buffer[lastIdx].timestamp,
+                    turnTelemetryLabel: buffer[lastIdx].turnTelemetryLabel,
+                    attachmentHistoryContext: buffer[lastIdx].attachmentHistoryContext,
+                    attachments: buffer[lastIdx].attachments,
+                    harnessTrace: buffer[lastIdx].harnessTrace,
+                    timelineSegments: updatedSegments
                 )
                 didModify = true
             }
@@ -495,7 +615,7 @@ class AgentService: ObservableObject {
         if let bgId = effectiveTargetId, bgId != activeChatId, var bgBuffer = backgroundChatMessages[bgId] {
             let bgScope = runningScopesByChatId[bgId] ?? runningChatScope
             if Self.promoteStreamingBuffer(&bgBuffer, appendStopMarker: appendStopMarker) {
-                let persistable = bgBuffer.filter { !($0.id == "streaming" && $0.content.isEmpty && $0.toolResults.isEmpty) }
+                let persistable = bgBuffer.filter { !($0.id == "streaming" && $0.content.isEmpty && $0.toolResults.isEmpty && $0.timelineSegments.isEmpty) }
                 let total = transcriptStore.upsert(
                     persistable.map { AgentMessageData.from($0) },
                     chatID: bgId,
@@ -564,6 +684,7 @@ class AgentService: ObservableObject {
                 self.activeKernelRunID = nil
                 UserDefaults.standard.removeObject(forKey: self.durableRunStorageKey)
             }
+            self.clearLiveShellOutputs(forChatId: targetChatId)
             self.finalizeStaleStreamingMessages(appendStopMarker: true, forChatId: targetChatId)
             self.runningChatId = self.runningChatIds.first
             self.runningWorkspacePath = self.runningChatId.flatMap { self.runningWorkspacesByChatId[$0] }
@@ -721,6 +842,8 @@ class AgentService: ObservableObject {
         
         var prompt: String
         
+        let activeChatIsWork = chatSessions.first(where: { $0.id == activeChatId })?.isWorkSession == true
+
         if domain == .science {
             prompt = """
             You are MicroCode Science Agent — a rigorous scientific computing and research engineering assistant.
@@ -754,6 +877,17 @@ class AgentService: ObservableObject {
 
             Respond in the user's language. Be concise, precise and explicit about uncertainty.
             """
+        } else if activeChatIsWork {
+            prompt = """
+            You are MicroCode Work — a calm, capable AI assistant for everyday work, Q&A, writing, research, data analysis, and document preparation.
+            
+            ## Role & Style
+            - Help the user answer questions, draft or edit documents (reports, emails, proposals, summaries, tables, presentations), analyze attached PDFs/spreadsheets/images, brainstorm, and organize tasks.
+            - Respond in the user's language (Thai when they write in Thai, English when in English).
+            - Be clear, structured, well-formatted, and concise. Lead directly with the answer or deliverable.
+            - Do NOT treat this as a software-engineering repo task unless the user explicitly asks about code or attaches a project folder. Only run file or shell tools when the user asks you to read, create, convert, or organize files.
+            - When you generate or inspect local files, report exact real file paths and truthful results without fabricating outputs.
+            """
         } else {
             // AGENT MODE: Senior engineer with tools
             prompt = """
@@ -785,6 +919,7 @@ class AgentService: ObservableObject {
             - Transition to Action: Limit pure exploration to at most 2-3 turns. Once relevant code is located, immediately proceed to write modifications and verify with compiler/tests.
             
             ## Rules
+            0. ACTIVE WORKSPACE MANDATE: You are ALREADY inside the user's open project workspace. NEVER ask the user "what is this project about?" or "please share/paste your code" when they ask to review, analyze, explain, debug, or modify this project — ALWAYS call `list_directory_tree`, `file_read`, or `grep_search` FIRST to inspect the real codebase on disk.
             1. Take action — read files, WRITE changes, RUN commands. Don't just describe.
             2. Read a file before modifying it.
             3. Use grep_search to find relevant code before making changes.
@@ -1139,44 +1274,58 @@ class AgentService: ObservableObject {
         }
     }
     
+    private var hasLoadedInitialChats: Bool = false
+
+    private func chatSessionsBackupURL(for scope: AgentSessionScope) -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        let dir = appSupport.appendingPathComponent("MicroCode", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suffix = scope == .science ? "science" : "editor"
+        return dir.appendingPathComponent("chat_sessions_\(suffix).json")
+    }
+
+    private func ensureChatsLoaded() {
+        guard !hasLoadedInitialChats else { return }
+        hasLoadedInitialChats = true
+        loadChats()
+        let lastActiveId = UserDefaults.standard.string(forKey: activeChatStorageKey)
+        if let last = lastActiveId, let matched = chatSessions.first(where: { $0.id == last }) {
+            activeChatId = matched.id
+            messages = loadMessagesForChat(matched, scope: activeScope)
+            if let path = matched.projectPath, !path.isEmpty {
+                setWorkspace(path)
+            }
+        } else if chatSessions.isEmpty {
+            let newChat = ChatSession.create(name: "Chat 1")
+            chatSessions.append(newChat)
+            activeChatId = newChat.id
+        } else if activeChatId == nil {
+            if let first = chatSessions.first {
+                activeChatId = first.id
+                messages = loadMessagesForChat(first, scope: activeScope)
+                if let path = first.projectPath, !path.isEmpty {
+                    setWorkspace(path)
+                }
+            }
+        }
+        if let activeId = activeChatId,
+           let matched = chatSessions.first(where: { $0.id == activeId }),
+           let plan = matched.activePlan {
+            ImplementationPlanManager.shared.currentPlan = plan
+            ImplementationPlanManager.shared.isPlanVisible = (plan.approvalState == .pending)
+        } else {
+            ImplementationPlanManager.shared.clearPlan()
+        }
+    }
+
     // MARK: - Init
     
     init() {
         activeKernelRunID = UserDefaults.standard.string(forKey: durableRunStorageKey)
-        // Defer synchronous SQLite/JSON transcript & workspace file I/O until after
-        // the initial window frame is committed to WindowServer for instant cold start.
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.loadChats()
-            let lastActiveId = UserDefaults.standard.string(forKey: self.activeChatStorageKey)
-            if let last = lastActiveId, let matched = self.chatSessions.first(where: { $0.id == last }) {
-                self.activeChatId = matched.id
-                self.messages = self.loadMessagesForChat(matched, scope: self.activeScope)
-                if let path = matched.projectPath, !path.isEmpty {
-                    self.setWorkspace(path)
-                }
-            } else if self.chatSessions.isEmpty {
-                let newChat = ChatSession.create(name: "Chat 1")
-                self.chatSessions.append(newChat)
-                self.activeChatId = newChat.id
-            } else if self.activeChatId == nil {
-                if let first = self.chatSessions.first {
-                    self.activeChatId = first.id
-                    self.messages = self.loadMessagesForChat(first, scope: self.activeScope)
-                    if let path = first.projectPath, !path.isEmpty {
-                        self.setWorkspace(path)
-                    }
-                }
-            }
-            if let activeId = self.activeChatId,
-               let matched = self.chatSessions.first(where: { $0.id == activeId }),
-               let plan = matched.activePlan {
-                ImplementationPlanManager.shared.currentPlan = plan
-                ImplementationPlanManager.shared.isPlanVisible = (plan.approvalState == .pending)
-            } else {
-                ImplementationPlanManager.shared.clearPlan()
-            }
-        }
+        // Load lightweight chat session metadata synchronously BEFORE any view `.onAppear`
+        // (e.g. `switchToWorkspaceKind`) can call `createNewChat()` / `saveChats()` and wipe `UserDefaults`.
+        ensureChatsLoaded()
         
         // Sync plan updates to active chat session
         NotificationCenter.default.addObserver(forName: NSNotification.Name("MicroCodePlanUpdated"), object: nil, queue: .main) { [weak self] notif in
@@ -1184,7 +1333,7 @@ class AgentService: ObservableObject {
             if let idx = self.chatSessions.firstIndex(where: { $0.id == activeId }) {
                 let plan = notif.object as? ImplementationPlan
                 self.chatSessions[idx].activePlan = plan
-                self.saveChats()
+                self.saveChats(touchUpdatedAt: false)
             }
         }
         
@@ -1223,7 +1372,7 @@ class AgentService: ObservableObject {
             if item.id == "streaming" {
                 hadStaleStreaming = true
                 let trimmed = item.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty && (item.toolResults?.isEmpty ?? true) {
+                if trimmed.isEmpty && (item.toolResults?.isEmpty ?? true) && (item.timelineSegments?.isEmpty ?? true) {
                     continue
                 }
                 let base = item.toModel()
@@ -1233,7 +1382,12 @@ class AgentService: ObservableObject {
                     content: base.content,
                     toolResults: base.toolResults,
                     pendingChanges: base.pendingChanges,
-                    timestamp: base.timestamp
+                    timestamp: base.timestamp,
+                    turnTelemetryLabel: base.turnTelemetryLabel,
+                    attachmentHistoryContext: base.attachmentHistoryContext,
+                    attachments: base.attachments,
+                    harnessTrace: base.harnessTrace,
+                    timelineSegments: base.timelineSegments
                 ))
             } else {
                 models.append(item.toModel())
@@ -1263,7 +1417,7 @@ class AgentService: ObservableObject {
         restorePersistedWorkspace: Bool = true
     ) {
         if activeScope != scope {
-            saveChats()
+            saveChats(touchUpdatedAt: false)
             activeScope = scope
             activeKernelRunID = UserDefaults.standard.string(forKey: durableRunStorageKey)
             chatSessions = readChats(for: scope)
@@ -1323,7 +1477,7 @@ class AgentService: ObservableObject {
         if didChangeWorkspace {
             cachedSemanticContext = nil
             if !messages.isEmpty {
-                saveCurrentChatMessages()
+                saveCurrentChatMessages(touchUpdatedAt: false)
             }
         }
         toolBox.workspaceRoot = path
@@ -1381,7 +1535,7 @@ class AgentService: ObservableObject {
                    let idx = chatSessions.firstIndex(where: { $0.id == activeChatId }) {
                     chatSessions[idx].projectPath = nil
                     chatSessions[idx].projectName = "General"
-                    saveChats()
+                    saveChats(touchUpdatedAt: false)
                 }
             } else {
                 let currentChat = chatSessions.first(where: { $0.id == activeChatId })
@@ -1401,7 +1555,7 @@ class AgentService: ObservableObject {
                         if chatSessions[idx].name.hasPrefix("Task ") {
                             chatSessions[idx].name = "Task \(existingCount + 1)"
                         }
-                        saveChats()
+                        saveChats(touchUpdatedAt: false)
                     } else if let matchingChat = chatSessions.first(where: { Self.canonicalWorkspacePath($0.projectPath) == path }) {
                         switchChat(to: matchingChat.id)
                     } else {
@@ -1661,7 +1815,7 @@ class AgentService: ObservableObject {
         messages importedMessages: [AgentMessageData],
         latestPatchPath: String?
     ) {
-        saveCurrentChatMessages()
+        saveCurrentChatMessages(touchUpdatedAt: false)
         if let prevId = activeChatId,
            let prevIdx = chatSessions.firstIndex(where: { $0.id == prevId }) {
             if runningChatId == prevId && isLoading {
@@ -1804,7 +1958,7 @@ class AgentService: ObservableObject {
             memoryService.storeMemory(content: memoryText, chatId: chatId, role: "user", projectPath: toolBox.workspaceRoot)
             if let idx = chatSessions.firstIndex(where: { $0.id == chatId }) {
                 let currentTitle = chatSessions[idx].name
-                if currentTitle.hasPrefix("Task ") || currentTitle == "New Task" || currentTitle.hasPrefix("Chat ") || currentTitle.isEmpty {
+                if currentTitle.hasPrefix("Task ") || currentTitle == "New Task" || currentTitle == "New Chat" || currentTitle.hasPrefix("Chat ") || currentTitle.isEmpty {
                     let titleSeed = content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? (attachments.first?.name ?? "Attachment")
                         : content
@@ -2238,7 +2392,7 @@ class AgentService: ObservableObject {
         let budget = TokenBudget.forTask(complexity)
         // Never degrade into chat mode if an active run exists or if continuing prior work
         let isChatMode = false
-        let isPlanModePrompt = content.contains("[PLAN MODE")
+        let isPlanModePrompt = PlanModePolicy.isPlanModePrompt(content)
         let hasApprovedActivePlan = ImplementationPlanManager.shared.currentPlan?.approvalState == .approved
         let hasTurnMedia = !attachments.isEmpty
         // Only the request being continued counts (not any message in the chat), and never for run/build/test.
@@ -2262,11 +2416,14 @@ class AgentService: ObservableObject {
             priorUserRequestedMutation
         )
         let inspectionRequested = [
-            "inspect", "scan", "audit", "debug", "diagnose", "error",
+            "inspect", "scan", "audit", "debug", "diagnose", "error", "review", "analyze", "analyse",
+            "project", "codebase", "repo", "repository", "overview", "architecture", "explain", "check", "bug", "fix", "improve",
             "mcp", "canva", "skill", "สกิล", "เชื่อม", "ต่อ mcp",
-            "export", ".pdf", "เขียนเอกสาร", "สร้างเอกสาร", "ตรวจโค้ด", "เช็คไฟล์", "สแกน", "อ่านไฟล์", "สรุปโปรเจกต์"
+            "export", ".pdf", "เขียนเอกสาร", "สร้างเอกสาร", "ตรวจโค้ด", "เช็คไฟล์", "เช็กไฟล์", "สแกน", "อ่านไฟล์",
+            "สรุปโปรเจกต์", "รีวิว", "โปรเจกต์", "โปรเจค", "วิเคราะห์", "โครงสร้าง", "ภาพรวม", "อธิบาย", "ตรวจ", "เช็ค", "เช็ก", "บั๊ก", "แก้"
         ].contains(where: effectiveObjective.lowercased().contains) || isPlanModePrompt
-        var requiresWorkspaceEvidence = requiresMutation || requiresNativeExecution || inspectionRequested
+        let isWorkChatTurn = chatSessions.first(where: { $0.id == runChatId })?.isWorkSession == true
+        var requiresWorkspaceEvidence = !isWorkChatTurn && (requiresMutation || requiresNativeExecution || (inspectionRequested && AgentExecutionEvidence.workspaceHasProjectFiles(pinnedWorkspace)))
 
         // Only generate/refresh `.microcode/task.md` when executing genuine engineering mutations, plans, or complex coding tasks —
         // NEVER pollute empty workspaces, MCP connection questions, or design-critique chats with fake coding checklists!
@@ -2286,6 +2443,7 @@ class AgentService: ObservableObject {
         let lowerModel = resolvedModel.lowercased()
         let isGeminiModel = lowerModel.contains("gemini") || lowerModel.contains("gemma")
         let activeSub = UserDefaults.standard.string(forKey: "subscriptionActiveProvider")
+        let activeSubType = SubscriptionProviderType(rawValue: activeSub ?? "")
         let keyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "cloud"
         if keyMode == "enterprise", let prof = EnterpriseAIAuthService.shared.activeProfile {
             detectedProvider = StreamableAIProvider(rawValue: prof.dialect.brandIconKey) ?? .openai
@@ -2295,31 +2453,62 @@ class AgentService: ObservableObject {
         } else if resolvedProvider == "local" || keyMode == "local" || provider.lowercased() == "local" {
             detectedProvider = .local
             if let srv = await LocalLLMService.shared.ensureAnyLocalLLMServerRunning() {
-                let validModels = Set(srv.models.map(\.id))
-                if resolvedModel.isEmpty || resolvedModel == "local" || resolvedModel == "local-model" || !validModels.contains(resolvedModel) {
-                    if let firstModel = srv.models.first?.id {
-                        resolvedModel = firstModel
+                let hasEndpointPrefix = resolvedModel.contains("||")
+                let pinnedEndpointHint: String?
+                let bareModelId: String
+                if hasEndpointPrefix {
+                    let parts = resolvedModel.components(separatedBy: "||")
+                    pinnedEndpointHint = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    bareModelId = parts.dropFirst().joined(separator: "||").trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    pinnedEndpointHint = nil
+                    bareModelId = resolvedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+
+                let targetServer: DetectedLLMServer
+                if let epHint = pinnedEndpointHint, !epHint.isEmpty,
+                   let matched = LocalLLMService.shared.detectedServers.first(where: {
+                       $0.isOnline && $0.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() == epHint.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                   }) {
+                    targetServer = matched
+                } else {
+                    targetServer = srv
+                }
+
+                let validModels = Set(
+                    targetServer.models.map(\.id)
+                    + LocalLLMService.shared.detectedServers.filter(\.isOnline).flatMap { $0.models.map(\.id) }
+                )
+                let isGenericLocal = bareModelId.isEmpty || bareModelId == "local" || bareModelId == "local-model" || bareModelId == "auto-pool"
+                if isGenericLocal || !validModels.contains(bareModelId) {
+                    if let firstModel = targetServer.models.first?.id {
+                        resolvedModel = (hasEndpointPrefix && pinnedEndpointHint != nil)
+                            ? "\(pinnedEndpointHint!)||\(firstModel)"
+                            : firstModel
                     }
                 }
-                LocalLLMService.shared.selectModelAcrossServers(modelId: resolvedModel, endpointHint: srv.endpoint)
+                let effectiveBareModel = resolvedModel.contains("||")
+                    ? resolvedModel.components(separatedBy: "||").dropFirst().joined(separator: "||").trimmingCharacters(in: .whitespacesAndNewlines)
+                    : resolvedModel
+                LocalLLMService.shared.selectModelAcrossServers(modelId: effectiveBareModel, endpointHint: pinnedEndpointHint ?? targetServer.endpoint)
                 AppState.shared?.aiProvider = "local"
                 AppState.shared?.aiModel = resolvedModel
             }
-        } else if keyMode == "subscription" && (activeSub == "tokenme" || resolvedProvider == "tokenme") && SubscriptionAuthManager.shared.isConnected(.tokenme) {
+        } else if keyMode == "subscription" && (activeSubType == .tokenme || resolvedProvider == "tokenme") && SubscriptionAuthManager.shared.isConnected(.tokenme) {
             detectedProvider = .tokenme
-        } else if keyMode == "subscription" && (activeSub == "aipass" || activeSub == "thai_gemini_enterprise" || resolvedProvider == "aipass") && (SubscriptionAuthManager.shared.isConnected(.aipass) || SubscriptionAuthManager.shared.isConnected(.thai_gemini_enterprise)) {
+        } else if keyMode == "subscription" && (activeSubType == .aipass || activeSubType == .thai_gemini_enterprise || resolvedProvider == "aipass") && (SubscriptionAuthManager.shared.isConnected(.aipass) || SubscriptionAuthManager.shared.isConnected(.thai_gemini_enterprise)) {
             detectedProvider = .aipass
         } else if detectedProvider == .gemini && !isGeminiModel {
             if keyMode == "subscription" {
-                if activeSub == "tokenme" || resolvedProvider == "tokenme" {
+                if activeSubType == .tokenme || resolvedProvider == "tokenme" {
                     detectedProvider = .tokenme
-                } else if activeSub == "aipass" || activeSub == "thai_gemini_enterprise" || resolvedProvider == "aipass" {
+                } else if activeSubType == .aipass || activeSubType == .thai_gemini_enterprise || resolvedProvider == "aipass" {
                     detectedProvider = .aipass
-                } else if activeSub == "copilot" || SubscriptionAuthManager.shared.isConnected(.copilot) || resolvedProvider == "copilot" {
+                } else if activeSubType == .copilot || SubscriptionAuthManager.shared.isConnected(.copilot) || resolvedProvider == "copilot" {
                     detectedProvider = .copilot
-                } else if activeSub == "chatgpt" || SubscriptionAuthManager.shared.isConnected(.chatgpt) {
+                } else if activeSubType == .chatgpt || SubscriptionAuthManager.shared.isConnected(.chatgpt) {
                     detectedProvider = .openai
-                } else if activeSub == "claude" || SubscriptionAuthManager.shared.isConnected(.claude) {
+                } else if activeSubType == .claude || SubscriptionAuthManager.shared.isConnected(.claude) {
                     detectedProvider = .anthropic
                 } else {
                     detectedProvider = StreamableAIProvider.detect(from: resolvedModel)
@@ -2472,7 +2661,9 @@ class AgentService: ObservableObject {
         let rawHistory = buildConversationHistory(excludingMessageID: userMessage.id, forChatId: runChatId, scope: runScope)
         var history = await tokenOptimizer.compressHistoryOffMain(rawHistory, budget: effectiveHistoryBudget)
         let externallyModifiedFiles = detectExternalFileDrift()
-        var turnPromptWithDrift = effectiveContent
+        var turnPromptWithDrift = isPlanModePrompt
+            ? PlanModePolicy.modelPromptExpansion(for: effectiveContent)
+            : effectiveContent
         if let followUpNote = FollowUpIntent.turnNote(kind: followUpKind, earlierRequest: objectiveMessage?.content) {
             turnPromptWithDrift += "\n\n" + followUpNote
         }
@@ -2498,12 +2689,17 @@ class AgentService: ObservableObject {
         logActivity(.info, "Mode: \(isChatMode ? "Chat" : "Agent") | Budget: \(budget.totalBudget) tokens")
         
         // === Agentic Tool Loop ===
+        if runChatId == nil || runChatId == activeChatId {
+            lastFailoverBanner = nil
+        }
         let effectiveIterationLimit = maxToolIterations
         var iteration = 0
         var finalText = ""
         var lastPreToolText = ""
         var allToolResults: [ToolResultModel] = []
         var allChanges: [PendingChangeModel] = []
+        var committedTimelineSegments: [AgentTimelineSegment] = []
+        var usedToolCallIds = Set<String>()
         var completedToolCalls: [String: (output: String, success: Bool)] = [:]
         var terminationNotice: String? = nil
         var usedDeterministicActionFallback = false
@@ -2531,6 +2727,8 @@ class AgentService: ObservableObject {
         var lastFailureSignature: String? = nil
         var recentUncachedBatchFingerprints: [String] = []
         var effectiveApiKey = apiKey
+        var effectiveKeyModeOverride: String? = nil
+        var effectiveSubscriptionProviderOverride: SubscriptionProviderType? = nil
         var failoverTriedModels: Set<String> = ["\(detectedProvider.rawValue)/\(resolvedModel)"]
         // Saved with the assistant message: which model answered and every time the harness steered it.
         var turnTrace = AgentTurnTrace(
@@ -2578,9 +2776,11 @@ class AgentService: ObservableObject {
             }
             
             // Stream the response
+            let iterationStartedAt = Date()
             var streamedText = ""
             streamedText.reserveCapacity(16384)
             var receivedToolCalls: [AIToolCall] = []
+            var receivedThinkingBlocks: [AIThinkingBlock] = []
             
             // Use streaming for ALL iterations to keep UI responsive; reset stream throttle so chunk #1 flushes in 0ms
             if let cid = runChatId {
@@ -2658,6 +2858,9 @@ class AgentService: ObservableObject {
 
                     // Stateful Multimodal Persistence: pass `multimodalOnlyAttachments` on EVERY iteration so the model NEVER goes blind after Step 1!
                     // (`AIClient` pins `inlineData` / `image_url` / `image` onto the originating user turn during tool-result iterations.)
+                    let baseChangesSnapshot = allChanges
+                    var liveExternalToolResults: [ToolResultModel] = []
+                    var liveExternalSegments: [AgentTimelineSegment] = committedTimelineSegments
                     aiClient.sendMessage(
                         prompt: nextPrompt,
                         attachments: multimodalOnlyAttachments,
@@ -2667,11 +2870,21 @@ class AgentService: ObservableObject {
                         model: resolvedModel,
                         apiKey: effectiveApiKey,
                         tools: isDirectMediaModel ? nil : stickyActiveTools,
+                        keyModeOverride: effectiveKeyModeOverride,
+                        subscriptionProviderOverride: effectiveSubscriptionProviderOverride,
                         onToken: { token in
                             gate.touchActivity()
                             guard !token.isEmpty else { return }
                             turnText += token
-                            self.pushStreamingToken(token, currentFullText: &text, toolResults: allToolResults, forChatId: runChatId, scope: runScope)
+                            self.pushStreamingToken(
+                                token,
+                                currentFullText: &text,
+                                toolResults: allToolResults + liveExternalToolResults,
+                                pendingChanges: baseChangesSnapshot,
+                                committedSegments: liveExternalSegments,
+                                forChatId: runChatId,
+                                scope: runScope
+                            )
                         },
                         onToolCall: { toolCall in
                             gate.touchActivity()
@@ -2680,10 +2893,65 @@ class AgentService: ObservableObject {
                         onStopReason: { reason in
                             lastStopReason = reason
                         },
+                        onThinkingBlocks: { blocks in
+                            receivedThinkingBlocks = blocks
+                        },
+                        onFailoverNotice: { notice in
+                            self.lastFailoverBanner = notice
+                        },
+                        onExternalToolCall: { toolName, _ in
+                            gate.touchActivity()
+                            self.currentToolExecution = (toolName == "thinking") ? "Thinking..." : "Running \(toolName)..."
+                            self.agentPhase = (toolName == "thinking") ? .thinking : .executing(toolName)
+                        },
+                        onExternalToolResult: { toolResult in
+                            gate.touchActivity()
+                            liveExternalToolResults.append(toolResult)
+                            if !turnText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                liveExternalSegments.append(.prose(id: "cli-prose-\(liveExternalSegments.count)", text: turnText))
+                                turnText = ""
+                                text = ""
+                            }
+                            if case .toolGroup(let gid, let existingIds) = liveExternalSegments.last {
+                                liveExternalSegments[liveExternalSegments.count - 1] = .toolGroup(id: gid, toolCallIds: existingIds + [toolResult.toolCallId])
+                            } else {
+                                liveExternalSegments.append(.toolGroup(id: "cli-tools-\(toolResult.toolCallId)", toolCallIds: [toolResult.toolCallId]))
+                            }
+                            self.updateStreamingMessage(
+                                text,
+                                toolResults: allToolResults + liveExternalToolResults,
+                                pendingChanges: baseChangesSnapshot,
+                                timelineSegments: liveExternalSegments,
+                                forChatId: runChatId,
+                                scope: runScope
+                            )
+                        },
                         onComplete: { fullText in
                             watchdogTask.cancel()
                             let resolvedTurn = fullText.isEmpty ? turnText : fullText
-                            self.flushStreamingToken(resolvedTurn.isEmpty ? finalText : resolvedTurn, toolResults: allToolResults, forChatId: runChatId, scope: runScope)
+                            if !liveExternalToolResults.isEmpty {
+                                allToolResults.append(contentsOf: liveExternalToolResults)
+                                committedTimelineSegments = liveExternalSegments
+                                for tr in liveExternalToolResults where tr.success {
+                                    let lowerTool = tr.toolName.lowercased()
+                                    if lowerTool.contains("write") || lowerTool.contains("edit") || lowerTool.contains("replace") || lowerTool.contains("patch") {
+                                        if let p = (tr.toolParams?["path"] as? String) ?? (tr.toolParams?["Path"] as? String), !p.isEmpty, !self.filesModified.contains(p) {
+                                            self.filesModified.append(p)
+                                        }
+                                    }
+                                }
+                            }
+                            let displayTrailingText = !liveExternalToolResults.isEmpty
+                                ? turnText
+                                : (resolvedTurn.isEmpty ? finalText : resolvedTurn)
+                            self.flushStreamingToken(
+                                displayTrailingText,
+                                toolResults: allToolResults,
+                                pendingChanges: baseChangesSnapshot,
+                                committedSegments: committedTimelineSegments,
+                                forChatId: runChatId,
+                                scope: runScope
+                            )
                             _ = gate.resumeOnce((resolvedTurn, toolCalls, nil))
                         },
                         onError: { error in
@@ -2700,7 +2968,14 @@ class AgentService: ObservableObject {
                 streamedText = result.0
                 if Self.isGatewayCannedRefusal(streamedText) {
                     // Never keep a gateway canned refusal ("Sorry, I could not respond...") in the chat bubble!
-                    flushStreamingToken(finalText, toolResults: allToolResults, forChatId: runChatId, scope: runScope)
+                    flushStreamingToken(
+                        finalText,
+                        toolResults: allToolResults,
+                        pendingChanges: allChanges,
+                        committedSegments: committedTimelineSegments,
+                        forChatId: runChatId,
+                        scope: runScope
+                    )
                     throw NSError(
                         domain: "Agent",
                         code: 422,
@@ -2708,8 +2983,10 @@ class AgentService: ObservableObject {
                     )
                 }
                 receivedToolCalls = result.1.map { tc in
-                    AIToolCall(
-                        id: tc.id,
+                    let uniqueId = AgentTimelineBuilder.uniqueToolCallId(tc.id, existingIds: usedToolCallIds)
+                    usedToolCallIds.insert(uniqueId)
+                    return AIToolCall(
+                        id: uniqueId,
                         name: AgentToolBox.normalizeToolName(tc.name),
                         arguments: AgentToolBox.normalizeToolParams(tc.arguments),
                         thoughtSignature: tc.thoughtSignature
@@ -2718,8 +2995,13 @@ class AgentService: ObservableObject {
                 
                 // Text tool protocols (<tool_call>, <ceo_delegate>, "[Tool Call: …]") are parsed once per response and
                 // only for backends without native tool calling (local LLMs, text bridges, CLI / web subscription
-                // bridges, enterprise dialects). A native-tool model writing `<tool_call>` in prose is not executed.
-                if Self.usesTextToolProtocol(provider: detectedProvider) {
+                // bridges, enterprise text dialects). A native-tool model writing `<tool_call>` in prose is not executed.
+                if Self.usesTextToolProtocol(
+                    provider: detectedProvider,
+                    model: resolvedModel,
+                    keyModeOverride: effectiveKeyModeOverride,
+                    subscriptionProviderOverride: effectiveSubscriptionProviderOverride
+                ) {
                     // Universal SubAgent & Tool Empowerment: allow models without native subagent/tool support to delegate via <ceo_delegate> / <tool_call>
                     let universalParsed = SubAgentHarness.shared.parseUniversalFallbackToolCalls(
                         from: streamedText,
@@ -2743,22 +3025,52 @@ class AgentService: ObservableObject {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 
                 if !streamedText.isEmpty {
+                    let iterElapsed = max(1, Int(Date().timeIntervalSince(iterationStartedAt)))
                     if !receivedToolCalls.isEmpty {
                         // This iteration is invoking tools: strip any raw code blocks from pre-tool text so tool-calling turns
-                        // never dump source files into the chat bubble while tools are executing.
+                        // never dump source files into the chat bubble while tools are executing, and append the step's
+                        // thoughts + interim explanation chronologically without overwriting prior steps.
                         let preToolClean = streamedText
                             .replacingOccurrences(of: #"```[\s\S]*?```"#, with: "", options: .regularExpression)
                             .replacingOccurrences(of: #"```[\s\S]*$"#, with: "", options: .regularExpression)
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         lastPreToolText = preToolClean
-                        flushStreamingToken(preToolClean, toolResults: allToolResults)
+                        let stepSegments = AgentTimelineBuilder.extractSegments(
+                            fromIterationText: streamedText,
+                            stripFencedCodeBlocks: true,
+                            thoughtDurationSeconds: iterElapsed,
+                            idPrefix: "step-\(iteration)"
+                        )
+                        committedTimelineSegments.append(contentsOf: stepSegments)
+                        flushStreamingToken(
+                            "",
+                            toolResults: allToolResults,
+                            pendingChanges: allChanges,
+                            committedSegments: committedTimelineSegments,
+                            forChatId: runChatId,
+                            scope: runScope
+                        )
                     } else {
-                        // Replace `finalText` cleanly with the latest complete answer instead of gluing aborted earlier iterations together!
+                        // Replace `finalText` cleanly with the latest complete answer while preserving earlier tool steps above it.
                         finalText = streamedText
-                        flushStreamingToken(finalText, toolResults: allToolResults)
+                        flushStreamingToken(
+                            finalText,
+                            toolResults: allToolResults,
+                            pendingChanges: allChanges,
+                            committedSegments: committedTimelineSegments,
+                            forChatId: runChatId,
+                            scope: runScope
+                        )
                     }
                 } else {
-                    flushStreamingToken(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
+                    flushStreamingToken(
+                        finalText.isEmpty ? "" : finalText,
+                        toolResults: allToolResults,
+                        pendingChanges: allChanges,
+                        committedSegments: committedTimelineSegments,
+                        forChatId: runChatId,
+                        scope: runScope
+                    )
                 }
             } catch {
                 if isCancelled || Task.isCancelled { break }
@@ -2800,7 +3112,17 @@ class AgentService: ObservableObject {
                     if !finalText.contains("Context Limit Reached") {
                         finalText = finalText.isEmpty ? limitNotice : finalText + "\n\n" + limitNotice
                     }
-                    updateStreamingMessage(finalText, toolResults: allToolResults)
+                    let limitTimeline = committedTimelineSegments.isEmpty
+                        ? []
+                        : AgentTimelineBuilder.liveTimeline(committedSegments: committedTimelineSegments, activeIterationText: limitNotice)
+                    updateStreamingMessage(
+                        finalText,
+                        toolResults: allToolResults,
+                        pendingChanges: allChanges,
+                        timelineSegments: limitTimeline,
+                        forChatId: runChatId,
+                        scope: runScope
+                    )
                     logActivity(.error, "Context window saturated. Prompting user to start a new chat.")
                     currentToolExecution = nil
                     break
@@ -2817,6 +3139,8 @@ class AgentService: ObservableObject {
                     detectedProvider = backup.provider
                     resolvedModel = backup.model
                     effectiveApiKey = backup.apiKey
+                    effectiveKeyModeOverride = backup.keyMode
+                    effectiveSubscriptionProviderOverride = backup.subscriptionProvider
                     effectiveHistoryBudget = modelAwareHistoryBudget(provider: backup.provider, model: backup.model)
                     failoverTriedModels.insert("\(backup.provider.rawValue)/\(backup.model)")
                     turnTrace.note("failover"); turnTrace.failovers.append("\(backup.provider.rawValue)/\(backup.model)")
@@ -2876,7 +3200,17 @@ class AgentService: ObservableObject {
                     ? "⚠️ Rate limit reached from provider API (HTTP 429: Requests or Tokens Per Minute quota exceeded on your API key). Please wait a moment for the provider quota window to reset, start a new chat, or check your quota in Google AI Studio / provider console."
                     : "⚠️ Execution error: \(errStr)"
                 if finalText.isEmpty { finalText = userFriendlyNotice } else { finalText += "\n\n" + userFriendlyNotice }
-                updateStreamingMessage(finalText, toolResults: allToolResults)
+                let errorTimeline = committedTimelineSegments.isEmpty
+                    ? []
+                    : AgentTimelineBuilder.liveTimeline(committedSegments: committedTimelineSegments, activeIterationText: userFriendlyNotice)
+                updateStreamingMessage(
+                    finalText,
+                    toolResults: allToolResults,
+                    pendingChanges: allChanges,
+                    timelineSegments: errorTimeline,
+                    forChatId: runChatId,
+                    scope: runScope
+                )
                 currentToolExecution = nil
                 break
             }
@@ -2902,7 +3236,14 @@ class AgentService: ObservableObject {
                     if let cleaned = localSynth.cleanedAnswer, !cleaned.isEmpty {
                         streamedText = cleaned
                         finalText = cleaned
-                        flushStreamingToken(finalText, toolResults: allToolResults)
+                        flushStreamingToken(
+                            finalText,
+                            toolResults: allToolResults,
+                            pendingChanges: allChanges,
+                            committedSegments: committedTimelineSegments,
+                            forChatId: runChatId,
+                            scope: runScope
+                        )
                     }
                     logActivity(.info, "Local Agent Harness synthesized \(localSynth.toolCalls.count) IDE tool call(s)")
                 }
@@ -3244,6 +3585,12 @@ class AgentService: ObservableObject {
                                 In MicroCode Agent, you must EXECUTE every remaining step with tools before ending your turn.
                                 Immediately call the next tool (`file_write`, `replace_in_file`, `shell`, `export_pdf`, `agent_desktop`, etc.) RIGHT NOW.
                                 """
+                            } else if requiresWorkspaceEvidence && allToolResults.isEmpty {
+                                followUpPrompt = """
+                                CRITICAL: You are MicroCode Agent inside an active project workspace on disk, but you replied without calling ANY workspace inspection tools (`allToolResults` is empty).
+                                Do NOT ask the user to describe their project, language, or paste code.
+                                Immediately call `list_directory_tree`, `file_read`, or `grep_search` RIGHT NOW to inspect the real project files before giving your review or answer.
+                                """
                             } else {
                                 followUpPrompt = kernelResponse?.directive.suggestedPrompt ?? """
                                 Verification failed: the objective has no deterministic completion evidence. Execute the missing action now, then run the relevant build/test/diagnostic. Do not answer with another plan or progress-only message.
@@ -3268,6 +3615,7 @@ class AgentService: ObservableObject {
             
             // Execute ALL tool calls in this batch
             var batchResults: [AIStructuredToolResult] = []
+            var stepChangedPaths: [String] = []
             for toolCall in receivedToolCalls {
                 if let tier = ToolScope.tier(for: toolCall.name), !currentToolScope.contains(tier) {
                     currentToolScope.insert(tier)
@@ -3303,7 +3651,14 @@ class AgentService: ObservableObject {
                             success: completed.success
                         ))
                         logActivity(.info, "\(toolCall.name) reused cached result")
-                        updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
+                        updateStreamingMessage(
+                            finalText.isEmpty ? (committedTimelineSegments.isEmpty ? lastPreToolText : "") : finalText,
+                            toolResults: allToolResults,
+                            pendingChanges: allChanges,
+                            timelineSegments: committedTimelineSegments,
+                            forChatId: runChatId,
+                            scope: runScope
+                        )
                     } else {
                         pendingIndices.append(index)
                     }
@@ -3367,7 +3722,14 @@ class AgentService: ObservableObject {
                             output: outcome.output,
                             success: false
                         ))
-                        updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
+                        updateStreamingMessage(
+                            finalText.isEmpty ? (committedTimelineSegments.isEmpty ? lastPreToolText : "") : finalText,
+                            toolResults: allToolResults,
+                            pendingChanges: allChanges,
+                            timelineSegments: committedTimelineSegments,
+                            forChatId: runChatId,
+                            scope: runScope
+                        )
                         continue
                     }
 
@@ -3381,7 +3743,14 @@ class AgentService: ObservableObject {
                             output: "",
                             error: errorText
                         ))
-                        updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
+                        updateStreamingMessage(
+                            finalText.isEmpty ? (committedTimelineSegments.isEmpty ? lastPreToolText : "") : finalText,
+                            toolResults: allToolResults,
+                            pendingChanges: allChanges,
+                            timelineSegments: committedTimelineSegments,
+                            forChatId: runChatId,
+                            scope: runScope
+                        )
                         batchResults.append(AIStructuredToolResult(
                             toolCallId: toolCall.id,
                             name: toolCall.name,
@@ -3416,7 +3785,14 @@ class AgentService: ObservableObject {
                         output: output,
                         error: nil
                     ))
-                    updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
+                    updateStreamingMessage(
+                        finalText.isEmpty ? (committedTimelineSegments.isEmpty ? lastPreToolText : "") : finalText,
+                        toolResults: allToolResults,
+                        pendingChanges: allChanges,
+                        timelineSegments: committedTimelineSegments,
+                        forChatId: runChatId,
+                        scope: runScope
+                    )
 
                     batchResults.append(AIStructuredToolResult(
                         toolCallId: toolCall.id,
@@ -3560,6 +3936,7 @@ class AgentService: ObservableObject {
                                             newContent: newContent,
                                             status: .accepted
                                         )
+                                        if !stepChangedPaths.contains(path) { stepChangedPaths.append(path) }
                                     }
                                 } else if baselineOld != newContent || oldContent == nil {
                                     allChanges.append(PendingChangeModel(
@@ -3572,6 +3949,7 @@ class AgentService: ObservableObject {
                                         newContent: newContent,
                                         status: .accepted
                                     ))
+                                    if !stepChangedPaths.contains(path) { stepChangedPaths.append(path) }
                                 }
                             }
                         } else {
@@ -3585,7 +3963,21 @@ class AgentService: ObservableObject {
                 currentToolExecution = nil
             }
             currentToolExecution = nil
-            updateStreamingMessage(finalText.isEmpty ? lastPreToolText : finalText, toolResults: allToolResults)
+            let batchToolIds = batchResults.map(\.toolCallId)
+            if !batchToolIds.isEmpty {
+                committedTimelineSegments.append(.toolGroup(id: "step-\(iteration)-tools", toolCallIds: batchToolIds))
+            }
+            if !stepChangedPaths.isEmpty {
+                committedTimelineSegments.append(.fileChanges(id: "step-\(iteration)-changes", filePaths: stepChangedPaths))
+            }
+            updateStreamingMessage(
+                finalText.isEmpty ? "" : finalText,
+                toolResults: allToolResults,
+                pendingChanges: allChanges,
+                timelineSegments: committedTimelineSegments,
+                forChatId: runChatId,
+                scope: runScope
+            )
             // Directives from fire-and-forget kernel observations: give this batch's observations up to 300 ms to land
             // so a `stalled` verdict stops the loop now rather than after one more model call + tool batch.
             await kernelRelay.drain()
@@ -3596,10 +3988,11 @@ class AgentService: ObservableObject {
                 kernelFollowUp = kernelRelay.takeFollowUp()
             }
             
-            // Add structured assistant turn (preserving tool call IDs and Gemini thoughtSignature)
+            // Add structured assistant turn (preserving tool call IDs, Gemini thoughtSignature, and Anthropic signed thinking blocks)
             let assistantHistoryRecord = AIStructuredTurnCodec.encodeAssistantTurn(
                 text: streamedText,
-                toolCalls: receivedToolCalls
+                toolCalls: receivedToolCalls,
+                thinkingBlocks: receivedThinkingBlocks
             )
             history.append((role: "assistant", content: assistantHistoryRecord))
             
@@ -3751,7 +4144,17 @@ class AgentService: ObservableObject {
                         finalText += "\n\n**Execution Output (`macLLM` · Local IDE Agent):**\n```text\n\(String(cleanOut.prefix(1200)))\n```"
                     }
                 }
-                updateStreamingMessage(finalText, toolResults: allToolResults)
+                let localSummaryTimeline = committedTimelineSegments.isEmpty
+                    ? []
+                    : AgentTimelineBuilder.liveTimeline(committedSegments: committedTimelineSegments, activeIterationText: finalText)
+                updateStreamingMessage(
+                    finalText,
+                    toolResults: allToolResults,
+                    pendingChanges: allChanges,
+                    timelineSegments: localSummaryTimeline,
+                    forChatId: runChatId,
+                    scope: runScope
+                )
                 kernelVerified = true
                 currentToolExecution = nil
                 break
@@ -3830,7 +4233,8 @@ class AgentService: ObservableObject {
         }
         
         finalText = AgentHarnessPolicy.stripEmptyThoughtTags(finalText)
-        if finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !lastPreToolText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let hadDedicatedFinalText = !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !hadDedicatedFinalText && !lastPreToolText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             finalText = lastPreToolText
         }
         if let notice = terminationNotice, !finalText.contains(notice) {
@@ -3855,6 +4259,24 @@ class AgentService: ObservableObject {
         }
         turnTrace.end(finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "empty" : "no_tool_answer")
         logActivity(.info, "Turn trace: \(turnTrace.summary)")
+        var finalTimelineSegments = committedTimelineSegments
+        if !finalTimelineSegments.isEmpty {
+            if hadDedicatedFinalText {
+                let finalElapsed = max(1, Int(Date().timeIntervalSince(turnStartedAt)))
+                let tailSegments = AgentTimelineBuilder.extractSegments(
+                    fromIterationText: finalText,
+                    stripFencedCodeBlocks: false,
+                    thoughtDurationSeconds: finalElapsed,
+                    idPrefix: "final-\(iteration)"
+                )
+                finalTimelineSegments.append(contentsOf: tailSegments)
+            } else if let notice = terminationNotice, !notice.isEmpty {
+                // `lastPreToolText` is already committed in `finalTimelineSegments`; only append the termination notice.
+                finalTimelineSegments.append(.prose(id: "final-notice-\(iteration)", text: "⚠️ \(notice)"))
+            }
+        }
+        clearLiveShellOutputs(forChatId: runChatId)
+
         let assistantMessage = AgentMessageModel(
             id: UUID().uuidString,
             role: .assistant,
@@ -3863,7 +4285,8 @@ class AgentService: ObservableObject {
             pendingChanges: allChanges,
             timestamp: Date(),
             turnTelemetryLabel: telemetryLabel,
-            harnessTrace: turnTrace
+            harnessTrace: turnTrace,
+            timelineSegments: finalTimelineSegments
         )
         
         // Replace streaming placeholder with final on MainActor (strictly isolated to `runChatId` so switching
@@ -3893,7 +4316,7 @@ class AgentService: ObservableObject {
                     bgBuffer.append(userMessage)
                 }
                 bgBuffer.append(assistantMessage)
-                let persistable = bgBuffer.filter { !($0.id == "streaming" && $0.content.isEmpty && $0.toolResults.isEmpty) }
+                let persistable = bgBuffer.filter { !($0.id == "streaming" && $0.content.isEmpty && $0.toolResults.isEmpty && $0.timelineSegments.isEmpty) }
                 let totalMessages = transcriptStore.upsert(
                     persistable.map { AgentMessageData.from($0) },
                     chatID: cid,
@@ -3904,6 +4327,9 @@ class AgentService: ObservableObject {
                     chatSessions[sIdx].messages = []
                     chatSessions[sIdx].messageCount = totalMessages
                     chatSessions[sIdx].updatedAt = Date()
+                }
+                if !isRunCancelled(forChatId: cid) {
+                    unreadCompletedChatIds.insert(cid)
                 }
                 backgroundChatMessages.removeValue(forKey: cid)
             }
@@ -3948,17 +4374,46 @@ class AgentService: ObservableObject {
         }
     }
 
-    /// Backends whose tool calls may arrive as text in the answer (no native function calling on the wire).
-    private static func usesTextToolProtocol(provider: StreamableAIProvider) -> Bool {
+    /// Backends whose tool calls arrive as text in the answer (no native function calling on the wire).
+    /// Native function-calling Subscription routes (ChatGPT Codex Responses, Google CodeAssist, GitHub Copilot,
+    /// TokenMe, Groq, DeepSeek, etc.) MUST return `false` so native tool calling is used cleanly.
+    private static func usesTextToolProtocol(
+        provider: StreamableAIProvider,
+        model: String = "",
+        keyModeOverride: String? = nil,
+        subscriptionProviderOverride: SubscriptionProviderType? = nil
+    ) -> Bool {
         switch provider {
         case .local, .aipass, .perplexity:
             return true
         default:
             break
         }
-        // Subscription CLIs (cli://), the Claude web session and enterprise dialect profiles speak `<tool_call>` text.
-        let keyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "cloud"
-        return keyMode == "subscription" || keyMode == "enterprise" || keyMode == "local"
+        let keyMode = keyModeOverride ?? UserDefaults.standard.string(forKey: "aiKeyMode") ?? "cloud"
+        if keyMode == "local" {
+            return true
+        }
+        if keyMode == "enterprise" {
+            // Only Gemini Enterprise Agentspace lacks native function calling; OpenAI/Azure/Anthropic/Vertex/Bedrock support native tools.
+            return EnterpriseAIAuthService.shared.activeProfile?.dialect == .geminiEnterpriseAgentspace
+        }
+        if keyMode == "subscription" {
+            if let route = AIClient.shared.resolveSubscriptionRoutePreview(
+                provider: provider,
+                model: model,
+                explicitOverride: subscriptionProviderOverride
+            ) {
+                if route.provider == .aipass || route.provider == .perplexity {
+                    return true
+                }
+                if route.baseURL.hasPrefix("cli://") || route.baseURL == "claudeweb://session" {
+                    return true
+                }
+                return false
+            }
+            return false
+        }
+        return false
     }
 
     /// True when any user turn of the chat carried attachments (attachment tools stay attached for follow-ups).
@@ -4143,6 +4598,8 @@ class AgentService: ObservableObject {
         _ token: String,
         currentFullText: inout String,
         toolResults: [ToolResultModel],
+        pendingChanges: [PendingChangeModel] = [],
+        committedSegments: [AgentTimelineSegment] = [],
         forChatId chatId: String? = nil,
         scope: AgentSessionScope? = nil
     ) {
@@ -4167,7 +4624,10 @@ class AgentService: ObservableObject {
                 aiClient.cancelStream(forChatId: resolvedChatId)
                 return
             }
-            updateStreamingMessage(currentFullText, toolResults: toolResults, forChatId: resolvedChatId, scope: resolvedScope)
+            let liveSegments = committedSegments.isEmpty
+                ? []
+                : AgentTimelineBuilder.liveTimeline(committedSegments: committedSegments, activeIterationText: currentFullText)
+            updateStreamingMessage(currentFullText, toolResults: toolResults, pendingChanges: pendingChanges, timelineSegments: liveSegments, forChatId: resolvedChatId, scope: resolvedScope)
         } else if streamThrottleTimersByChat[chatKey] == nil {
             let timer = Timer.scheduledTimer(withTimeInterval: minInterval, repeats: false) { [weak self] _ in
                 Task { @MainActor in
@@ -4180,7 +4640,10 @@ class AgentService: ObservableObject {
                         self.aiClient.cancelStream(forChatId: resolvedChatId)
                         return
                     }
-                    self.updateStreamingMessage(latestText, toolResults: toolResults, forChatId: resolvedChatId, scope: resolvedScope)
+                    let liveSegments = committedSegments.isEmpty
+                        ? []
+                        : AgentTimelineBuilder.liveTimeline(committedSegments: committedSegments, activeIterationText: latestText)
+                    self.updateStreamingMessage(latestText, toolResults: toolResults, pendingChanges: pendingChanges, timelineSegments: liveSegments, forChatId: resolvedChatId, scope: resolvedScope)
                 }
             }
             streamThrottleTimersByChat[chatKey] = timer
@@ -4190,6 +4653,8 @@ class AgentService: ObservableObject {
     private func flushStreamingToken(
         _ fullText: String,
         toolResults: [ToolResultModel],
+        pendingChanges: [PendingChangeModel] = [],
+        committedSegments: [AgentTimelineSegment] = [],
         forChatId chatId: String? = nil,
         scope: AgentSessionScope? = nil
     ) {
@@ -4202,12 +4667,17 @@ class AgentService: ObservableObject {
         streamThrottleTimer?.invalidate()
         streamThrottleTimer = nil
         lastStreamUpdateUptime = ProcessInfo.processInfo.systemUptime
-        updateStreamingMessage(fullText, toolResults: toolResults, forChatId: resolvedChatId, scope: resolvedScope)
+        let liveSegments = committedSegments.isEmpty
+            ? []
+            : AgentTimelineBuilder.liveTimeline(committedSegments: committedSegments, activeIterationText: fullText)
+        updateStreamingMessage(fullText, toolResults: toolResults, pendingChanges: pendingChanges, timelineSegments: liveSegments, forChatId: resolvedChatId, scope: resolvedScope)
     }
     
     private func updateStreamingMessage(
         _ text: String,
         toolResults: [ToolResultModel],
+        pendingChanges: [PendingChangeModel] = [],
+        timelineSegments: [AgentTimelineSegment] = [],
         forChatId chatId: String? = nil,
         scope: AgentSessionScope? = nil
     ) {
@@ -4216,7 +4686,8 @@ class AgentService: ObservableObject {
         let sanitizedText = Perf.measure("agent.stream.sanitize") { streamSanitizer.sanitize(text) }
         let streamMsg = AgentMessageModel(
             id: "streaming", role: .assistant, content: sanitizedText,
-            toolResults: toolResults, pendingChanges: [], timestamp: Date()
+            toolResults: toolResults, pendingChanges: pendingChanges, timestamp: Date(),
+            timelineSegments: timelineSegments
         )
         let block = { [weak self] in
             guard let self = self else { return }
@@ -4400,7 +4871,9 @@ class AgentService: ObservableObject {
         }
 
         do {
-            var output = try await toolBox.execute(toolCall.name, params: toolCall.arguments)
+            var output = try await AgentExecutionContext.$toolCallId.withValue(toolCall.id) {
+                try await toolBox.execute(toolCall.name, params: toolCall.arguments)
+            }
             if let path = targetFilePath, !AgentExecutionEvidence.isInternalAgentArtifactPath(path) {
                 recordWorkspaceFileSnapshot(path)
             }
@@ -4948,13 +5421,50 @@ class AgentService: ObservableObject {
                 return "Running \(firstLine.prefix(44))..."
             }
             return "Running terminal command..."
+        case "create_plan", "agent_plan":
+            if let title = args["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Waiting for plan review: \(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(52))"
+            }
+            return "Waiting for implementation plan review..."
         default:
             return "Executing \(name.replacingOccurrences(of: "_", with: " "))..."
         }
     }
     
-    // MARK: - History Building
-    
+    // MARK: - History Building & Structured Compaction
+
+    private static func toolResultSnapshot(from tr: ToolResultModel) -> HistoryToolResultSnapshot {
+        var stringParams: [String: String] = [:]
+        if let raw = tr.toolParams {
+            for (k, v) in raw {
+                if let s = v as? String {
+                    stringParams[k] = s
+                } else if let n = v as? NSNumber {
+                    stringParams[k] = n.stringValue
+                } else if let arr = v as? [String] {
+                    stringParams[k] = arr.joined(separator: ", ")
+                }
+            }
+        }
+        return HistoryToolResultSnapshot(
+            toolName: tr.toolName,
+            stringParams: stringParams,
+            success: tr.success,
+            output: tr.output,
+            error: tr.error
+        )
+    }
+
+    private static func fileChangeSnapshot(from change: PendingChangeModel) -> HistoryFileChangeSnapshot {
+        HistoryFileChangeSnapshot(
+            filePath: change.filePath,
+            additions: change.additions,
+            deletions: change.deletions,
+            oldContent: change.oldContent,
+            newContent: change.newContent
+        )
+    }
+
     private func buildConversationHistory(
         excludingMessageID: String? = nil,
         forChatId chatId: String? = nil,
@@ -4962,6 +5472,7 @@ class AgentService: ObservableObject {
     ) -> [(role: String, content: String)] {
         var remaining = maxHistoryChars
         var result: [(role: String, content: String)] = []
+        var recentAssistantTurnsSeen = 0
         var recentAssistantTurnsWithEvidence = 0
         let targetId = chatId ?? AgentExecutionContext.chatId ?? activeChatId
         let targetScope = scope ?? (targetId.flatMap { runningScopesByChatId[$0] } ?? activeScope)
@@ -4993,20 +5504,31 @@ class AgentService: ObservableObject {
                         rawContent = rawContent.isEmpty ? fallback : (rawContent + "\n\n" + fallback)
                     }
                 }
-                if msg.role == .assistant && !msg.toolResults.isEmpty {
-                    let toolSummary = msg.toolResults.prefix(8).map { tr in
-                        let status = tr.success ? "ok" : "error"
-                        return "\(tr.toolName)(\(status))"
-                    }.joined(separator: ", ")
-                    rawContent = "[Executed MicroCode Tools: \(toolSummary)]\n" + rawContent
-                    // Keep what the last few turns actually printed, so "ไหน" / "run ผลลัพธ์มา" can point at real output.
-                    if recentAssistantTurnsWithEvidence < 3 {
-                        let runs = msg.toolResults
-                            .filter { AgentExecutionEvidence.executes(name: $0.toolName, arguments: $0.toolParams ?? [:]) }
-                            .filter { !AgentExecutionEvidence.mutates(name: $0.toolName, arguments: $0.toolParams ?? [:]) }
-                            .map { (name: $0.toolName, success: $0.success, output: $0.success ? $0.output : ($0.error ?? $0.output)) }
-                        if let digest = FollowUpIntent.evidenceDigest(runs) {
-                            rawContent += "\n\n" + digest
+                if msg.role == .assistant {
+                    recentAssistantTurnsSeen += 1
+                    let isRecentTurn = recentAssistantTurnsSeen <= 4
+                    if !msg.toolResults.isEmpty || !msg.pendingChanges.isEmpty {
+                        let toolSnaps = msg.toolResults.map(Self.toolResultSnapshot(from:))
+                        let changeSnaps = msg.pendingChanges.map(Self.fileChangeSnapshot(from:))
+                        let richToolContext = ConversationHistoryFormatter.formatAssistantToolContext(
+                            toolResults: toolSnaps,
+                            fileChanges: changeSnaps,
+                            isRecentTurn: isRecentTurn
+                        )
+                        if !richToolContext.isEmpty {
+                            rawContent = rawContent.isEmpty ? richToolContext : (richToolContext + "\n\n" + rawContent)
+                        }
+                        // Preserve FollowUpIntent evidence digest for non-mutating command runs if not already captured
+                        if recentAssistantTurnsWithEvidence < 3 && !richToolContext.contains("[Key Tool Outputs:") {
+                            let runs = msg.toolResults
+                                .filter { AgentExecutionEvidence.executes(name: $0.toolName, arguments: $0.toolParams ?? [:]) }
+                                .filter { !AgentExecutionEvidence.mutates(name: $0.toolName, arguments: $0.toolParams ?? [:]) }
+                                .map { (name: $0.toolName, success: $0.success, output: $0.success ? $0.output : ($0.error ?? $0.output)) }
+                            if let digest = FollowUpIntent.evidenceDigest(runs) {
+                                rawContent += "\n\n" + digest
+                                recentAssistantTurnsWithEvidence += 1
+                            }
+                        } else if richToolContext.contains("[Key Tool Outputs:") {
                             recentAssistantTurnsWithEvidence += 1
                         }
                     }
@@ -5021,6 +5543,228 @@ class AgentService: ObservableObject {
         }
 
         return result.reversed()
+    }
+
+    /// LLM-structured `/compact` summarization preserving architecture decisions, modified files,
+    /// build/test status, and next steps, with a deterministic 5-section safe fallback.
+    @discardableResult
+    func compactCurrentConversation(
+        focus: String = "",
+        provider: StreamableAIProvider,
+        model: String,
+        apiKey: String
+    ) async -> CompactionOutcome? {
+        guard !isLoading else {
+            let busyNotice = AgentMessageModel(
+                id: UUID().uuidString,
+                role: .assistant,
+                content: "⏳ Wait for the active agent turn to finish (or stop it) before running `/compact`."
+            )
+            messages.append(busyNotice)
+            return nil
+        }
+
+        let targetChatId = activeChatId
+        let targetScope = activeScope
+        let residentNonStreaming = messages.filter { $0.id != "streaming" }
+
+        // If older pages exist in transcriptStore beyond the resident window, load the full transcript
+        // so compaction summarizes EVERYTHING rather than silently dropping earlier un-loaded messages.
+        let fullNonStreaming: [AgentMessageModel]
+        if let cid = targetChatId,
+           transcriptStore.totalMessageCount(chatID: cid, scope: targetScope) > residentNonStreaming.count {
+            let totalStored = transcriptStore.totalMessageCount(chatID: cid, scope: targetScope)
+            let persisted = transcriptStore.loadRecent(chatID: cid, scope: targetScope, limit: max(totalStored, 1_000))
+                .filter { $0.id != "streaming" }
+                .map { $0.toModel() }
+            let residentById = Dictionary(residentNonStreaming.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            var merged: [AgentMessageModel] = persisted.map { residentById[$0.id] ?? $0 }
+            let persistedIds = Set(persisted.map(\.id))
+            for local in residentNonStreaming where !persistedIds.contains(local.id) {
+                merged.append(local)
+            }
+            fullNonStreaming = merged
+        } else {
+            fullNonStreaming = residentNonStreaming
+        }
+
+        let keepRecentCount = 4
+        guard fullNonStreaming.count > keepRecentCount else {
+            let notice = AgentMessageModel(
+                id: UUID().uuidString,
+                role: .assistant,
+                content: "💡 Conversation is already compact (\(fullNonStreaming.count) message\(fullNonStreaming.count == 1 ? "" : "s")). Nothing to summarize yet."
+            )
+            messages.append(notice)
+            return nil
+        }
+
+        // Prefer starting `toKeep` on a `.user` message so we keep intact user+assistant pairs cleanly after the summary.
+        var splitIndex = fullNonStreaming.count - keepRecentCount
+        if splitIndex > 1 && fullNonStreaming[splitIndex].role == .assistant {
+            if splitIndex + 1 < fullNonStreaming.count && fullNonStreaming[splitIndex + 1].role == .user {
+                splitIndex += 1
+            } else if fullNonStreaming[splitIndex - 1].role == .user && splitIndex - 1 >= 2 {
+                splitIndex -= 1
+            }
+        }
+        let toCompact = Array(fullNonStreaming[..<splitIndex])
+        let toKeep = Array(fullNonStreaming[splitIndex...])
+
+        let inputs: [CompactionMessageInput] = toCompact.map { msg in
+            let toolContext: String
+            if msg.role == .assistant && (!msg.toolResults.isEmpty || !msg.pendingChanges.isEmpty) {
+                toolContext = ConversationHistoryFormatter.formatAssistantToolContext(
+                    toolResults: msg.toolResults.map(Self.toolResultSnapshot(from:)),
+                    fileChanges: msg.pendingChanges.map(Self.fileChangeSnapshot(from:)),
+                    isRecentTurn: true,
+                    maxTotalChars: 2_800
+                )
+            } else {
+                toolContext = ""
+            }
+            return CompactionMessageInput(
+                role: msg.role == .user ? "user" : "assistant",
+                content: msg.content,
+                toolContext: toolContext
+            )
+        }
+
+        let tokensBefore = inputs.reduce(0) { acc, item in
+            acc + tokenOptimizer.estimateTokens(item.content) + tokenOptimizer.estimateTokens(item.toolContext)
+        }
+
+        isLoading = true
+        agentPhase = .thinking
+        currentToolExecution = "Compacting \(toCompact.count) messages into structured memory…"
+        defer {
+            if activeChatId == targetChatId && activeScope == targetScope {
+                isLoading = false
+                currentToolExecution = nil
+                agentPhase = .idle
+            } else if !runningChatIds.contains(activeChatId ?? "") {
+                isLoading = false
+                currentToolExecution = nil
+                agentPhase = .idle
+            }
+        }
+
+        let systemPrompt = ConversationCompactionEngine.buildCompactionSystemPrompt()
+        let userPrompt = ConversationCompactionEngine.buildCompactionUserPrompt(
+            messages: inputs,
+            focus: focus
+        )
+
+        var llmSummary: String? = nil
+        let compactStreamKey = "compact-\(targetChatId ?? "fg")-\(UUID().uuidString.prefix(6))"
+        let llmResult: String? = await AgentExecutionContext.$chatId.withValue(compactStreamKey) {
+            await withCheckedContinuation { continuation in
+                final class OnceGate: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var cont: CheckedContinuation<String?, Never>?
+                    init(_ c: CheckedContinuation<String?, Never>) { self.cont = c }
+                    func finish(_ val: String?) {
+                        lock.lock()
+                        let c = cont
+                        cont = nil
+                        lock.unlock()
+                        c?.resume(returning: val)
+                    }
+                }
+                let gate = OnceGate(continuation)
+                let timeoutTask = Task.detached(priority: .utility) { [weak self] in
+                    try? await Task.sleep(nanoseconds: 35_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { self?.aiClient.cancelStream(forChatId: compactStreamKey) }
+                    gate.finish(nil)
+                }
+                var buffer = ""
+                aiClient.sendMessage(
+                    prompt: userPrompt,
+                    attachments: [],
+                    systemPrompt: systemPrompt,
+                    conversationHistory: [],
+                    provider: provider,
+                    model: model,
+                    apiKey: apiKey,
+                    tools: nil,
+                    onToken: { chunk in buffer += chunk },
+                    onToolCall: nil,
+                    onComplete: { full in
+                        timeoutTask.cancel()
+                        let resolved = full.isEmpty ? buffer : full
+                        gate.finish(resolved)
+                    },
+                    onError: { _ in
+                        timeoutTask.cancel()
+                        gate.finish(nil)
+                    }
+                )
+            }
+        }
+
+        if let candidate = llmResult, ConversationCompactionEngine.isValidLLMSummary(candidate) {
+            llmSummary = candidate
+        }
+
+        let usedLLM = (llmSummary != nil)
+        let summaryBody = llmSummary
+            ?? ConversationCompactionEngine.buildStructuredExtractiveFallback(messages: inputs, focus: focus)
+        let tokensAfter = tokenOptimizer.estimateTokens(summaryBody)
+        let formatted = ConversationCompactionEngine.formatCompactedMessage(
+            summaryBody: summaryBody,
+            usedLLM: usedLLM,
+            modelLabel: model,
+            compactedCount: toCompact.count,
+            keptCount: toKeep.count,
+            tokensBefore: tokensBefore,
+            tokensAfter: tokensAfter
+        )
+
+        let summaryTimestamp = min(
+            Date(),
+            (toKeep.first?.timestamp ?? Date()).addingTimeInterval(-0.001)
+        )
+        let summaryMessage = AgentMessageModel(
+            id: UUID().uuidString,
+            role: .assistant,
+            content: formatted,
+            toolResults: [],
+            pendingChanges: [],
+            timestamp: summaryTimestamp
+        )
+        let compactedMessages = [summaryMessage] + toKeep
+        tokenOptimizer.stats.savedTokens += max(0, tokensBefore - tokensAfter)
+
+        // Commit strictly to the originating chat/scope so switching chats mid-compaction never corrupts another chat.
+        if targetChatId == nil || (activeChatId == targetChatId && activeScope == targetScope) {
+            messages = compactedMessages
+        } else if let cid = targetChatId, backgroundChatMessages[cid] != nil {
+            backgroundChatMessages[cid] = compactedMessages
+        }
+
+        if let cid = targetChatId {
+            let persistable = compactedMessages.map { AgentMessageData.from($0) }
+            transcriptStore.remove(chatID: cid, scope: targetScope)
+            let total = transcriptStore.upsert(persistable, chatID: cid, scope: targetScope)
+            if let idx = chatSessions.firstIndex(where: { $0.id == cid }) {
+                chatSessions[idx].messageCount = total
+                chatSessions[idx].summaryThroughMessageID = toCompact.last?.id
+                chatSessions[idx].updatedAt = Date()
+            }
+            saveChats()
+        }
+
+        let outcome = CompactionOutcome(
+            summaryMarkdown: formatted,
+            usedLLM: usedLLM,
+            compactedMessageCount: toCompact.count,
+            keptMessageCount: toKeep.count,
+            estimatedTokensBefore: tokensBefore,
+            estimatedTokensAfter: tokensAfter
+        )
+        logActivity(.info, "Compacted \(toCompact.count) messages (\(usedLLM ? "LLM" : "fallback")): ~\(tokensBefore) → ~\(tokensAfter) tokens")
+        return outcome
     }
 
     private func deduplicateRepetitiveLines(_ text: String) -> String {
@@ -5152,38 +5896,60 @@ class AgentService: ObservableObject {
     private var cachedProjectGroupsKey: String = ""
     private var projectGroupsRevision: Int = 0
     
+    var workChats: [ChatSession] {
+        chatSessions.filter { $0.isWorkSession }
+    }
+
+    var isActiveChatWorkSession: Bool {
+        chatSessions.first(where: { $0.id == activeChatId })?.isWorkSession == true
+    }
+
     var projectGroups: [ProjectChatGroup] {
         let currentWs = Self.canonicalWorkspacePath(toolBox.workspaceRoot) ?? ""
-        let cacheKey = "\(currentWs)|\(chatSessions.count)|\(chatSessions.first?.id ?? "")|\(chatSessions.first?.name ?? "")|\(chatSessions.first?.messageCount ?? 0)|\(projectGroupsRevision)"
+        let cacheKey = "\(currentWs)|\(chatSessions.count)|\(chatSessions.first?.id ?? "")|\(chatSessions.first?.name ?? "")|\(chatSessions.first?.messageCount ?? 0)|\(chatSessions.first?.sessionKind ?? "")|\(projectGroupsRevision)"
         if cacheKey == cachedProjectGroupsKey && !cachedProjectGroups.isEmpty {
             return cachedProjectGroups
         }
         
         var groups: [String: (name: String, path: String?, chats: [ChatSession])] = [:]
         var order: [String] = []
+        var canonicalKeyByLowerName: [String: String] = [:]
         
-        let currentWsName = !currentWs.isEmpty ? URL(fileURLWithPath: currentWs).lastPathComponent : "Current Project"
+        func resolveNormalizedPath(_ raw: String?) -> String? {
+            guard let canonical = Self.canonicalWorkspacePath(raw) else { return nil }
+            let resolved = URL(fileURLWithPath: canonical).resolvingSymlinksInPath().standardizedFileURL.path
+            return resolved.isEmpty ? canonical : resolved
+        }
+
+        let normalizedCurrentWs = resolveNormalizedPath(toolBox.workspaceRoot) ?? ""
+        let currentWsName = !normalizedCurrentWs.isEmpty ? URL(fileURLWithPath: normalizedCurrentWs).lastPathComponent : "Current Project"
         
         // Ensure active workspace folder is always first in list
-        if !currentWs.isEmpty {
-            groups[currentWs] = (name: currentWsName, path: currentWs, chats: [])
-            order.append(currentWs)
+        if !normalizedCurrentWs.isEmpty {
+            groups[normalizedCurrentWs] = (name: currentWsName, path: normalizedCurrentWs, chats: [])
+            order.append(normalizedCurrentWs)
+            canonicalKeyByLowerName[currentWsName.lowercased()] = normalizedCurrentWs
         }
         
-        for chat in chatSessions {
-            if let canonicalPath = Self.canonicalWorkspacePath(chat.projectPath) {
+        for chat in chatSessions where !chat.isWorkSession {
+            if let canonicalPath = resolveNormalizedPath(chat.projectPath) {
                 let name = chat.projectName ?? URL(fileURLWithPath: canonicalPath).lastPathComponent
                 if groups[canonicalPath] == nil {
                     groups[canonicalPath] = (name: name, path: canonicalPath, chats: [])
                     order.append(canonicalPath)
                 }
+                if canonicalKeyByLowerName[name.lowercased()] == nil {
+                    canonicalKeyByLowerName[name.lowercased()] = canonicalPath
+                }
                 groups[canonicalPath]?.chats.append(chat)
             } else if let pName = chat.projectName, !pName.isEmpty {
-                if groups[pName] == nil {
-                    groups[pName] = (name: pName, path: nil, chats: [])
-                    order.append(pName)
+                let targetKey = canonicalKeyByLowerName[pName.lowercased()] ?? pName
+                if groups[targetKey] == nil {
+                    groups[targetKey] = (name: pName, path: nil, chats: [])
+                    order.append(targetKey)
+                    canonicalKeyByLowerName[pName.lowercased()] = targetKey
                 }
-                groups[pName]?.chats.append(chat)
+                groups[targetKey]?.chats.append(chat)
             } else {
                 // Legacy unassigned chats strictly grouped under General/Other
                 let key = "legacy_general_other"
@@ -5195,9 +5961,23 @@ class AgentService: ObservableObject {
             }
         }
         
-        let built = order.compactMap { key -> ProjectChatGroup? in
+        let rawBuilt = order.compactMap { key -> ProjectChatGroup? in
             guard let g = groups[key] else { return nil }
             return ProjectChatGroup(projectName: g.name, projectPath: g.path, chats: g.chats)
+        }
+        // Disambiguate workspaces that share the same folder basename (e.g. `tmp/MicroCodeDemo` vs `Documents/MicroCodeDemo`)
+        var nameCounts: [String: Int] = [:]
+        for g in rawBuilt {
+            nameCounts[g.projectName.lowercased(), default: 0] += 1
+        }
+        let built = rawBuilt.map { g -> ProjectChatGroup in
+            guard (nameCounts[g.projectName.lowercased()] ?? 0) > 1,
+                  let path = g.projectPath, !path.isEmpty else {
+                return g
+            }
+            let parent = URL(fileURLWithPath: path).deletingLastPathComponent().lastPathComponent
+            guard !parent.isEmpty && parent != "/" else { return g }
+            return ProjectChatGroup(projectName: "\(parent)/\(g.projectName)", projectPath: g.projectPath, chats: g.chats)
         }
         cachedProjectGroups = built
         cachedProjectGroupsKey = cacheKey
@@ -5211,9 +5991,15 @@ class AgentService: ObservableObject {
         return chatSessions.filter { Self.canonicalWorkspacePath($0.projectPath) == canonicalTarget }
     }
     
-    func createNewChat(name: String? = nil, projectPath: String? = nil, activeSkillIds: [String]? = nil) -> ChatSession {
+    func createNewChat(
+        name: String? = nil,
+        projectPath: String? = nil,
+        activeSkillIds: [String]? = nil,
+        sessionKind: String? = nil
+    ) -> ChatSession {
+        ensureChatsLoaded()
         if let prevId = activeChatId {
-            saveCurrentChatMessages()
+            saveCurrentChatMessages(touchUpdatedAt: false)
             if isChatRunning(prevId) {
                 backgroundChatMessages[prevId] = messages
             }
@@ -5221,20 +6007,32 @@ class AgentService: ObservableObject {
                 chatSessions[prevIdx].messages = []
             }
         }
-        let currentPath = Self.canonicalWorkspacePath(projectPath ?? toolBox.workspaceRoot)
-        let currentName = currentPath != nil ? URL(fileURLWithPath: currentPath!).lastPathComponent : "General"
-        let skills = activeSkillIds ?? AgentSkillsStore.shared.enabledSkillIds()
-        let matchingChats = chats(for: currentPath)
-        let chatName = name ?? "Chat \(matchingChats.count + 1)"
+        let isWork = (sessionKind == "work")
+        let currentPath: String? = isWork
+            ? Self.canonicalWorkspacePath(projectPath)
+            : Self.canonicalWorkspacePath(projectPath ?? toolBox.workspaceRoot)
+        let currentName: String = isWork
+            ? (currentPath != nil ? URL(fileURLWithPath: currentPath!).lastPathComponent : "Work")
+            : (currentPath != nil ? URL(fileURLWithPath: currentPath!).lastPathComponent : "General")
+        // Avoid duplicating 200+ global skill IDs (~5.5 KB per chat) into every ChatSession in UserDefaults.
+        let skills: [String]? = {
+            if let explicit = activeSkillIds { return explicit.count <= 32 ? explicit : nil }
+            let enabled = AgentSkillsStore.shared.enabledSkillIds()
+            return enabled.count <= 32 ? enabled : nil
+        }()
+        let matchingCount = isWork ? workChats.count : chats(for: currentPath).count
+        let chatName = name ?? (isWork ? "New Chat" : "Chat \(matchingCount + 1)")
         
         let newChat = ChatSession.create(
             name: chatName,
             projectPath: currentPath,
             projectName: currentName,
-            activeSkillIds: skills
+            activeSkillIds: skills,
+            sessionKind: isWork ? "work" : "code"
         )
         
         chatSessions.insert(newChat, at: 0)
+        recordChatNavigationOrigin(activeChatId)
         activeChatId = newChat.id
         messages = []
         isLoading = false
@@ -5242,6 +6040,7 @@ class AgentService: ObservableObject {
         agentPhase = .idle
         currentToolExecution = nil
         contextLimitReached = false
+        projectGroupsRevision &+= 1
         saveChats()
         Task { @MainActor in
             ImplementationPlanManager.shared.clearPlan()
@@ -5249,8 +6048,30 @@ class AgentService: ObservableObject {
         }
         return newChat
     }
+
+    func switchToWorkspaceKind(_ kind: String) {
+        ensureChatsLoaded()
+        if kind == "work" {
+            if isActiveChatWorkSession { return }
+            if let recentWork = workChats.first {
+                switchChat(to: recentWork.id)
+            } else {
+                _ = createNewChat(name: "New Chat", projectPath: nil, sessionKind: "work")
+            }
+        } else {
+            if !isActiveChatWorkSession && activeChatId != nil { return }
+            let ws = Self.canonicalWorkspacePath(toolBox.workspaceRoot)
+            if let recentCode = chatSessions.first(where: { !$0.isWorkSession && (ws == nil || Self.canonicalWorkspacePath($0.projectPath) == ws) })
+                ?? chatSessions.first(where: { !$0.isWorkSession }) {
+                switchChat(to: recentCode.id)
+            } else {
+                _ = createNewChat(projectPath: toolBox.workspaceRoot, sessionKind: "code")
+            }
+        }
+    }
     
     func switchChat(to chatId: String) {
+        ensureChatsLoaded()
         if activeChatId == chatId && (!messages.isEmpty || isChatRunning(chatId)) { return }
         guard let chat = chatSessions.first(where: { $0.id == chatId }) else { return }
         contextLimitReached = false
@@ -5263,7 +6084,7 @@ class AgentService: ObservableObject {
             memoryService.summarizeChat(chatId: currentId, messages: chatMessages)
         }
         
-        saveCurrentChatMessages()
+        saveCurrentChatMessages(touchUpdatedAt: false)
         if let prevId = activeChatId {
             if isChatRunning(prevId) {
                 backgroundChatMessages[prevId] = messages
@@ -5272,7 +6093,9 @@ class AgentService: ObservableObject {
             if let prevIdx = chatSessions.firstIndex(where: { $0.id == prevId }) {
                 chatSessions[prevIdx].messages = []
             }
+            recordChatNavigationOrigin(prevId)
         }
+        unreadCompletedChatIds.remove(chatId)
         activeChatId = chatId
         if let liveBackgroundBuffer = backgroundChatMessages.removeValue(forKey: chatId) {
             messages = liveBackgroundBuffer
@@ -5315,8 +6138,18 @@ class AgentService: ObservableObject {
     
     func deleteChat(_ chatId: String) {
         transcriptStore.remove(chatID: chatId, scope: activeScope)
+        unreadCompletedChatIds.remove(chatId)
+        backgroundChatMessages.removeValue(forKey: chatId)
+        liveShellExecutionsByChat.removeValue(forKey: chatId)
+        cancelledChatIds.remove(chatId)
+        UserDefaults.standard.removeObject(forKey: "microcode.agent.filesnapshots.\(activeScope.rawValue).\(chatId)")
+        AgentDesktopFFILoader.shared.destroySession(chatId)
+        chatNavBackStack.removeAll { $0 == chatId }
+        chatNavForwardStack.removeAll { $0 == chatId }
         chatSessions.removeAll { $0.id == chatId }
         if activeChatId == chatId {
+            turnGitTreeSnapshots.removeAll(keepingCapacity: false)
+            trackedFileSnapshots.removeAll(keepingCapacity: false)
             if let firstChat = chatSessions.first {
                 switchChat(to: firstChat.id)
             } else {
@@ -5324,16 +6157,19 @@ class AgentService: ObservableObject {
                 activeChatId = newChat.id
             }
         }
-        saveChats()
+        saveChats(touchUpdatedAt: false)
     }
     
     func clearCurrentChat() {
         if let activeChatId {
             transcriptStore.remove(chatID: activeChatId, scope: activeScope)
+            UserDefaults.standard.removeObject(forKey: "microcode.agent.filesnapshots.\(activeScope.rawValue).\(activeChatId)")
             if let idx = chatSessions.firstIndex(where: { $0.id == activeChatId }) {
                 chatSessions[idx].activePlan = nil
             }
         }
+        turnGitTreeSnapshots.removeAll(keepingCapacity: false)
+        trackedFileSnapshots.removeAll(keepingCapacity: false)
         messages.removeAll()
         saveCurrentChatMessages()
         Task { @MainActor in
@@ -5652,8 +6488,8 @@ class AgentService: ObservableObject {
     
     // MARK: - Persistence
     
-    private func saveCurrentChatMessages() {
-        saveChats()
+    private func saveCurrentChatMessages(touchUpdatedAt: Bool = true) {
+        saveChats(touchUpdatedAt: touchUpdatedAt)
     }
 
     /// Per-iteration crash checkpoint of a running turn. It upserts only the messages the run is changing (the
@@ -5665,7 +6501,7 @@ class AgentService: ObservableObject {
         guard let activeId = activeChatId, activeId == runChatId, runScope == activeScope,
               let idx = chatSessions.firstIndex(where: { $0.id == activeId }) else { return }
         let changing = messages.suffix(6).filter { msg in
-            (msg.id == "streaming" && !(msg.content.isEmpty && msg.toolResults.isEmpty)) || msg.id == userMessageID
+            (msg.id == "streaming" && !(msg.content.isEmpty && msg.toolResults.isEmpty && msg.timelineSegments.isEmpty)) || msg.id == userMessageID
         }
         guard !changing.isEmpty else { return }
         let totalMessages = transcriptStore.upsert(
@@ -5678,14 +6514,15 @@ class AgentService: ObservableObject {
         }
     }
     
-    func saveChats() {
+    func saveChats(touchUpdatedAt: Bool = true) {
+        guard hasLoadedInitialChats else { return }
         projectGroupsRevision &+= 1
         flushFileSnapshotsIfNeeded()
         if let activeId = activeChatId,
            let idx = chatSessions.firstIndex(where: { $0.id == activeId }) {
             // Persist before evicting old UI rows. The cap is now a RAM policy,
             // never a retention policy.
-            let persistable = messages.filter { !($0.id == "streaming" && $0.content.isEmpty && $0.toolResults.isEmpty) }
+            let persistable = messages.filter { !($0.id == "streaming" && $0.content.isEmpty && $0.toolResults.isEmpty && $0.timelineSegments.isEmpty) }
             let totalMessages = transcriptStore.upsert(
                 persistable.map { AgentMessageData.from($0) },
                 chatID: activeId,
@@ -5696,19 +6533,27 @@ class AgentService: ObservableObject {
             }
             chatSessions[idx].messages = []
             chatSessions[idx].messageCount = totalMessages
-            chatSessions[idx].updatedAt = Date()
+            if touchUpdatedAt {
+                chatSessions[idx].updatedAt = Date()
+            }
             UserDefaults.standard.set(activeId, forKey: activeChatStorageKey)
         }
-        // Only store lightweight session metadata in UserDefaults (messages live in AgentTranscriptStore on disk)
+        // Only store lightweight session metadata in UserDefaults + durable Application Support backup
+        // (never bloat UserDefaults with inline message payloads or 200+ global skill IDs per chat).
         let metadataOnly: [ChatSession] = chatSessions.map { session in
             var copy = session
             copy.messages = []
+            if let skills = copy.activeSkillIds, skills.count > 32 {
+                copy.activeSkillIds = nil
+            }
             return copy
         }
         let storageKey = chatStorageKey
+        let backupURL = chatSessionsBackupURL(for: activeScope)
         DispatchQueue.global(qos: .utility).async {
             if let data = try? JSONEncoder().encode(metadataOnly) {
                 UserDefaults.standard.set(data, forKey: storageKey)
+                try? data.write(to: backupURL, options: .atomic)
             }
         }
     }
@@ -5734,7 +6579,19 @@ class AgentService: ObservableObject {
     }
     
     func loadChats() {
-        chatSessions = readChats(for: activeScope)
+        var loaded = readChats(for: activeScope)
+        var healedAnyTitle = false
+        for idx in loaded.indices where loaded[idx].name.hasPrefix("[PLAN MODE") {
+            let msgs = loadMessagesForChat(loaded[idx], scope: activeScope)
+            if let firstUser = msgs.first(where: { $0.role == .user }) {
+                loaded[idx].name = Self.generateTitle(from: firstUser.content)
+            } else {
+                loaded[idx].name = "Implementation Plan"
+            }
+            healedAnyTitle = true
+        }
+        chatSessions = loaded
+        if healedAnyTitle { saveChats(touchUpdatedAt: false) }
         if let activeId = activeChatId,
            let matched = chatSessions.first(where: { $0.id == activeId }) {
             messages = loadMessagesForChat(matched, scope: activeScope)
@@ -5744,8 +6601,9 @@ class AgentService: ObservableObject {
     // MARK: - Chat Title Auto-Generation
     
     static func generateTitle(from text: String) -> String {
+        let planCleaned = PlanModePolicy.cleanDisplayText(from: text)
         // Strip markdown code blocks, headers, tags, XML, and extra whitespace
-        var cleaned = text
+        var cleaned = planCleaned.displayText
             .replacingOccurrences(of: "```[\\s\\S]*?```", with: "", options: .regularExpression)
             .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
             .replacingOccurrences(of: "^#+\\s*", with: "", options: .regularExpression)
@@ -5769,8 +6627,22 @@ class AgentService: ObservableObject {
 
     private func readChats(for scope: AgentSessionScope) -> [ChatSession] {
         let key = scope == .science ? scienceChatStorageKey : editorChatStorageKey
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let chats = try? JSONDecoder().decode([ChatSession].self, from: data) else { return [] }
+        let backupURL = chatSessionsBackupURL(for: scope)
+        let rawChats: [ChatSession]? = {
+            if let data = UserDefaults.standard.data(forKey: key),
+               let decoded = try? JSONDecoder().decode([ChatSession].self, from: data),
+               !decoded.isEmpty {
+                return decoded
+            }
+            if let backupData = try? Data(contentsOf: backupURL),
+               let decoded = try? JSONDecoder().decode([ChatSession].self, from: backupData),
+               !decoded.isEmpty {
+                UserDefaults.standard.set(backupData, forKey: key)
+                return decoded
+            }
+            return nil
+        }()
+        guard let chats = rawChats else { return [] }
 
         // Migrate legacy UserDefaults transcripts on first access, then strip
         // inline messages from UserDefaults so only lightweight metadata stays in RAM.
@@ -5790,8 +6662,8 @@ class AgentService: ObservableObject {
             if !compact.messages.isEmpty || compact.messageCount == nil {
                 compact.messageCount = transcriptStore.bootstrap(compact, scope: scope)
             }
-            // Backfill descriptive titles for generic "Task X" or "New Task" chats
-            let isGenericName = compact.name.hasPrefix("Task ") || compact.name == "New Task" || compact.name.isEmpty
+            // Backfill descriptive titles for generic "Task X", "New Task", or "New Chat" sessions
+            let isGenericName = compact.name.hasPrefix("Task ") || compact.name == "New Task" || compact.name == "New Chat" || compact.name.isEmpty
             if isGenericName {
                 let sample = compact.messages.isEmpty
                     ? transcriptStore.loadRecent(chatID: compact.id, scope: scope, limit: 4)
@@ -6445,48 +7317,78 @@ class AgentService: ObservableObject {
         currentProvider: StreamableAIProvider,
         currentModel: String,
         triedModels: Set<String>
-    ) -> (provider: StreamableAIProvider, model: String, apiKey: String, label: String)? {
+    ) -> (provider: StreamableAIProvider, model: String, apiKey: String, label: String, keyMode: String, subscriptionProvider: SubscriptionProviderType?)? {
         struct Candidate {
             let provider: StreamableAIProvider
             let model: String
             let apiKey: String
             let label: String
+            let keyMode: String
+            let subscriptionProvider: SubscriptionProviderType?
         }
         var pool: [Candidate] = []
+        let subAuth = SubscriptionAuthManager.shared
+        let liveMap = subAuth.liveModels
 
-        // 1. Connected Subscriptions (Unified 22-Provider Pool + Multi-Account Cooldown Health + Zero-API CLI Bridges)
-        if SubscriptionAuthManager.shared.hasHealthyRoute(.aipass),
-           let aipassKey = SubscriptionAuthManager.shared.token(for: .aipass), !aipassKey.isEmpty {
-            if currentProvider == .deepseek || currentModel.lowercased().contains("deepseek") {
-                pool.append(Candidate(provider: .aipass, model: "DeepSeek-V4-Flash", apiKey: aipassKey, label: "TH-AI Passport (DeepSeek-V4-Flash)"))
+        func dynamicSubModels(for sub: SubscriptionProviderType, limit: Int = 2, fallback: [String]) -> [String] {
+            if let live = liveMap[sub], !live.isEmpty {
+                let ids = live.map(\.modelID).filter { !$0.isEmpty }
+                if !ids.isEmpty { return Array(ids.prefix(limit)) }
             }
-            for m in ["claude-sonnet-5-5@azure", "gpt-6.1-sol", "gemini-4-argon", "DeepSeek-V4-Flash", "gemini-3.5-flash-lite"] {
-                pool.append(Candidate(provider: .aipass, model: m, apiKey: aipassKey, label: "TH-AI Passport (\(m))"))
+            if sub == .chatgpt {
+                let cached = AIClient.readCodexCachedModelSlugs()
+                if !cached.isEmpty { return Array(cached.prefix(limit)) }
+            }
+            if let catalog = AIModelCatalog.shared.provider(sub.aiProviderID)?.models, !catalog.isEmpty {
+                return Array(catalog.prefix(limit).map(\.id))
+            }
+            return fallback
+        }
+
+        func dynamicBYOKModel(for providerId: String, fallback: String) -> String {
+            if let first = AIModelCatalog.shared.provider(providerId)?.models.first?.id, !first.isEmpty {
+                return first
+            }
+            return fallback
+        }
+
+        // 1. Connected Subscriptions (Unified Pool + Multi-Account Cooldown Health + Explicit subscriptionProviderOverride)
+        if subAuth.hasHealthyRoute(.aipass),
+           let aipassKey = subAuth.token(for: .aipass), !aipassKey.isEmpty {
+            let aipassModels = dynamicSubModels(for: .aipass, limit: 3, fallback: ["gemini-2.5-flash", "claude-sonnet-4-6"])
+            for m in aipassModels {
+                pool.append(Candidate(provider: .aipass, model: m, apiKey: aipassKey, label: "TH-AI Passport (\(m))", keyMode: "subscription", subscriptionProvider: .aipass))
             }
         }
-        if SubscriptionAuthManager.shared.hasHealthyRoute(.tokenme),
-           let tmKey = SubscriptionAuthManager.shared.token(for: .tokenme), !tmKey.isEmpty {
-            for m in SubscriptionProviderType.tokenme.modelInfos.prefix(2) {
-                pool.append(Candidate(provider: .tokenme, model: m.modelID, apiKey: tmKey, label: "TokenMe (\(m.modelID))"))
+        if subAuth.hasHealthyRoute(.tokenme),
+           let tmKey = subAuth.token(for: .tokenme), !tmKey.isEmpty {
+            for m in dynamicSubModels(for: .tokenme, limit: 2, fallback: SubscriptionProviderType.tokenme.modelInfos.prefix(2).map(\.modelID)) {
+                pool.append(Candidate(provider: .tokenme, model: m, apiKey: tmKey, label: "TokenMe (\(m))", keyMode: "subscription", subscriptionProvider: .tokenme))
             }
         }
-        if SubscriptionAuthManager.shared.hasHealthyRoute(.copilot),
-           let copilotKey = SubscriptionAuthManager.shared.token(for: .copilot), !copilotKey.isEmpty {
-            for m in ["claude-sonnet-4.5", "gpt-4.1", "gemini-2.5-pro"] {
-                pool.append(Candidate(provider: .copilot, model: m, apiKey: copilotKey, label: "Copilot (\(m))"))
+        if subAuth.hasHealthyRoute(.copilot),
+           let copilotKey = subAuth.token(for: .copilot), !copilotKey.isEmpty {
+            for m in dynamicSubModels(for: .copilot, limit: 3, fallback: ["gpt-4.1", "claude-sonnet-4.5", "gemini-2.5-pro"]) {
+                pool.append(Candidate(provider: .copilot, model: m, apiKey: copilotKey, label: "Copilot (\(m))", keyMode: "subscription", subscriptionProvider: .copilot))
             }
         }
-        if SubscriptionAuthManager.shared.hasHealthyRoute(.claude) {
-            let claudeKey = SubscriptionAuthManager.shared.token(for: .claude) ?? "cli_bridge"
-            pool.append(Candidate(provider: .anthropic, model: "claude-sonnet-5-5", apiKey: claudeKey, label: "Claude Sub/CLI (claude-sonnet-5-5)"))
+        if subAuth.hasHealthyRoute(.claude) {
+            let claudeKey = subAuth.token(for: .claude) ?? "cli_bridge"
+            for m in dynamicSubModels(for: .claude, limit: 1, fallback: ["claude-sonnet-4-6"]) {
+                pool.append(Candidate(provider: .anthropic, model: m, apiKey: claudeKey, label: "Claude Sub/CLI (\(m))", keyMode: "subscription", subscriptionProvider: .claude))
+            }
         }
-        if SubscriptionAuthManager.shared.hasHealthyRoute(.chatgpt) {
-            let chatgptKey = SubscriptionAuthManager.shared.token(for: .chatgpt) ?? "cli_bridge"
-            pool.append(Candidate(provider: .openai, model: "gpt-6.1-sol", apiKey: chatgptKey, label: "ChatGPT Sub/CLI (gpt-6.1-sol)"))
+        if subAuth.hasHealthyRoute(.chatgpt) {
+            let chatgptKey = subAuth.token(for: .chatgpt) ?? "cli_bridge"
+            for m in dynamicSubModels(for: .chatgpt, limit: 1, fallback: ["gpt-5.3-codex"]) {
+                pool.append(Candidate(provider: .openai, model: m, apiKey: chatgptKey, label: "ChatGPT Sub/CLI (\(m))", keyMode: "subscription", subscriptionProvider: .chatgpt))
+            }
         }
-        if SubscriptionAuthManager.shared.hasHealthyRoute(.gemini) {
-            let geminiKey = SubscriptionAuthManager.shared.token(for: .gemini) ?? "cli_bridge"
-            pool.append(Candidate(provider: .gemini, model: "gemini-3.8-flash", apiKey: geminiKey, label: "Gemini Sub/AGY (gemini-3.8-flash)"))
+        if subAuth.hasHealthyRoute(.gemini) {
+            let geminiKey = subAuth.token(for: .gemini) ?? "cli_bridge"
+            for m in dynamicSubModels(for: .gemini, limit: 1, fallback: ["gemini-2.5-pro"]) {
+                pool.append(Candidate(provider: .gemini, model: m, apiKey: geminiKey, label: "Gemini Sub/CodeAssist (\(m))", keyMode: "subscription", subscriptionProvider: .gemini))
+            }
         }
         let extendedSubFailovers: [(SubscriptionProviderType, StreamableAIProvider)] = [
             (.cerebras, .cerebras), (.groq, .groq), (.openrouter, .openrouter),
@@ -6494,26 +7396,26 @@ class AgentService: ObservableObject {
             (.mistral, .mistral), (.typhoon, .typhoon), (.kimi, .kimi),
             (.minimax, .minimax), (.together, .together), (.fireworks, .fireworks), (.nvidia, .nvidia)
         ]
-        for (subType, streamProv) in extendedSubFailovers where SubscriptionAuthManager.shared.hasHealthyRoute(subType) {
-            if let key = SubscriptionAuthManager.shared.token(for: subType), !key.isEmpty,
-               let topModel = subType.modelInfos.first?.modelID {
-                pool.append(Candidate(provider: streamProv, model: topModel, apiKey: key, label: "\(subType.shortLabel) (\(topModel))"))
+        for (subType, streamProv) in extendedSubFailovers where subAuth.hasHealthyRoute(subType) {
+            if let key = subAuth.token(for: subType), !key.isEmpty,
+               let topModel = dynamicSubModels(for: subType, limit: 1, fallback: [subType.defaultModel]).first {
+                pool.append(Candidate(provider: streamProv, model: topModel, apiKey: key, label: "\(subType.shortLabel) (\(topModel))", keyMode: "subscription", subscriptionProvider: subType))
             }
         }
 
-        // 2. BYOK Keys configured in AppState / AIModelCatalog
-        let byokOrder: [(provider: StreamableAIProvider, keyName: String, defaultModel: String, label: String)] = [
-            (.gemini, "gemini", "gemini-3.5-flash", "Gemini (gemini-3.5-flash)"),
-            (.gemini, "gemini", "gemini-2.5-flash", "Gemini (gemini-2.5-flash)"),
-            (.anthropic, "anthropic", "claude-sonnet-5-5", "Anthropic (claude-sonnet-5-5)"),
-            (.openai, "openai", "gpt-5.2", "OpenAI (gpt-5.2)"),
-            (.glm, "glm", "glm-5.3-flash", "GLM (glm-5.3-flash)"),
-            (.deepseek, "deepseek", "deepseek-flash", "DeepSeek (deepseek-flash)")
+        // 2. BYOK Keys configured in AppState / AIModelCatalog (explicit `keyMode: "direct"`)
+        let byokOrder: [(provider: StreamableAIProvider, keyName: String, fallbackModel: String, displayName: String)] = [
+            (.gemini, "gemini", "gemini-2.5-flash", "Gemini"),
+            (.anthropic, "anthropic", "claude-sonnet-4-6", "Anthropic"),
+            (.openai, "openai", "gpt-4.1", "OpenAI"),
+            (.glm, "glm", "glm-4.7", "GLM"),
+            (.deepseek, "deepseek", "deepseek-chat", "DeepSeek")
         ]
         for item in byokOrder {
             let resolvedKey = (AppState.shared?.resolveApiKey(for: item.keyName) ?? AIModelCatalog.resolveKey(item.keyName)).trimmingCharacters(in: .whitespacesAndNewlines)
             if !resolvedKey.isEmpty {
-                pool.append(Candidate(provider: item.provider, model: item.defaultModel, apiKey: resolvedKey, label: item.label))
+                let modelId = dynamicBYOKModel(for: item.keyName, fallback: item.fallbackModel)
+                pool.append(Candidate(provider: item.provider, model: modelId, apiKey: resolvedKey, label: "\(item.displayName) (\(modelId))", keyMode: "direct", subscriptionProvider: nil))
             }
         }
 
@@ -6521,7 +7423,7 @@ class AgentService: ObservableObject {
         for cand in pool {
             let sig = "\(cand.provider.rawValue)/\(cand.model)"
             if !triedModels.contains(sig) && !(cand.provider == currentProvider && cand.model == currentModel) {
-                return (cand.provider, cand.model, cand.apiKey, cand.label)
+                return (cand.provider, cand.model, cand.apiKey, cand.label, cand.keyMode, cand.subscriptionProvider)
             }
         }
         return nil
@@ -6614,14 +7516,19 @@ class AgentService: ObservableObject {
                     content: msg.content,
                     toolResults: prunedTools,
                     pendingChanges: msg.pendingChanges,
-                    timestamp: msg.timestamp
+                    timestamp: msg.timestamp,
+                    turnTelemetryLabel: msg.turnTelemetryLabel,
+                    attachmentHistoryContext: msg.attachmentHistoryContext,
+                    attachments: msg.attachments,
+                    harnessTrace: msg.harnessTrace,
+                    timelineSegments: msg.timelineSegments
                 )
             }
         }
         let freedTokens = max(0, charsFreed / 4)
         if charsFreed > 0 {
             totalTokensSavedByShield += freedTokens
-            saveCurrentChatMessages()
+            saveCurrentChatMessages(touchUpdatedAt: false)
             saveChats()
         }
         return freedTokens
@@ -6637,21 +7544,39 @@ class AgentService: ObservableObject {
         let wsName = URL(fileURLWithPath: ws).lastPathComponent
         let taskURL = WorkspaceStoragePaths.readableWorkspaceOrStateFile(named: "task.md", workspacePath: ws)
         let currentTaskMd = taskMdContent ?? (try? String(contentsOf: taskURL, encoding: .utf8)) ?? ""
+        func isErrorDiagnosticText(_ text: String) -> Bool {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            return trimmed.hasPrefix("⚠️")
+                || trimmed.hasPrefix("❌")
+                || lower.contains("execution error:")
+                || lower.contains("execution stopped:")
+                || lower.contains("provider authentication failed")
+                || lower.contains("external provider api returned http")
+                || lower.contains("insufficient balance")
+                || lower.contains("codeassist error")
+                || lower.contains("rate limit exceeded")
+        }
+
         let lastChatSummary: String = {
-            if let lastAssistant = messages.last(where: { $0.role == .assistant }) {
+            if let lastAssistant = messages.last(where: {
+                $0.role == .assistant && !isErrorDiagnosticText(AIStructuredTurnCodec.stripThoughtTags($0.content))
+            }) {
                 let clean = AIStructuredTurnCodec.stripThoughtTags(lastAssistant.content)
                     .replacingOccurrences(of: "\n", with: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty { return String(clean.prefix(140)) }
             }
             if let recentChat = chatSessions.first(where: { $0.projectPath == ws && !$0.messages.isEmpty }),
-               let lastMsg = recentChat.messages.last {
+               let lastMsg = recentChat.messages.last(where: {
+                   !isErrorDiagnosticText(AIStructuredTurnCodec.stripThoughtTags($0.content))
+               }) {
                 let clean = AIStructuredTurnCodec.stripThoughtTags(lastMsg.content)
                     .replacingOccurrences(of: "\n", with: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty { return "\(recentChat.name): \(clean.prefix(110))" }
             }
-            return "Ready to start working on \(wsName)"
+            return "Ready to work in \(wsName)"
         }()
 
         Task.detached(priority: .utility) {
@@ -6900,15 +7825,22 @@ struct ChatSession: Identifiable, Codable {
     /// Last message represented by an evicted-memory summary.
     var summaryThroughMessageID: String?
     var activePlan: ImplementationPlan?
+    /// `"work"` for normal Chat & Document Work; `"code"` (or `nil` for legacy sessions) for Code Agent workspaces.
+    var sessionKind: String? = nil
     var createdAt: Date
     var updatedAt: Date
+
+    var isWorkSession: Bool {
+        sessionKind == "work"
+    }
     
     static func create(
         name: String = "New Task",
         projectPath: String? = nil,
         projectName: String? = nil,
         activeSkillIds: [String]? = nil,
-        activePlan: ImplementationPlan? = nil
+        activePlan: ImplementationPlan? = nil,
+        sessionKind: String? = nil
     ) -> ChatSession {
         ChatSession(
             id: UUID().uuidString,
@@ -6920,13 +7852,14 @@ struct ChatSession: Identifiable, Codable {
             messageCount: 0,
             summaryThroughMessageID: nil,
             activePlan: activePlan,
+            sessionKind: sessionKind,
             createdAt: Date(),
             updatedAt: Date()
         )
     }
 }
 
-struct PersistedToolResult: Codable {
+struct PersistedToolResult: Codable, Equatable, Hashable {
     let toolCallId: String
     let toolName: String
     let stringParams: [String: String]?
@@ -7040,7 +7973,7 @@ struct SentAttachmentItem: Codable, Identifiable, Equatable, Hashable, Sendable 
     }
 }
 
-struct AgentMessageData: Codable, Identifiable {
+struct AgentMessageData: Codable, Identifiable, Equatable, Hashable {
     let id: String
     let role: String
     let content: String
@@ -7051,10 +7984,12 @@ struct AgentMessageData: Codable, Identifiable {
     // Optional and new (2026-11-21): older transcripts decode with nil.
     var turnTelemetryLabel: String? = nil
     var harnessTrace: AgentTurnTrace? = nil
+    var timelineSegments: [AgentTimelineSegment]? = nil
 
     static func from(_ model: AgentMessageModel) -> AgentMessageData {
         let persistedTools = model.toolResults.isEmpty ? nil : model.toolResults.map { PersistedToolResult.from($0) }
         let persistedAttachments = model.attachments.isEmpty ? nil : model.attachments
+        let persistedTimeline = model.timelineSegments.isEmpty ? nil : model.timelineSegments
         return AgentMessageData(
             id: model.id,
             role: model.role.rawValue,
@@ -7064,7 +7999,8 @@ struct AgentMessageData: Codable, Identifiable {
             attachmentHistoryContext: model.attachmentHistoryContext,
             attachments: persistedAttachments,
             turnTelemetryLabel: model.turnTelemetryLabel,
-            harnessTrace: model.harnessTrace
+            harnessTrace: model.harnessTrace,
+            timelineSegments: persistedTimeline
         )
     }
     
@@ -7094,7 +8030,8 @@ struct AgentMessageData: Codable, Identifiable {
             turnTelemetryLabel: turnTelemetryLabel,
             attachmentHistoryContext: attachmentHistoryContext,
             attachments: finalAttachments,
-            harnessTrace: harnessTrace
+            harnessTrace: harnessTrace,
+            timelineSegments: timelineSegments ?? []
         )
     }
 }
@@ -7111,6 +8048,8 @@ struct AgentMessageModel: Identifiable {
     var attachments: [SentAttachmentItem]
     /// Provider/model and harness interventions of the turn that produced this assistant message.
     var harnessTrace: AgentTurnTrace?
+    /// Interleaved chronological timeline of thoughts, interim prose, and tool batches for multi-step turns.
+    var timelineSegments: [AgentTimelineSegment]
 
     init(
         id: String,
@@ -7122,9 +8061,11 @@ struct AgentMessageModel: Identifiable {
         turnTelemetryLabel: String? = nil,
         attachmentHistoryContext: String? = nil,
         attachments: [SentAttachmentItem] = [],
-        harnessTrace: AgentTurnTrace? = nil
+        harnessTrace: AgentTurnTrace? = nil,
+        timelineSegments: [AgentTimelineSegment] = []
     ) {
         self.harnessTrace = harnessTrace
+        self.timelineSegments = timelineSegments
         self.id = id
         self.role = role
         self.content = content

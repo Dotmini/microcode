@@ -231,7 +231,7 @@ public enum SubscriptionProviderType: String, CaseIterable, Identifiable, Codabl
         var sources: [String: String]
     }
 
-    private static let liveModelsDefaultsKey = "microcode.subscriptionLiveModels.v1"
+    private static let liveModelsDefaultsKey = "microcode.subscriptionLiveModels.v2"
     private static let persistedLiveModels: PersistedLiveModels? = {
         guard let data = UserDefaults.standard.data(forKey: liveModelsDefaultsKey) else { return nil }
         return try? JSONDecoder().decode(PersistedLiveModels.self, from: data)
@@ -259,6 +259,10 @@ public enum SubscriptionProviderType: String, CaseIterable, Identifiable, Codabl
     }()
     /// Last refresh error per provider (cleared by the next success); not persisted.
     private static var liveModelErrors: [SubscriptionProviderType: String] = [:]
+
+    public var lastLiveModelError: String? {
+        Self.liveModelErrors[self]
+    }
     /// Providers whose list was fetched live in this app session (a persisted list from an earlier launch is not here).
     private static var liveModelsFetchedThisSession: Set<SubscriptionProviderType> = []
 
@@ -308,9 +312,14 @@ public enum SubscriptionProviderType: String, CaseIterable, Identifiable, Codabl
     }
 
     private static func notifyLiveModelsChanged() {
+        SubscriptionAuthManager.invalidateModelInfoCache()
         DispatchQueue.main.async {
             SubscriptionAuthManager.shared.objectWillChange.send()
         }
+    }
+
+    static func allLiveModelInfosSnapshot() -> [SubscriptionProviderType: [SubscriptionModelInfo]] {
+        liveModelInfos
     }
 
     static let codeAssistLiveSource = "Google account (Code Assist)"
@@ -426,12 +435,13 @@ public enum SubscriptionProviderType: String, CaseIterable, Identifiable, Codabl
                     res.append(m)
                 }
             }
-        } else {
-            // No live list yet (or credentials removed): built-in offline fallback, badged OFFLINE.
+        } else if self == .thai_gemini_enterprise {
+            // Vertex AI Search / Agentspace has no model-list API endpoint.
             for m in defaultModelInfos where seen.insert(m.modelID).inserted {
-                res.append(m.withListBadge(AIModelCatalog.offlineBadge))
+                res.append(m)
             }
         }
+        // Never substitute hardcoded mock models for providers that expose live model lists.
         let customKey = "microcode_sub_custom_models_\(rawValue)"
         let customs = UserDefaults.standard.stringArray(forKey: customKey) ?? []
         for cid in customs.reversed() {
@@ -1065,6 +1075,7 @@ public class SubscriptionAuthManager: ObservableObject {
         loadSavedAccounts()
         Task {
             await self.detectLocalCLISessions()
+            await self.refreshSubscriptionModelLists()
         }
     }
     
@@ -1209,24 +1220,62 @@ public class SubscriptionAuthManager: ObservableObject {
         }
     }
     
-    private static let cachedAllModelInfos: [SubscriptionModelInfo] = {
-        SubscriptionProviderType.allCases.flatMap { $0.modelInfos }
-    }()
+    private static let modelCacheLock = NSLock()
+    nonisolated(unsafe) private static var _cachedAllModelInfos: [SubscriptionModelInfo]?
+    nonisolated(unsafe) private static var _cachedModelsByID: [String: [SubscriptionModelInfo]]?
 
-    private static let cachedModelsByID: [String: [SubscriptionModelInfo]] = {
-        Dictionary(grouping: cachedAllModelInfos, by: { $0.modelID })
-    }()
+    public static func invalidateModelInfoCache() {
+        modelCacheLock.lock()
+        _cachedAllModelInfos = nil
+        _cachedModelsByID = nil
+        modelCacheLock.unlock()
+    }
+
+    /// Live-fetched model lists keyed by subscription provider (read dynamically from the live store).
+    public var liveModels: [SubscriptionProviderType: [SubscriptionModelInfo]] {
+        SubscriptionProviderType.allLiveModelInfosSnapshot()
+    }
+
+    private static func currentAllModelInfos() -> [SubscriptionModelInfo] {
+        modelCacheLock.lock()
+        if let cached = _cachedAllModelInfos {
+            modelCacheLock.unlock()
+            return cached
+        }
+        modelCacheLock.unlock()
+        let fresh = SubscriptionProviderType.allCases.flatMap { $0.modelInfos }
+        let byID = Dictionary(grouping: fresh, by: { $0.modelID })
+        modelCacheLock.lock()
+        _cachedAllModelInfos = fresh
+        _cachedModelsByID = byID
+        modelCacheLock.unlock()
+        return fresh
+    }
+
+    private static func currentModelsByID() -> [String: [SubscriptionModelInfo]] {
+        modelCacheLock.lock()
+        if let cached = _cachedModelsByID {
+            modelCacheLock.unlock()
+            return cached
+        }
+        modelCacheLock.unlock()
+        _ = currentAllModelInfos()
+        modelCacheLock.lock()
+        let byID = _cachedModelsByID ?? [:]
+        modelCacheLock.unlock()
+        return byID
+    }
 
     public func connectedModelInfos() -> [SubscriptionModelInfo] {
         return connectedProviders().flatMap { $0.modelInfos }
     }
     
     public func allModelInfos() -> [SubscriptionModelInfo] {
-        return Self.cachedAllModelInfos
+        return Self.currentAllModelInfos()
     }
     
     public func findModel(id: String, provider: SubscriptionProviderType? = nil) -> SubscriptionModelInfo? {
-        guard let matches = Self.cachedModelsByID[id], !matches.isEmpty else {
+        guard let matches = Self.currentModelsByID()[id], !matches.isEmpty else {
             return nil
         }
         if let provider = provider {
@@ -1326,10 +1375,10 @@ public class SubscriptionAuthManager: ObservableObject {
         }
     }
 
-    /// Subscriptions whose live list comes from their own credentials (not from a BYOK catalog list).
+    /// Refreshes live model lists for all connected subscription providers.
     @MainActor
     public func refreshSubscriptionModelLists() async {
-        for provider in [SubscriptionProviderType.chatgpt, .claude, .gemini] where isConnected(provider) {
+        for provider in connectedProviders() {
             await fetchLiveModels(for: provider)
         }
     }
@@ -1383,8 +1432,8 @@ public class SubscriptionAuthManager: ObservableObject {
         }
     }
 
-    /// Claude Pro / Max: `GET https://api.anthropic.com/v1/models` with the Claude OAuth token (Bearer +
-    /// `anthropic-beta: oauth-2025-04-20`, exactly how `AIClient` calls Messages with it).
+    /// Claude Pro / Max: `GET https://api.anthropic.com/v1/models` with the Claude OAuth token,
+    /// Google Code Assist live models, or live `agy models` output — never hardcoded mock lists.
     @MainActor
     private func fetchClaudeSubscriptionModels() async {
         let tok = (token(for: .claude) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1398,26 +1447,39 @@ public class SubscriptionAuthManager: ObservableObject {
             applySubscriptionOutcome(outcome, to: .claude, source: "Anthropic /v1/models")
             return
         }
+        if tok == "agy_cli_bridge:active" {
+            await applyAntigravityModels(to: .claude, forceRefresh: true) { $0.contains("claude") }
+            return
+        }
         if tok.hasPrefix("codeassist_oauth:") {
-            // Vertex Claude through the Google AI Ultra (Antigravity) sign-in: the account's own live list.
+            // Vertex Claude through Google AI Ultra / Antigravity sign-in, with automatic live `agy models` fallback.
             await applyCodeAssistModels(to: .claude, token: tok, providers: ["anthropic"]) { $0.contains("claude") }
             return
         }
-        // Claude Code CLI bridge: the CLI keeps its OAuth token in its own Keychain item, which MicroCode never reads.
+        if ACPHostService.resolveAgentBinary(for: .agy) != nil {
+            await applyAntigravityModels(to: .claude, forceRefresh: true) { $0.contains("claude") }
+            if SubscriptionProviderType.claude.hasLiveModelListFromThisSession {
+                return
+            }
+        }
         SubscriptionProviderType.recordLiveModelFailure(
             for: .claude,
-            message: "Claude Code CLI sign-in exposes no model list (paste a `claude setup-token` OAuth token for a live list)"
+            message: "No live Claude model endpoint available (sign in with Antigravity `agy` or paste a `claude setup-token` OAuth token)"
         )
     }
 
-    /// Gemini, in the same order requests are routed (AIClient): a Google sign-in (Antigravity / Google AI Ultra or
-    /// Gemini CLI Code Assist, from the stored token or this Mac's ~/.gemini login) lists the account's own models;
-    /// otherwise a Gemini API key lists `models.list`.
+    /// Gemini, in the same order requests are routed (AIClient): Google AI Ultra / Code Assist live list,
+    /// live `agy models` CLI output, or Gemini `models.list` API — never hardcoded mock lists.
     @MainActor
     private func fetchGeminiSubscriptionModels() async {
         let tok = (token(for: .gemini) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchGemini: (String) -> Bool = { $0.contains("gemini") || $0.contains("gemma") || $0.contains("orchestrator") }
+        if tok == "agy_cli_bridge:active" {
+            await applyAntigravityModels(to: .gemini, forceRefresh: true, matching: matchGemini)
+            return
+        }
         if tok.hasPrefix("codeassist_oauth:") || AIClient.loadGoogleCodeAssistCredentials(fallbackToken: tok) != nil {
-            await applyCodeAssistModels(to: .gemini, token: tok, providers: ["google"]) { $0.contains("gemini") || $0.contains("gemma") }
+            await applyCodeAssistModels(to: .gemini, token: tok, providers: ["google"], matching: matchGemini)
             return
         }
         if tok.hasPrefix("AIzaSy") {
@@ -1425,7 +1487,11 @@ public class SubscriptionAuthManager: ObservableObject {
             applySubscriptionOutcome(outcome, to: .gemini, source: "Gemini models.list")
             return
         }
-        SubscriptionProviderType.recordLiveModelFailure(for: .gemini, message: "this sign-in exposes no model list")
+        if ACPHostService.resolveAgentBinary(for: .agy) != nil {
+            await applyAntigravityModels(to: .gemini, forceRefresh: true, matching: matchGemini)
+            return
+        }
+        SubscriptionProviderType.recordLiveModelFailure(for: .gemini, message: "Sign in with Google / Antigravity (`agy`) or add a Gemini API key to load live models")
     }
 
     /// The Google account's live list (`fetchAvailableModels` / `retrieveUserQuota`), filtered to this subscription's
@@ -1476,8 +1542,8 @@ public class SubscriptionAuthManager: ObservableObject {
             }
             Self.setLiveModels(for: provider, models: infos, source: SubscriptionProviderType.codeAssistLiveSource)
         } catch {
-            // Second source: the Antigravity CLI's own listing, when it runs.
-            applyAntigravityModels(to: provider, matching: matching)
+            // Second live source: query `agy models` directly so the account's latest live models always load.
+            await applyAntigravityModels(to: provider, forceRefresh: true, matching: matching)
             if !provider.hasLiveModelListFromThisSession {
                 SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "Google account model list: \(error.localizedDescription)")
             }
@@ -1508,18 +1574,29 @@ public class SubscriptionAuthManager: ObservableObject {
         }
     }
 
-    /// Models the installed Antigravity CLI reported via `agy models` (its built-in defaults don't count as live).
+    /// Queries `agy models` live and applies all matching account models (never built-in fallbacks).
     @MainActor
-    private func applyAntigravityModels(to provider: SubscriptionProviderType, matching: (String) -> Bool) {
+    private func applyAntigravityModels(
+        to provider: SubscriptionProviderType,
+        forceRefresh: Bool = false,
+        matching: (String) -> Bool
+    ) async {
+        let existingEngine = LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == "agy" })
+        let existingLive = (existingEngine?.models ?? []).filter {
+            !$0.badge.contains("FALLBACK") && !$0.badge.contains("OFFLINE") && matching($0.id.lowercased())
+        }
+        if forceRefresh || existingLive.isEmpty {
+            await LocalEcosystemDiscovery.shared.refreshLiveModels(for: "agy", force: true)
+        }
         guard let engine = LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == "agy" }) else {
             SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "Antigravity CLI (`agy`) not found")
             return
         }
-        let reported = engine.models.filter { matching($0.id.lowercased()) }
-        let reportedIDs = Set(reported.map(\.id))
-        let builtInIDs = Set(LocalEcosystemDiscovery.defaultAGYModels.map(\.id).filter { matching($0.lowercased()) })
-        guard !reported.isEmpty, reportedIDs != builtInIDs else {
-            SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "run `agy models` to load this account's live list")
+        let reported = engine.models.filter {
+            !$0.badge.contains("FALLBACK") && !$0.badge.contains("OFFLINE") && matching($0.id.lowercased())
+        }
+        guard !reported.isEmpty else {
+            SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "No live \(provider.displayName) models returned by `agy models`")
             return
         }
         let infos = reported.map { m in
@@ -1528,7 +1605,7 @@ public class SubscriptionAuthManager: ObservableObject {
                 name: m.name,
                 provider: provider,
                 badge: m.badge,
-                description: "\(provider.displayName) model reported by `agy models`",
+                description: "\(provider.displayName) live model from `agy models`",
                 aiProviderID: provider.aiProviderID
             )
         }
@@ -1539,49 +1616,69 @@ public class SubscriptionAuthManager: ObservableObject {
         let message: String
     }
 
-    /// Off the main actor: Codex backend `GET /backend-api/codex/models`, else `~/.codex/models_cache.json`.
+    /// Off the main actor: Codex backend `GET /backend-api/codex/models` (with automatic OAuth JWT refresh),
+    /// enriched with / falling back to `~/.codex/models_cache.json`.
     static func fetchCodexModelList(fallbackToken: String) async -> Result<(models: [SubscriptionModelInfo], source: String), SubscriptionModelListError> {
         let cacheURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/models_cache.json")
         let cache = (try? Data(contentsOf: cacheURL)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         let clientVersion = (cache?["client_version"] as? String) ?? "0.1.0"
+        let cachedModels: [SubscriptionModelInfo] = (cache?["models"] as? [[String: Any]]).map { parseCodexModels($0) } ?? []
         var liveError = "No ChatGPT sign-in (~/.codex/auth.json)"
 
-        if let creds = AIClient.loadCodexOAuthCredentials(fallbackToken: fallbackToken), !creds.accessToken.isEmpty,
-           var comps = URLComponents(string: "https://chatgpt.com/backend-api/codex/models") {
+        func requestCodexModels(accessToken: String, accountId: String) async -> (status: Int, models: [SubscriptionModelInfo], error: String?) {
+            guard !accessToken.isEmpty,
+                  var comps = URLComponents(string: "https://chatgpt.com/backend-api/codex/models") else {
+                return (0, [], "Invalid Codex models URL or empty access token")
+            }
             comps.queryItems = [URLQueryItem(name: "client_version", value: clientVersion)]
-            if let url = comps.url {
-                var request = URLRequest(url: url, timeoutInterval: 12)
-                request.cachePolicy = .reloadIgnoringLocalCacheData
-                request.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
-                if !creds.accountId.isEmpty {
-                    request.setValue(creds.accountId, forHTTPHeaderField: "ChatGPT-Account-Id")
+            guard let url = comps.url else {
+                return (0, [], "Invalid Codex models URL")
+            }
+            var request = URLRequest(url: url, timeoutInterval: 12)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+            if !accountId.isEmpty {
+                request.setValue(accountId, forHTTPHeaderField: "ChatGPT-Account-Id")
+            }
+            request.setValue("codex_cli_rs/0.1.0", forHTTPHeaderField: "User-Agent")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 200,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let rows = json["models"] as? [[String: Any]] {
+                    return (200, parseCodexModels(rows), nil)
                 }
-                request.setValue("codex_cli_rs/0.1.0", forHTTPHeaderField: "User-Agent")
-                request.setValue("application/json", forHTTPHeaderField: "Accept")
-                do {
-                    let (data, response) = try await URLSession.shared.data(for: request)
-                    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                    if status == 200,
-                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       let rows = json["models"] as? [[String: Any]] {
-                        let models = parseCodexModels(rows)
-                        if !models.isEmpty { return .success((models: models, source: "ChatGPT Codex backend")) }
-                        liveError = "Codex backend returned no models"
-                    } else {
-                        liveError = "Codex backend HTTP \(status)"
-                    }
-                } catch {
-                    liveError = error.localizedDescription
-                }
+                return (status, [], "Codex backend HTTP \(status)")
+            } catch {
+                return (0, [], error.localizedDescription)
             }
         }
 
-        if let rows = cache?["models"] as? [[String: Any]] {
-            let models = parseCodexModels(rows)
-            if !models.isEmpty {
-                let fetchedAt = (cache?["fetched_at"] as? String).map { " fetched \($0.prefix(10))" } ?? ""
-                return .success((models: models, source: "Codex CLI cache\(fetchedAt)"))
+        if let session = await AIClient.resolveCodexOAuthSession(fallbackToken: fallbackToken), !session.accessToken.isEmpty {
+            var attempt = await requestCodexModels(accessToken: session.accessToken, accountId: session.accountId)
+            if attempt.status == 401,
+               let refreshed = await AIClient.resolveCodexOAuthSession(fallbackToken: fallbackToken, forceRefresh: true),
+               !refreshed.accessToken.isEmpty,
+               refreshed.accessToken != session.accessToken {
+                attempt = await requestCodexModels(accessToken: refreshed.accessToken, accountId: refreshed.accountId)
             }
+            if !attempt.models.isEmpty {
+                // Enrich with any additional slugs present in `~/.codex/models_cache.json`
+                var merged = attempt.models
+                var seen = Set(merged.map { $0.modelID.lowercased() })
+                for item in cachedModels where seen.insert(item.modelID.lowercased()).inserted {
+                    merged.append(item)
+                }
+                return .success((models: merged, source: "ChatGPT Codex backend"))
+            }
+            liveError = attempt.error ?? "Codex backend returned no models"
+        }
+
+        if !cachedModels.isEmpty {
+            let fetchedAt = (cache?["fetched_at"] as? String).map { " fetched \($0.prefix(10))" } ?? ""
+            return .success((models: cachedModels, source: "Codex CLI cache\(fetchedAt)"))
         }
         return .failure(SubscriptionModelListError(message: liveError))
     }
@@ -1765,8 +1862,8 @@ public class SubscriptionAuthManager: ObservableObject {
             lastDetectionMessage = "DeepSeek requires a platform.deepseek.com sk-... token (or connect TH-AI Passport for free DeepSeek V4 Flash)."
             return
         }
-        if provider == .glm && trimmedToken.hasPrefix("eyJhbGci") {
-            lastDetectionMessage = "GLM requires a BigModel / Z.AI Coding Plan token (<id>.<secret>), not a web login JWT."
+        if provider == .glm && trimmedToken.hasPrefix("eyJhbGci") && !Self.isValidGLMJWT(trimmedToken) {
+            lastDetectionMessage = "GLM token appears malformed. Provide a valid BigModel / Z.AI Coding Plan token (<id>.<secret> or signed JWT)."
             return
         }
         // STRICT SUBSCRIPTION ISOLATION:
@@ -1995,7 +2092,16 @@ public class SubscriptionAuthManager: ObservableObject {
             // Only Antigravity/Jetski gateway hosts Vertex Claude 5.5; standard Gemini CLI OAuth only hosts Gemini models.
             let shouldMountVertexClaude = (verified.kind == .jetski && !hasClaudeOAuthLogin)
             await MainActor.run {
-                self.saveAccount(provider: .gemini, emailOrUser: "\(verified.email) (\(labelSuffix))", sessionToken: oauthToken, source: sourceLabel)
+                let existingGemini = self.accounts[.gemini]
+                let existingGeminiConnected = self.isConnected(.gemini)
+                let existingIsDiskCLI: Bool = {
+                    guard let existing = existingGemini else { return true }
+                    let src = existing.source.lowercased()
+                    return src.contains("cli") || src.contains("google ai ultra oauth") || src.contains("jetski") || existing.sessionToken == oauthToken
+                }()
+                if !existingGeminiConnected || existingIsDiskCLI {
+                    self.saveAccount(provider: .gemini, emailOrUser: "\(verified.email) (\(labelSuffix))", sessionToken: oauthToken, source: sourceLabel)
+                }
                 if shouldMountVertexClaude {
                     self.saveAccount(provider: .claude, emailOrUser: "\(verified.email) (Claude 5.5 Ultra)", sessionToken: oauthToken, source: "Vertex Claude 5.5 OAuth")
                 }
@@ -2298,21 +2404,21 @@ public class SubscriptionAuthManager: ObservableObject {
                         
                         if let accessToken = pollJson["access_token"] as? String, !accessToken.isEmpty {
                             _ = try await self.getCopilotSessionToken(githubToken: accessToken)
-                            let account = SubscriptionAccount(
-                                provider: .copilot,
-                                emailOrUser: "GitHub Copilot Active",
-                                sessionToken: accessToken,
-                                isValid: true,
-                                source: "GitHub Device Auth"
-                            )
                             await MainActor.run {
-                                guard self.saveTokenToKeychain(provider: SubscriptionProviderType.copilot.rawValue, token: accessToken) else {
+                                self.saveAccount(
+                                    provider: .copilot,
+                                    emailOrUser: "GitHub Copilot Active",
+                                    sessionToken: accessToken,
+                                    source: "GitHub Device Auth"
+                                )
+                                guard let savedAccount = self.accounts[.copilot], savedAccount.sessionToken == accessToken else {
                                     onError("Could not save the Copilot credential to Keychain.")
                                     return
                                 }
-                                self.accounts[.copilot] = account
-                                self.persistAccounts()
-                                onSuccess(account)
+                                Task { @MainActor in
+                                    await self.fetchLiveModels(for: .copilot)
+                                }
+                                onSuccess(savedAccount)
                             }
                             return
                         }
@@ -2529,7 +2635,33 @@ public class SubscriptionAuthManager: ObservableObject {
         }
     }
 
+    private static func isAgyCLIInstalled() -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.local/bin/agy",
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy"
+        ]
+        return candidates.contains { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private static func isValidGLMJWT(_ token: String) -> Bool {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[0].isEmpty, !parts[1].isEmpty, !parts[2].isEmpty else { return false }
+        var payloadB64 = String(parts[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while payloadB64.count % 4 != 0 { payloadB64.append("=") }
+        guard let data = Data(base64Encoded: payloadB64),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              !json.isEmpty else {
+            return false
+        }
+        return true
+    }
+
     private func loadSavedAccounts() {
+        let agyInstalled = Self.isAgyCLIInstalled()
         let legacyByokMirrorSources: Set<String> = [
             "Direct / Env",
             "Anthropic Direct",
@@ -2550,9 +2682,9 @@ public class SubscriptionAuthManager: ObservableObject {
                     let tok = (loadTokenFromKeychain(provider: "pool_\(prov.rawValue)_\(acc.id)") ?? acc.sessionToken)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !Self.isCorruptedToken(tok), acc.isValid, !tok.isEmpty else { continue }
-                    if tok == "agy_cli_bridge:active" { continue }
+                    if tok == "agy_cli_bridge:active" && !agyInstalled { continue }
                     if prov == .deepseek && !tok.hasPrefix("sk-") { continue }
-                    if prov == .glm && tok.hasPrefix("eyJhbGci") { continue }
+                    if prov == .glm && tok.hasPrefix("eyJhbGci") && !Self.isValidGLMJWT(tok) { continue }
                     var updated = acc
                     updated.sessionToken = tok
                     hydratedList.append(updated)
@@ -2591,7 +2723,7 @@ public class SubscriptionAuthManager: ObservableObject {
                     guard saveTokenToKeychain(provider: prov.rawValue, token: loadedToken) else { continue }
                 }
                 let tok = loadedToken.trimmingCharacters(in: .whitespacesAndNewlines)
-                if Self.isCorruptedToken(tok) || tok == "agy_cli_bridge:active" || (prov == .deepseek && !tok.hasPrefix("sk-")) || (prov == .glm && tok.hasPrefix("eyJhbGci")) {
+                if Self.isCorruptedToken(tok) || (tok == "agy_cli_bridge:active" && !agyInstalled) || (prov == .deepseek && !tok.hasPrefix("sk-")) || (prov == .glm && tok.hasPrefix("eyJhbGci") && !Self.isValidGLMJWT(tok)) {
                     deleteTokenFromKeychain(provider: prov.rawValue)
                     continue
                 }

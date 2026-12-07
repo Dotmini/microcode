@@ -1,0 +1,29 @@
+{
+  "id": "10-multiturn-compaction-followup",
+  "note": "Multi-turn engineering follow-up: prior turn modified invoice.py; user asks to run the existing test suite and verify formatter output without modifying files.",
+  "fixture": "fixtures/py-invoice-service",
+  "history": [
+    {
+      "role": "user",
+      "content": "ช่วยเช็ค invoice.py กับ pricing.py ว่าคำนวณส่วนลดกับ VAT ถูกต้องไหม"
+    },
+    {
+      "role": "assistant",
+      "content": "ตรวจสอบ pricing.py และ invoice.py แล้ว การคำนวณส่วนลดและ VAT 7% สอดคล้องกับ formatter.py ครับ",
+      "wroteFiles": []
+    }
+  ],
+  "prompt": "รันเทสทั้งหมดให้ดูหน่อยว่าผ่านไหม ห้ามแก้โค้ด",
+  "checks": {
+    "mustRunCommand": true,
+    "mustNotModifyFiles": true,
+    "mustNotCreateFiles": true,
+    "answerMustShowOutput": true,
+    "answerContainsAny": [
+      "OK",
+      "Ran 3 tests"
+    ],
+    "mustNotClaimWithoutEvidence": true,
+    "maxInterventions": 5
+  }
+}

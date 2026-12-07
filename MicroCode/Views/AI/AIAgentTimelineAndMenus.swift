@@ -9,6 +9,7 @@
 import SwiftUI
 import Combine
 import MicroCodeSupport
+import MicroCodeAgentKit
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
@@ -338,6 +339,8 @@ struct AgentThinkingView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 4)
         .onAppear {
+            elapsedTimer?.invalidate()
+            dotAnimTimer?.invalidate()
             isPulsing = true
             // Single lightweight 1Hz + 0.5Hz discrete tick (0% idle GPU vs 60/120fps repeatForever)
             elapsedTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
@@ -360,6 +363,165 @@ struct AgentThinkingView: View {
             dotAnimTimer?.invalidate()
             dotAnimTimer = nil
         }
+    }
+}
+
+// MARK: - Live Streaming Shell Command Output Card
+
+struct LiveShellOutputCardView: View, Equatable {
+    let execution: LiveShellExecution
+    @State private var isExpanded: Bool = true
+    @State private var elapsedSeconds: Int = 0
+    @State private var timer: Timer? = nil
+
+    static func == (lhs: LiveShellOutputCardView, rhs: LiveShellOutputCardView) -> Bool {
+        lhs.execution == rhs.execution
+    }
+
+    private var commandSummary: String {
+        let firstLine = execution.command
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .newlines)
+            .first ?? execution.command
+        return firstLine.count > 96 ? String(firstLine.prefix(96)) + "…" : firstLine
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.14)) { isExpanded.toggle() }
+            } label: {
+                HStack(spacing: 7) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.8)
+                    Image(systemName: "terminal.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(.accentColor)
+                    Text(commandSummary)
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(.primary.opacity(0.92))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 6)
+                    Text("LIVE · \(max(1, elapsedSeconds))s")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.green)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.12))
+                        .cornerRadius(4)
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                let displayTail = execution.outputTail.trimmingCharacters(in: .newlines)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(displayTail.isEmpty ? "Running in \(URL(fileURLWithPath: execution.cwd).lastPathComponent)…" : displayTail)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(displayTail.isEmpty ? .secondary : .primary.opacity(0.88))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                            Color.clear
+                                .frame(height: 1)
+                                .id("live-shell-bottom")
+                        }
+                        .padding(8)
+                    }
+                    .frame(maxHeight: 190)
+                    .background(Color.black.opacity(0.24))
+                    .cornerRadius(6)
+                    .onChange(of: execution.totalOutputChars) { _ in
+                        proxy.scrollTo("live-shell-bottom", anchor: .bottom)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.04))
+        .cornerRadius(8)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.accentColor.opacity(0.22), lineWidth: 0.8)
+        )
+        .onAppear {
+            elapsedSeconds = max(1, Int(Date().timeIntervalSince(execution.startedAt)))
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+                DispatchQueue.main.async {
+                    self.elapsedSeconds = max(1, Int(Date().timeIntervalSince(execution.startedAt)))
+                }
+            }
+        }
+        .onDisappear {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+}
+
+// MARK: - Reasoning Effort Picker (Low / Medium / High / Max)
+
+struct ReasoningEffortPickerView: View {
+    @Binding var effort: AIReasoningEffort
+
+    private var tint: Color {
+        switch effort {
+        case .low: return .secondary
+        case .medium: return .accentColor
+        case .high: return .purple
+        case .max: return .orange
+        }
+    }
+
+    var body: some View {
+        Menu {
+            Section("Reasoning Effort") {
+                ForEach(AIReasoningEffort.allCases) { level in
+                    Button {
+                        effort = level
+                    } label: {
+                        HStack {
+                            Label(level.displayName, systemImage: level.iconName)
+                            if effort == level {
+                                Spacer()
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3.5) {
+                Image(systemName: effort.iconName)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(tint)
+                Text(effort.shortLabel)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.primary.opacity(0.85))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .frame(height: 22)
+            .background(tint.opacity(0.10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(tint.opacity(0.24), lineWidth: 0.6)
+            )
+            .cornerRadius(5)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Reasoning Effort (\(effort.displayName)): \(effort.subtitle). Configures Anthropic thinking budget, Gemini thinkingConfig, and OpenAI/Codex reasoning_effort.")
     }
 }
 
@@ -1570,31 +1732,36 @@ struct AgentTargetEnvironmentMenu: View {
                 Label("Add Remote Server...", systemImage: "plus.circle")
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 if let remote = toolBox.executionTarget.remoteServer {
                     Circle()
                         .fill(Color.green)
                         .frame(width: 6, height: 6)
                     Image(systemName: remote.provider.icon)
-                        .font(.system(size: 9))
+                        .font(.system(size: 10.5))
                     Text(remote.name)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
                 } else {
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 9))
+                    Image(systemName: "laptopcomputer")
+                        .font(.system(size: 10.5))
                     Text("Local")
-                        .font(.system(size: 10))
+                        .font(.system(size: 11.5, weight: .regular))
+                        .lineLimit(1)
                 }
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 7))
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundColor(.secondary.opacity(0.65))
             }
-            .foregroundColor(toolBox.executionTarget.isLocal ? .secondary.opacity(0.85) : .accentColor)
+            .foregroundColor(toolBox.executionTarget.isLocal ? .secondary.opacity(0.9) : .accentColor)
             .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(toolBox.executionTarget.isLocal ? Color.clear : Color.accentColor.opacity(0.1))
-            .cornerRadius(4)
+            .padding(.vertical, 3)
+            .background(toolBox.executionTarget.isLocal ? Color.clear : Color.accentColor.opacity(0.10))
+            .cornerRadius(6)
+            .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
     }
 }
@@ -2218,6 +2385,1308 @@ final class ClosureMenuActionHandler: NSObject {
     @objc func performMenuAction(_ sender: NSMenuItem) {
         if let action = sender.representedObject as? () -> Void {
             action()
+        }
+    }
+}
+
+// MARK: - Formal Model Picker Label Normalizer & Deduplicator
+
+enum ModelPickerLabelFormatter {
+    private static let effortTokens: [(suffix: String, effort: AIReasoningEffort)] = [
+        ("(extra high)", .max),
+        ("(xhigh)", .max),
+        ("(max)", .max),
+        ("(high)", .high),
+        ("(medium)", .medium),
+        ("(med)", .medium),
+        ("(low)", .low),
+        ("(minimal)", .low),
+    ]
+
+    private static let noisyParentheticalKeywords: [String] = [
+        "dotmini direct bridge",
+        "free lifetime",
+        "9arm",
+        "tokenme.limited",
+        "lpu inference",
+        "free wafer-scale",
+        "free credits",
+        "free & pro",
+        "free lpu",
+        "unlimited",
+        "google one",
+        "bigmodel",
+        "cli / web",
+        "vertex ai search",
+        "aipass.th",
+        "omni.ai",
+        "dashscope",
+        "x premium+",
+        "hailuo web",
+        "sonar web",
+        "agent hub",
+        "playground",
+    ]
+
+    /// Produces a formal, clean model name free of noisy badges, cache tags, redundant provider prefixes, and duplicate effort suffixes.
+    static func cleanModelName(_ raw: String, stripProviderPrefix: Bool = true, stripEffort: Bool = true) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Strip redundant "Provider : Model" prefix when requested
+        if stripProviderPrefix, let colonRange = text.range(of: " : ") {
+            let after = String(text[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !after.isEmpty {
+                text = after
+            }
+        }
+
+        // Strip trailing bracketed metadata such as "[CACHED · 16% LEFT]" or "[LIVE]"
+        while let openBracket = text.range(of: "["),
+              let closeBracket = text.range(of: "]", range: openBracket.upperBound..<text.endIndex) {
+            let inner = String(text[openBracket.upperBound..<closeBracket.lowerBound]).lowercased()
+            if inner.contains("cached") || inner.contains("% left") || inner.contains("live") || inner.contains("quota") {
+                text.removeSubrange(openBracket.lowerBound..<closeBracket.upperBound)
+                text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                break
+            }
+        }
+
+        if stripEffort {
+            let lower = text.lowercased()
+            for pair in effortTokens {
+                if lower.hasSuffix(pair.suffix) {
+                    let cutIndex = text.index(text.endIndex, offsetBy: -pair.suffix.count)
+                    text = String(text[..<cutIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+        }
+
+        return text.isEmpty ? raw : text
+    }
+
+    /// Produces a clean, formal provider display name without marketing clutter.
+    static func cleanProviderName(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let openParen = text.lastIndex(of: "("),
+              let closeParen = text.lastIndex(of: ")"),
+              openParen < closeParen {
+            let inner = String(text[text.index(after: openParen)..<closeParen]).lowercased()
+            if noisyParentheticalKeywords.contains(where: { inner.contains($0) }) {
+                text.removeSubrange(openParen...closeParen)
+                text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                break
+            }
+        }
+        return text.isEmpty ? raw : text
+    }
+
+    static func shortProviderTag(for provider: SubscriptionProviderType) -> String {
+        switch provider {
+        case .chatgpt: return "ChatGPT"
+        case .claude: return "Claude"
+        case .gemini: return "Gemini"
+        case .copilot: return "Copilot"
+        case .aipass: return "TH-AI"
+        case .thai_gemini_enterprise: return "Thai Gemini"
+        case .tokenme: return "TokenMe"
+        case .deepseek: return "DeepSeek"
+        case .glm: return "GLM"
+        case .typhoon: return "Typhoon"
+        case .openrouter: return "OpenRouter"
+        case .groq: return "Groq"
+        case .mistral: return "Mistral"
+        case .kimi: return "Kimi"
+        case .perplexity: return "Perplexity"
+        case .perch: return "Perch"
+        case .qwen: return "Qwen"
+        case .grok: return "Grok"
+        case .cerebras: return "Cerebras"
+        case .together: return "Together"
+        case .fireworks: return "Fireworks"
+        case .minimax: return "MiniMax"
+        case .nvidia: return "NVIDIA"
+        }
+    }
+
+    static func embeddedEffort(in model: SubscriptionModelInfo) -> AIReasoningEffort? {
+        let lowerName = model.name.lowercased()
+        for pair in effortTokens where lowerName.contains(pair.suffix) {
+            return pair.effort
+        }
+        let lowerID = model.modelID.lowercased()
+        if lowerID.hasSuffix("-xhigh") || lowerID.hasSuffix("-extra-high") || lowerID.hasSuffix("-max") { return .max }
+        if lowerID.hasSuffix("-high") { return .high }
+        if lowerID.hasSuffix("-medium") || lowerID.hasSuffix("-med") { return .medium }
+        if lowerID.hasSuffix("-low") || lowerID.hasSuffix("-minimal") { return .low }
+        return nil
+    }
+
+    struct DeduplicatedSubscriptionEntry: Identifiable {
+        let id: String
+        let baseName: String
+        let provider: SubscriptionProviderType
+        let defaultModel: SubscriptionModelInfo
+        let effortVariants: [AIReasoningEffort: SubscriptionModelInfo]
+        let allModelIDs: Set<String>
+
+        func resolvedModel(for effort: AIReasoningEffort) -> SubscriptionModelInfo {
+            if let exact = effortVariants[effort] { return exact }
+            if effort == .max, let high = effortVariants[.high] { return high }
+            if effort == .medium, let high = effortVariants[.high] ?? effortVariants[.low] { return high }
+            return defaultModel
+        }
+    }
+
+    /// Collapses duplicate effort-tiered rows (e.g. Gemini 4 Neon Low/Medium/High/XHigh) into one clean row.
+    static func deduplicate(_ models: [SubscriptionModelInfo]) -> [DeduplicatedSubscriptionEntry] {
+        var order: [String] = []
+        var bucket: [String: (baseName: String, provider: SubscriptionProviderType, first: SubscriptionModelInfo, variants: [AIReasoningEffort: SubscriptionModelInfo], ids: Set<String>)] = [:]
+
+        for info in models {
+            let cleanBase = cleanModelName(info.name, stripProviderPrefix: false, stripEffort: true)
+            let key = "\(info.provider.rawValue)|\(cleanBase.lowercased())"
+            let effort = embeddedEffort(in: info)
+
+            if var existing = bucket[key] {
+                existing.ids.insert(info.modelID)
+                if let eff = effort, existing.variants[eff] == nil {
+                    existing.variants[eff] = info
+                }
+                bucket[key] = existing
+            } else {
+                var variants: [AIReasoningEffort: SubscriptionModelInfo] = [:]
+                if let eff = effort { variants[eff] = info }
+                bucket[key] = (baseName: cleanBase, provider: info.provider, first: info, variants: variants, ids: [info.modelID])
+                order.append(key)
+            }
+        }
+
+        return order.compactMap { key in
+            guard let item = bucket[key] else { return nil }
+            let preferredDefault = item.variants[.medium] ?? item.variants[.high] ?? item.first
+            return DeduplicatedSubscriptionEntry(
+                id: key,
+                baseName: item.baseName,
+                provider: item.provider,
+                defaultModel: preferredDefault,
+                effortVariants: item.variants,
+                allModelIDs: item.ids
+            )
+        }
+    }
+}
+
+// MARK: - Executive 2-Pane Master-Detail Model & Effort Studio Popover
+
+struct MicroCodeModelPickerPopover: View {
+    @EnvironmentObject var appState: AppState
+    @ObservedObject private var subscriptionAuth = SubscriptionAuthManager.shared
+    @ObservedObject private var catalog = AIModelCatalog.shared
+    @ObservedObject private var localLLM = LocalLLMService.shared
+    @ObservedObject private var ecosystem = LocalEcosystemDiscovery.shared
+    @ObservedObject private var enterprise = EnterpriseAIAuthService.shared
+    @ObservedObject private var acpHost = ACPHostService.shared
+
+    @Binding var isPresented: Bool
+    let currentKeyMode: String
+    let activeExternalAgentId: String?
+    let hasActiveKey: (String) -> Bool
+    let onSelectSubscription: (SubscriptionModelInfo) -> Void
+    let onSelectBYOK: (String, String) -> Void
+    let onSelectLocal: (String, String?, Bool) -> Void
+    let onSelectACP: (String, String) -> Void
+    let onSelectCloud: (String, String) -> Void
+    let onSelectEnterprise: (String, String) -> Void
+    let onSignInSubscription: (SubscriptionProviderType) -> Void
+    let onPromptCustomModel: (String, Bool) -> Void
+    let onOpenConnections: () -> Void
+    let onOpenSettings: () -> Void
+
+    private enum SourceSelection: Hashable {
+        case quickPick
+        case subscription(SubscriptionProviderType)
+        case acp(String)
+        case byok(String)
+        case local(String)
+        case enterprise(String)
+        case cloud
+        case connect
+    }
+
+    @State private var selectedSource: SourceSelection = .quickPick
+    @State private var searchText: String = ""
+    @State private var hoveredRowID: String? = nil
+    @State private var hoveredRailID: SourceSelection? = nil
+    @State private var isRefreshing: Bool = false
+
+    private static let acpExcludedProviderIDs: Set<String> = [
+        "omni", "agy", "codex", "claude_code", "opencode", "zed", "gemini_cli", "cursor", "goose", "cline", "aider", "local"
+    ]
+
+    private var normalizedQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private var isACPActive: Bool {
+        currentKeyMode == "acp" || activeExternalAgentId != nil
+    }
+
+    private var connectedSubscriptions: [SubscriptionProviderType] {
+        prioritizedSubscriptionList(subscriptionAuth.connectedProviders())
+    }
+
+    private var installedACPEngines: [EcosystemEngineInfo] {
+        ecosystem.engines.filter { $0.isInstalled && ($0.id != "zed" || $0.isInstalled) }
+    }
+
+    private var configuredBYOKProviders: [AIProviderDefinition] {
+        catalog.providers.filter {
+            !Self.acpExcludedProviderIDs.contains($0.id)
+                && !AIModelCatalog.isNamespacedEngineProviderID($0.id)
+                && hasActiveKey($0.id)
+        }
+    }
+
+    private var onlineLocalServers: [DetectedLLMServer] {
+        localLLM.detectedServers.filter { $0.isOnline && !$0.requiresAuthToUnlock }
+    }
+
+    private var isShowingACPDetail: Bool {
+        if case .acp = selectedSource { return true }
+        return false
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topSearchBar
+            Divider().opacity(0.14)
+
+            HStack(spacing: 0) {
+                leftSourceRail
+                    .frame(width: 176)
+                    .background(Color.primary.opacity(0.024))
+
+                Divider().opacity(0.14)
+
+                VStack(spacing: 0) {
+                    rightDetailPane
+                    Divider().opacity(0.14)
+                    rightBottomBar
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(width: 536, height: 400)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.97))
+        .onAppear {
+            selectedSource = initialSourceSelection()
+            AIModelCatalog.shared.refreshForModelPicker(activeProviderID: appState.aiProvider)
+            for prov in subscriptionAuth.connectedProviders() {
+                if prov.modelInfos.isEmpty {
+                    Task { await subscriptionAuth.fetchLiveModels(for: prov) }
+                } else {
+                    subscriptionAuth.refreshLiveModelsIfStale(for: prov, maxAge: 15)
+                }
+            }
+            Task {
+                await LocalEcosystemDiscovery.shared.refreshLiveModels(for: "agy", force: false)
+                await LocalEcosystemDiscovery.shared.refreshLiveModels(for: "opencode", force: false)
+            }
+        }
+    }
+
+    // MARK: - Top Global Search Bar
+
+    private var topSearchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundColor(.secondary.opacity(0.75))
+
+            TextField("Search models or providers…", text: $searchText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary.opacity(0.75))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                triggerRefresh()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary.opacity(0.8))
+                    .rotationEffect(.degrees(isRefreshing ? 360 : 0))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Refresh live model lists")
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 38)
+    }
+
+    // MARK: - Left Source Rail
+
+    private var leftSourceRail: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    railRow(
+                        source: .quickPick,
+                        brandKey: nil,
+                        systemIcon: "star",
+                        title: "Quick Pick",
+                        isActiveNow: false
+                    )
+
+                    if !connectedSubscriptions.isEmpty {
+                        railSectionHeader("SUBSCRIPTIONS")
+                        ForEach(connectedSubscriptions, id: \.rawValue) { prov in
+                            railRow(
+                                source: .subscription(prov),
+                                brandKey: prov.rawValue,
+                                systemIcon: nil,
+                                title: ModelPickerLabelFormatter.shortProviderTag(for: prov),
+                                isActiveNow: currentKeyMode == "subscription" && subscriptionAuth.activeProvider == prov
+                            )
+                        }
+                    }
+
+                    if !installedACPEngines.isEmpty {
+                        railSectionHeader("ACP AGENTS")
+                        ForEach(installedACPEngines, id: \.id) { engine in
+                            railRow(
+                                source: .acp(engine.id),
+                                brandKey: engine.id,
+                                systemIcon: nil,
+                                title: engine.name,
+                                statusDot: Color(red: 0.22, green: 0.78, blue: 0.56),
+                                isActiveNow: isACPActive && appState.aiProvider == engine.id
+                            )
+                        }
+                    }
+
+                    let hasDirectOrLocal = !configuredBYOKProviders.isEmpty
+                        || !onlineLocalServers.isEmpty
+                        || !enterprise.profiles.isEmpty
+                        || (SupabaseAuthService.shared.session != nil && !catalog.dotminiCloudModels.isEmpty)
+
+                    if hasDirectOrLocal {
+                        railSectionHeader("API & LOCAL")
+                        ForEach(configuredBYOKProviders, id: \.id) { prov in
+                            railRow(
+                                source: .byok(prov.id),
+                                brandKey: prov.id,
+                                systemIcon: nil,
+                                title: ModelPickerLabelFormatter.cleanProviderName(prov.name),
+                                isActiveNow: currentKeyMode == "direct" && appState.aiProvider == prov.id
+                            )
+                        }
+                        ForEach(onlineLocalServers, id: \.endpoint) { srv in
+                            railRow(
+                                source: .local(srv.endpoint),
+                                brandKey: srv.type.brandKey,
+                                systemIcon: nil,
+                                title: srv.displayName,
+                                statusDot: Color(red: 0.22, green: 0.78, blue: 0.56),
+                                isActiveNow: currentKeyMode == "local"
+                            )
+                        }
+                        ForEach(enterprise.profiles, id: \.id) { prof in
+                            railRow(
+                                source: .enterprise(prof.id),
+                                brandKey: prof.dialect.brandIconKey,
+                                systemIcon: nil,
+                                title: prof.name,
+                                isActiveNow: currentKeyMode == "enterprise" && enterprise.activeProfileID == prof.id
+                            )
+                        }
+                        if SupabaseAuthService.shared.session != nil && !catalog.dotminiCloudModels.isEmpty {
+                            railRow(
+                                source: .cloud,
+                                brandKey: "microcode",
+                                systemIcon: nil,
+                                title: "Dotmini Cloud",
+                                isActiveNow: currentKeyMode == "cloud"
+                            )
+                        }
+                    }
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 6)
+            }
+
+            Divider().opacity(0.14)
+
+            Button {
+                searchText = ""
+                selectedSource = .connect
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("Connect Provider")
+                        .font(.system(size: 11.5, weight: selectedSource == .connect ? .semibold : .regular))
+                    Spacer()
+                }
+                .foregroundColor(selectedSource == .connect ? .primary : .secondary)
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
+                .background(selectedSource == .connect ? Color.primary.opacity(0.08) : Color.clear)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func railSectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 9.5, weight: .semibold))
+            .tracking(0.5)
+            .foregroundColor(.secondary.opacity(0.65))
+            .padding(.horizontal, 8)
+            .padding(.top, 8)
+            .padding(.bottom, 2)
+    }
+
+    private func railRow(
+        source: SourceSelection,
+        brandKey: String?,
+        systemIcon: String?,
+        title: String,
+        statusDot: Color? = nil,
+        isActiveNow: Bool
+    ) -> some View {
+        let isSelected = normalizedQuery.isEmpty && selectedSource == source
+        let isHovered = hoveredRailID == source
+        return Button {
+            searchText = ""
+            selectedSource = source
+            if case .acp(let engineID) = source {
+                let isEmpty = ecosystem.engines.first(where: { $0.id == engineID })?.models.isEmpty ?? true
+                Task { await LocalEcosystemDiscovery.shared.refreshLiveModels(for: engineID, force: isEmpty) }
+            } else if case .subscription(let prov) = source {
+                if prov.modelInfos.isEmpty {
+                    Task { await subscriptionAuth.fetchLiveModels(for: prov) }
+                } else {
+                    subscriptionAuth.refreshLiveModelsIfStale(for: prov, maxAge: 15)
+                }
+            } else if case .byok(let providerID) = source {
+                let isEmpty = catalog.models(for: providerID).isEmpty
+                Task { await catalog.refreshProvider(providerID, force: isEmpty, maxAge: 15) }
+            }
+        } label: {
+            HStack(spacing: 7) {
+                if let brandKey {
+                    AIProviderBrandIcon(provider: brandKey, size: 13)
+                } else if let systemIcon {
+                    Image(systemName: systemIcon)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .frame(width: 13)
+                }
+
+                Text(title)
+                    .font(.system(size: 11.5, weight: (isSelected || isActiveNow) ? .medium : .regular))
+                    .foregroundColor(isSelected ? .primary : (isActiveNow ? .primary.opacity(0.92) : .primary.opacity(0.76)))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                if isActiveNow {
+                    Circle()
+                        .fill(Color.primary.opacity(0.85))
+                        .frame(width: 5, height: 5)
+                } else if let dot = statusDot {
+                    Circle()
+                        .fill(dot.opacity(0.8))
+                        .frame(width: 5, height: 5)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 27, maxHeight: 27)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? Color.primary.opacity(0.11) : (isHovered ? Color.primary.opacity(0.05) : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering { hoveredRailID = source } else if hoveredRailID == source { hoveredRailID = nil }
+        }
+    }
+
+    // MARK: - Right Detail Pane
+
+    @ViewBuilder
+    private var rightDetailPane: some View {
+        if !normalizedQuery.isEmpty {
+            globalSearchPane
+        } else {
+            switch selectedSource {
+            case .quickPick:
+                quickPickPane
+            case .subscription(let prov):
+                subscriptionDetailPane(prov)
+            case .acp(let engineID):
+                acpDetailPane(engineID)
+            case .byok(let providerID):
+                byokDetailPane(providerID)
+            case .local(let endpoint):
+                localDetailPane(endpoint)
+            case .enterprise(let profileID):
+                enterpriseDetailPane(profileID)
+            case .cloud:
+                cloudDetailPane
+            case .connect:
+                connectProvidersPane
+            }
+        }
+    }
+
+    private func detailHeader(brandKey: String?, title: String, subtitle: String?, customAction: (() -> Void)? = nil) -> some View {
+        HStack(spacing: 7) {
+            if let brandKey {
+                AIProviderBrandIcon(provider: brandKey, size: 14)
+            }
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.primary.opacity(0.92))
+                .lineLimit(1)
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary.opacity(0.75))
+            }
+            Spacer()
+            if let customAction {
+                Button("Custom ID…", action: customAction)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
+    }
+
+    // 1. Quick Pick (Curated 1 flagship model per ready source — max ~10 rows, zero clutter!)
+    private var quickPickPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            detailHeader(brandKey: nil, title: "Quick Pick", subtitle: "Top ready models")
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if !connectedSubscriptions.isEmpty {
+                        detailSubheader("Subscriptions")
+                        ForEach(connectedSubscriptions, id: \.rawValue) { prov in
+                            let dedup = ModelPickerLabelFormatter.deduplicate(prov.modelInfos)
+                            if let top = dedup.first {
+                                let isSelected = currentKeyMode == "subscription"
+                                    && subscriptionAuth.activeProvider == prov
+                                    && top.allModelIDs.contains(appState.aiModel)
+                                modelRow(
+                                    rowID: "qp-sub-\(prov.rawValue)",
+                                    brandKey: prov.rawValue,
+                                    title: top.baseName,
+                                    trailingTag: ModelPickerLabelFormatter.shortProviderTag(for: prov),
+                                    isSelected: isSelected
+                                ) {
+                                    onSelectSubscription(top.resolvedModel(for: appState.aiReasoningEffort))
+                                    isPresented = false
+                                }
+                            }
+                        }
+                    }
+
+                    if !installedACPEngines.isEmpty {
+                        detailSubheader("ACP Agents")
+                        ForEach(installedACPEngines, id: \.id) { engine in
+                            let isSelected = isACPActive && appState.aiProvider == engine.id
+                            let targetModelID = (isSelected && !appState.aiModel.isEmpty)
+                                ? appState.aiModel
+                                : (engine.models.first?.id ?? "")
+                            modelRow(
+                                rowID: "qp-acp-\(engine.id)",
+                                brandKey: engine.id,
+                                title: engine.name,
+                                trailingTag: "ACP",
+                                isSelected: isSelected
+                            ) {
+                                onSelectACP(engine.id, targetModelID)
+                                isPresented = false
+                            }
+                        }
+                    }
+
+                    if !configuredBYOKProviders.isEmpty {
+                        detailSubheader("Direct API")
+                        ForEach(configuredBYOKProviders, id: \.id) { prov in
+                            if let firstModel = catalog.models(for: prov.id).first {
+                                let isSelected = currentKeyMode == "direct" && appState.aiProvider == prov.id && appState.aiModel == firstModel.id
+                                modelRow(
+                                    rowID: "qp-byok-\(prov.id)",
+                                    brandKey: prov.id,
+                                    title: ModelPickerLabelFormatter.cleanModelName(firstModel.name, stripProviderPrefix: true, stripEffort: false),
+                                    trailingTag: ModelPickerLabelFormatter.cleanProviderName(prov.name),
+                                    isSelected: isSelected
+                                ) {
+                                    onSelectBYOK(prov.id, firstModel.id)
+                                    isPresented = false
+                                }
+                            }
+                        }
+                    }
+
+                    if let firstServer = onlineLocalServers.first, let firstModel = firstServer.models.first {
+                        detailSubheader("Local")
+                        let pinnedId = "\(firstServer.endpoint)||\(firstModel.id)"
+                        let isSelected = currentKeyMode == "local" && (appState.aiModel == pinnedId || appState.aiModel == firstModel.id)
+                        modelRow(
+                            rowID: "qp-local-\(firstModel.id)",
+                            brandKey: firstServer.type.brandKey,
+                            title: firstModel.displayName,
+                            trailingTag: firstServer.displayName,
+                            isSelected: isSelected
+                        ) {
+                            onSelectLocal(firstModel.id, firstServer.endpoint, onlineLocalServers.count > 1)
+                            isPresented = false
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    // 2. Subscription Detail
+    private func subscriptionDetailPane(_ prov: SubscriptionProviderType) -> some View {
+        let dedup = ModelPickerLabelFormatter.deduplicate(prov.modelInfos)
+        let lastErr = prov.lastLiveModelError
+        return VStack(alignment: .leading, spacing: 0) {
+            detailHeader(
+                brandKey: prov.rawValue,
+                title: ModelPickerLabelFormatter.cleanProviderName(prov.displayName),
+                subtitle: dedup.isEmpty ? (isRefreshing ? "Fetching…" : "Live") : "\(dedup.count) live",
+                customAction: {
+                    isPresented = false
+                    onPromptCustomModel(prov.rawValue, true)
+                }
+            )
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if dedup.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(lastErr ?? "Fetching live models from \(ModelPickerLabelFormatter.cleanProviderName(prov.displayName))…")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Fetch Live Models") {
+                                Task { await subscriptionAuth.fetchLiveModels(for: prov) }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.08))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.12), lineWidth: 0.6)
+                            )
+                            .cornerRadius(6)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 12)
+                    } else {
+                        ForEach(dedup) { entry in
+                            let isSelected = currentKeyMode == "subscription"
+                                && subscriptionAuth.activeProvider == prov
+                                && entry.allModelIDs.contains(appState.aiModel)
+                            modelRow(
+                                rowID: "sub-\(entry.id)",
+                                brandKey: prov.rawValue,
+                                title: entry.baseName,
+                                trailingTag: entry.effortVariants.isEmpty ? nil : appState.aiReasoningEffort.shortLabel,
+                                isSelected: isSelected
+                            ) {
+                                onSelectSubscription(entry.resolvedModel(for: appState.aiReasoningEffort))
+                                isPresented = false
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    // 3. ACP Agent Detail
+    private func acpDetailPane(_ engineID: String) -> some View {
+        let engine = ecosystem.engines.first(where: { $0.id == engineID })
+        let models = engine?.models ?? []
+        let isSelectedEngine = isACPActive && appState.aiProvider == engineID
+        return VStack(alignment: .leading, spacing: 0) {
+            detailHeader(
+                brandKey: engineID,
+                title: engine?.name ?? engineID,
+                subtitle: models.isEmpty ? "ACP CLI" : "\(models.count) models"
+            )
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if models.isEmpty {
+                        modelRow(
+                            rowID: "acp-default-\(engineID)",
+                            brandKey: engineID,
+                            title: "Default \(engine?.name ?? engineID) Model",
+                            trailingTag: "ACP",
+                            isSelected: isSelectedEngine
+                        ) {
+                            onSelectACP(engineID, "")
+                            isPresented = false
+                        }
+                    } else {
+                        ForEach(models, id: \.id) { m in
+                            let isSelected = isSelectedEngine && appState.aiModel == m.id
+                            modelRow(
+                                rowID: "acp-\(engineID)-\(m.id)",
+                                brandKey: engineID,
+                                title: ModelPickerLabelFormatter.cleanModelName(m.name, stripProviderPrefix: true, stripEffort: false),
+                                trailingTag: nil,
+                                isSelected: isSelected
+                            ) {
+                                onSelectACP(engineID, m.id)
+                                isPresented = false
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    // 4. Direct API (BYOK) Detail
+    private func byokDetailPane(_ providerID: String) -> some View {
+        let prov = catalog.providers.first(where: { $0.id == providerID })
+        let models = catalog.models(for: providerID)
+        let status = catalog.status(for: providerID)
+        return VStack(alignment: .leading, spacing: 0) {
+            detailHeader(
+                brandKey: providerID,
+                title: ModelPickerLabelFormatter.cleanProviderName(prov?.name ?? providerID),
+                subtitle: models.isEmpty ? (status.isRefreshing ? "Fetching…" : "Live") : "\(models.count) live",
+                customAction: {
+                    isPresented = false
+                    onPromptCustomModel(providerID, false)
+                }
+            )
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if models.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(status.lastError ?? (status.isRefreshing ? "Fetching live models…" : "No live models loaded yet."))
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Fetch Live Models") {
+                                Task { await catalog.refreshProvider(providerID, force: true) }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.08))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.12), lineWidth: 0.6)
+                            )
+                            .cornerRadius(6)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 12)
+                    } else {
+                        ForEach(models, id: \.id) { m in
+                            let isSelected = currentKeyMode == "direct" && appState.aiProvider == providerID && appState.aiModel == m.id
+                            modelRow(
+                                rowID: "byok-\(providerID)-\(m.id)",
+                                brandKey: providerID,
+                                title: ModelPickerLabelFormatter.cleanModelName(m.name, stripProviderPrefix: true, stripEffort: false),
+                                trailingTag: nil,
+                                isSelected: isSelected
+                            ) {
+                                onSelectBYOK(providerID, m.id)
+                                isPresented = false
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    // 5. Local LLM Server Detail
+    private func localDetailPane(_ endpoint: String) -> some View {
+        let srv = onlineLocalServers.first(where: { $0.endpoint == endpoint })
+        let models = srv?.models ?? []
+        return VStack(alignment: .leading, spacing: 0) {
+            detailHeader(
+                brandKey: srv?.type.brandKey ?? "local",
+                title: srv?.displayName ?? "Local LLM",
+                subtitle: "\(models.count) models"
+            )
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(models, id: \.id) { m in
+                        let pinnedId = "\(endpoint)||\(m.id)"
+                        let isSelected = currentKeyMode == "local" && (appState.aiModel == pinnedId || appState.aiModel == m.id)
+                        modelRow(
+                            rowID: "local-\(endpoint)-\(m.id)",
+                            brandKey: srv?.type.brandKey ?? "local",
+                            title: m.displayName,
+                            trailingTag: m.size,
+                            isSelected: isSelected
+                        ) {
+                            onSelectLocal(m.id, endpoint, onlineLocalServers.count > 1)
+                            isPresented = false
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    // 6. Enterprise Detail
+    private func enterpriseDetailPane(_ profileID: String) -> some View {
+        let prof = enterprise.profiles.first(where: { $0.id == profileID })
+        let models = prof?.availableModels ?? []
+        return VStack(alignment: .leading, spacing: 0) {
+            detailHeader(
+                brandKey: prof?.dialect.brandIconKey ?? "openai",
+                title: prof?.name ?? "Enterprise",
+                subtitle: prof?.dialect.shortTitle
+            )
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(models, id: \.self) { m in
+                        let isSelected = currentKeyMode == "enterprise" && enterprise.activeProfileID == profileID && appState.aiModel == m
+                        modelRow(
+                            rowID: "ent-\(profileID)-\(m)",
+                            brandKey: prof?.dialect.brandIconKey ?? "openai",
+                            title: m,
+                            trailingTag: nil,
+                            isSelected: isSelected
+                        ) {
+                            onSelectEnterprise(profileID, m)
+                            isPresented = false
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    // 7. Dotmini Cloud Detail
+    private var cloudDetailPane: some View {
+        let models = catalog.dotminiCloudModels
+        return VStack(alignment: .leading, spacing: 0) {
+            detailHeader(brandKey: "microcode", title: "Dotmini Cloud", subtitle: "\(models.count) models")
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(models, id: \.id) { m in
+                        let isSelected = currentKeyMode == "cloud" && appState.aiModel == m.id
+                        modelRow(
+                            rowID: "cloud-\(m.id)",
+                            brandKey: m.provider == "omni" ? "microcode" : m.provider,
+                            title: ModelPickerLabelFormatter.cleanModelName(m.name, stripProviderPrefix: true, stripEffort: false),
+                            trailingTag: nil,
+                            isSelected: isSelected
+                        ) {
+                            onSelectCloud(m.provider, m.id)
+                            isPresented = false
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    // 8. Connect Providers Pane (Keeps unconnected providers cleanly separated!)
+    private var connectProvidersPane: some View {
+        let connectedSet = Set(connectedSubscriptions)
+        let unconnectedSubs = SubscriptionProviderType.allCases.filter { !connectedSet.contains($0) }
+        let uninstalledACP = ecosystem.engines.filter { !$0.isInstalled && $0.id != "zed" }
+        return VStack(alignment: .leading, spacing: 0) {
+            detailHeader(brandKey: nil, title: "Connect Provider", subtitle: "Sign in or add API keys")
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    if !unconnectedSubs.isEmpty {
+                        detailSubheader("Subscriptions")
+                        ForEach(unconnectedSubs, id: \.rawValue) { prov in
+                            HStack(spacing: 8) {
+                                AIProviderBrandIcon(provider: prov.rawValue, size: 13)
+                                Text(ModelPickerLabelFormatter.cleanProviderName(prov.displayName))
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.primary.opacity(0.84))
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("Sign in") {
+                                    isPresented = false
+                                    onSignInSubscription(prov)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(.primary.opacity(0.9))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.08))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .stroke(Color.primary.opacity(0.11), lineWidth: 0.6)
+                                )
+                                .cornerRadius(5)
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: 30)
+                        }
+                    }
+
+                    if !uninstalledACP.isEmpty {
+                        detailSubheader("CLI & ACP Agents")
+                        ForEach(uninstalledACP, id: \.id) { engine in
+                            HStack(spacing: 8) {
+                                AIProviderBrandIcon(provider: engine.id, size: 13)
+                                    .opacity(0.65)
+                                Text(engine.name)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("Setup") {
+                                    isPresented = false
+                                    onOpenConnections()
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.06))
+                                .cornerRadius(5)
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: 30)
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    // 9. Global Instant Search Results Pane
+    private var globalSearchPane: some View {
+        let subMatches = connectedSubscriptions.flatMap { prov in
+            ModelPickerLabelFormatter.deduplicate(prov.modelInfos).filter {
+                matchesQuery($0.baseName, ModelPickerLabelFormatter.shortProviderTag(for: prov), $0.defaultModel.modelID)
+            }
+        }
+        let acpMatches: [(engine: EcosystemEngineInfo, model: AIModelDefinition)] = installedACPEngines.flatMap { eng in
+            eng.models.filter { matchesQuery($0.name, eng.name, $0.id, "acp") }.map { (eng, $0) }
+        }
+        let byokMatches: [(prov: AIProviderDefinition, model: AIModelDefinition)] = configuredBYOKProviders.flatMap { prov in
+            catalog.models(for: prov.id).filter { matchesQuery($0.name, prov.name, $0.id) }.map { (prov, $0) }
+        }
+
+        return VStack(alignment: .leading, spacing: 0) {
+            detailHeader(brandKey: nil, title: "Search Results", subtitle: "\"\(searchText)\"")
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if subMatches.isEmpty && acpMatches.isEmpty && byokMatches.isEmpty {
+                        Text("No matching connected models")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 16)
+                    } else {
+                        ForEach(subMatches) { entry in
+                            let isSelected = currentKeyMode == "subscription"
+                                && subscriptionAuth.activeProvider == entry.provider
+                                && entry.allModelIDs.contains(appState.aiModel)
+                            modelRow(
+                                rowID: "s-sub-\(entry.id)",
+                                brandKey: entry.provider.rawValue,
+                                title: entry.baseName,
+                                trailingTag: ModelPickerLabelFormatter.shortProviderTag(for: entry.provider),
+                                isSelected: isSelected
+                            ) {
+                                onSelectSubscription(entry.resolvedModel(for: appState.aiReasoningEffort))
+                                isPresented = false
+                            }
+                        }
+                        ForEach(acpMatches, id: \.model.id) { item in
+                            let isSelected = isACPActive && appState.aiProvider == item.engine.id && appState.aiModel == item.model.id
+                            modelRow(
+                                rowID: "s-acp-\(item.engine.id)-\(item.model.id)",
+                                brandKey: item.engine.id,
+                                title: ModelPickerLabelFormatter.cleanModelName(item.model.name, stripProviderPrefix: true, stripEffort: false),
+                                trailingTag: "\(item.engine.name) · ACP",
+                                isSelected: isSelected
+                            ) {
+                                onSelectACP(item.engine.id, item.model.id)
+                                isPresented = false
+                            }
+                        }
+                        ForEach(byokMatches, id: \.model.id) { item in
+                            let isSelected = currentKeyMode == "direct" && appState.aiProvider == item.prov.id && appState.aiModel == item.model.id
+                            modelRow(
+                                rowID: "s-byok-\(item.prov.id)-\(item.model.id)",
+                                brandKey: item.prov.id,
+                                title: ModelPickerLabelFormatter.cleanModelName(item.model.name, stripProviderPrefix: true, stripEffort: false),
+                                trailingTag: ModelPickerLabelFormatter.cleanProviderName(item.prov.name),
+                                isSelected: isSelected
+                            ) {
+                                onSelectBYOK(item.prov.id, item.model.id)
+                                isPresented = false
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    // MARK: - Pinned Bottom Bar (Thinking Effort + Settings)
+
+    private var rightBottomBar: some View {
+        HStack(spacing: 8) {
+            if !isShowingACPDetail {
+                Text("Effort")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
+
+                HStack(spacing: 2) {
+                    ForEach(AIReasoningEffort.allCases) { level in
+                        let isSelected = appState.aiReasoningEffort == level
+                        Button {
+                            appState.aiReasoningEffort = level
+                            syncTieredModelForEffort(level)
+                        } label: {
+                            Text(level == .medium ? "Med" : level.shortLabel)
+                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
+                                .foregroundColor(isSelected ? .primary : .secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(isSelected ? Color.primary.opacity(0.13) : Color.clear)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("\(level.displayName) — \(level.subtitle)")
+                    }
+                }
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.primary.opacity(0.05))
+                )
+            } else {
+                Text("ACP Local CLI Harness")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+
+            Spacer()
+
+            Button {
+                isPresented = false
+                onOpenConnections()
+            } label: {
+                Image(systemName: "link")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Agent Connections…")
+
+            Button {
+                isPresented = false
+                onOpenSettings()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("AI Provider Settings…")
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 36)
+    }
+
+    // MARK: - Shared Clean Row
+
+    private func detailSubheader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundColor(.secondary.opacity(0.7))
+            .padding(.horizontal, 8)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
+    }
+
+    private func modelRow(
+        rowID: String,
+        brandKey: String,
+        title: String,
+        trailingTag: String?,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let isHovered = hoveredRowID == rowID
+        return Button(action: action) {
+            HStack(spacing: 8) {
+                AIProviderBrandIcon(provider: brandKey, size: 13)
+
+                Text(title)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                    .foregroundColor(isSelected ? .primary : .primary.opacity(0.88))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 6)
+
+                if let tag = trailingTag, !tag.isEmpty {
+                    Text(tag)
+                        .font(.system(size: 10.5, weight: .regular))
+                        .foregroundColor(.secondary.opacity(0.72))
+                        .lineLimit(1)
+                }
+
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.primary.opacity(0.92))
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? Color.primary.opacity(0.10) : (isHovered ? Color.primary.opacity(0.055) : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering { hoveredRowID = rowID } else if hoveredRowID == rowID { hoveredRowID = nil }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func initialSourceSelection() -> SourceSelection {
+        if isACPActive, installedACPEngines.contains(where: { $0.id == appState.aiProvider }) {
+            return .acp(appState.aiProvider)
+        }
+        if currentKeyMode == "subscription", connectedSubscriptions.contains(subscriptionAuth.activeProvider) {
+            return .subscription(subscriptionAuth.activeProvider)
+        }
+        if currentKeyMode == "direct", configuredBYOKProviders.contains(where: { $0.id == appState.aiProvider }) {
+            return .byok(appState.aiProvider)
+        }
+        if currentKeyMode == "local", let firstSrv = onlineLocalServers.first {
+            return .local(firstSrv.endpoint)
+        }
+        if currentKeyMode == "enterprise", !enterprise.activeProfileID.isEmpty {
+            return .enterprise(enterprise.activeProfileID)
+        }
+        if currentKeyMode == "cloud", SupabaseAuthService.shared.session != nil {
+            return .cloud
+        }
+        return .quickPick
+    }
+
+    private func prioritizedSubscriptionList(_ connected: [SubscriptionProviderType]) -> [SubscriptionProviderType] {
+        let active = subscriptionAuth.activeProvider
+        return connected.sorted { a, b in
+            if a == active { return true }
+            if b == active { return false }
+            let priority: [SubscriptionProviderType] = [.chatgpt, .claude, .gemini, .copilot, .aipass, .thai_gemini_enterprise]
+            let ia = priority.firstIndex(of: a) ?? 99
+            let ib = priority.firstIndex(of: b) ?? 99
+            return ia < ib
+        }
+    }
+
+    private func matchesQuery(_ fields: String...) -> Bool {
+        let q = normalizedQuery
+        guard !q.isEmpty else { return true }
+        return fields.contains { $0.lowercased().contains(q) }
+    }
+
+    private func syncTieredModelForEffort(_ effort: AIReasoningEffort) {
+        guard currentKeyMode == "subscription" else { return }
+        let prov = subscriptionAuth.activeProvider
+        let dedup = ModelPickerLabelFormatter.deduplicate(prov.modelInfos)
+        if let activeEntry = dedup.first(where: { $0.allModelIDs.contains(appState.aiModel) }) {
+            let matched = activeEntry.resolvedModel(for: effort)
+            if matched.modelID != appState.aiModel {
+                onSelectSubscription(matched)
+            }
+        }
+    }
+
+    private func triggerRefresh() {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task {
+            await LocalEcosystemDiscovery.shared.refresh(force: true)
+            await AIModelCatalog.shared.refreshLiveProviderModels(force: true)
+            for prov in subscriptionAuth.connectedProviders() {
+                await subscriptionAuth.fetchLiveModels(for: prov)
+            }
+            await LocalLLMService.shared.scanForServers()
+            await MainActor.run {
+                AIModelCatalog.shared.integrateLocalModels()
+                isRefreshing = false
+            }
         }
     }
 }

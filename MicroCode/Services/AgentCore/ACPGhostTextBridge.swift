@@ -395,8 +395,12 @@ struct GeminiAndAiPassFIMProvider: CloudFIMProvider {
 
     func complete(prefix: String, suffix: String, language: String, filePath: String) async throws -> String? {
         if !aipassKey.isEmpty {
+            let aipassBase = StreamableAIProvider.aipass.directBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let aipassEndpoint = aipassBase.hasSuffix("/v1")
+                ? "\(aipassBase)/chat/completions"
+                : "\(aipassBase)/v1/chat/completions"
             if let out = try? await GhostTextFIMHelper.executeOpenAIChatFIM(
-                endpoint: "https://api.aipass.in.th/v1/chat/completions",
+                endpoint: aipassEndpoint,
                 apiKey: aipassKey,
                 model: "gemini-2.5-flash",
                 timeoutMs: latencyBudgetMs,
@@ -409,10 +413,15 @@ struct GeminiAndAiPassFIMProvider: CloudFIMProvider {
             }
         }
         if !tokenmeKey.isEmpty {
+            let tokenmeBase = StreamableAIProvider.tokenme.directBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let tokenmeEndpoint = tokenmeBase.hasSuffix("/chat/completions")
+                ? tokenmeBase
+                : "\(tokenmeBase)/chat/completions"
+            let tokenmeModel = SubscriptionProviderType.tokenme.modelInfos.first?.modelID ?? "gemini-2.5-flash"
             if let out = try? await GhostTextFIMHelper.executeOpenAIChatFIM(
-                endpoint: "https://api.tokenme.net/v1/chat/completions",
+                endpoint: tokenmeEndpoint,
                 apiKey: tokenmeKey,
-                model: "gemini-2.5-flash",
+                model: tokenmeModel,
                 timeoutMs: latencyBudgetMs,
                 prefix: prefix,
                 suffix: suffix,

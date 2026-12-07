@@ -160,6 +160,9 @@ class ACPAgentSession: ObservableObject, Identifiable {
 
     /// Continuation for streaming events to async consumers
     private var eventContinuation: AsyncStream<ACPStreamEvent>.Continuation?
+    private var streamGeneration: UInt64 = 0
+    private var stoppingGeneration: UInt64?
+    private var stopGraceTask: Task<Void, Never>?
     private var codexCompletion: ACPTaskResult?
     private var processGeneration = UUID()
     private var pendingLaunchToken: UUID?
@@ -269,11 +272,17 @@ class ACPAgentSession: ObservableObject, Identifiable {
         config.permissionMode = mode // applies to the next invocation; keep the thread ID
     }
 
+    /// Whether full-auto permission bypass is active via either the agent config or global Full Auto (`.yolo`) mode.
+    private var effectiveAllowsFullAuto: Bool {
+        config.permissionMode == .fullAuto || ToolApprovalManager.shared.mode == .yolo
+    }
+
     /// Async stream of events from the agent
     var eventStream: AsyncStream<ACPStreamEvent> {
         AsyncStream { continuation in
             // One stream per turn: end the previous consumer's stream instead of orphaning it forever.
             self.eventContinuation?.finish()
+            self.streamGeneration &+= 1
             self.eventContinuation = continuation
         }
     }
@@ -362,11 +371,15 @@ class ACPAgentSession: ObservableObject, Identifiable {
             taskLabel: "ACP Agent (\(config.type.displayName))"
         )
 
+        stopGraceTask?.cancel()
+        stopGraceTask = nil
+        stoppingGeneration = nil
         if isStopping {
             // A new task while the previous one is still being cancelled: drop the old process now,
             // without ending the new consumer's stream.
             finalizeStop(finishStream: false)
         }
+        isStopping = false
 
         // Persistent ACP process: reuse it (new prompt, model switch, or new session for a new workspace).
         if isStandardACPProtocol, let proc = spawned, proc.isRunning, !needsRelaunchForModelChange() {
@@ -497,7 +510,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
         if config.type == .zedEngine && URL(fileURLWithPath: executable).lastPathComponent == "zed" {
             return .failure(LaunchFailure(message: "Zed CLI ('\(executable)') is a GUI editor launcher and does not execute headless AI prompts. Please select Antigravity (AGY), Claude Code, OpenAI Codex, Gemini CLI, or OpenCode."))
         }
-        if config.type == .claudeCode && !config.permissionMode.allowsCLIBypass {
+        if config.type == .claudeCode && !effectiveAllowsFullAuto {
             headlessClaudeSupportsPermissionPrompts = await ACPCLICapabilities.probeHelpMentions(executable, flag: "--permission-prompts")
         }
         return .success(LaunchPlan(executable: executable, arguments: nil, usesACP: false, useAGYBridge: false,
@@ -597,21 +610,29 @@ class ACPAgentSession: ObservableObject, Identifiable {
             eventContinuation?.yield(.progress(ACPProgress(id: UUID().uuidString, step: 1, total: nil, message: "⚡ Connecting to \(config.name)...")))
         }
 
-        let arguments = plan.arguments ?? buildHeadlessArguments(executablePath: plan.executable, task: task, workspacePath: workspacePath)
+        let headlessInvocation: HeadlessInvocation? = plan.arguments == nil
+            ? buildHeadlessInvocation(executablePath: plan.executable, task: task, workspacePath: workspacePath)
+            : nil
+        let arguments = plan.arguments ?? headlessInvocation?.arguments ?? []
+        let stdinPayload = plan.usesACP ? nil : headlessInvocation?.stdinPayload
         let environment = buildEnvironment(workspacePath: workspacePath, executablePath: plan.executable)
 
         let proc: ACPSpawnedProcess
         do {
-            // Non-ACP CLI tools (`claude -p`, `agy --print`, `opencode run`, `codex exec`, `gemini -p`, `aider --message`)
-            // expect stdin EOF immediately when the prompt is passed via CLI arguments.
+            // Non-ACP CLI tools receive stdin via pipe when piping large prompts (avoiding ARG_MAX / E2BIG)
+            // and otherwise get immediate /dev/null EOF when the prompt is passed on argv.
             proc = try ACPSpawnedProcess.spawn(
                 executable: plan.executable,
                 arguments: arguments,
                 environment: environment,
                 currentDirectory: workspacePath,
-                pipeStdin: plan.usesACP,
+                pipeStdin: plan.usesACP || stdinPayload != nil,
                 separateStderr: true
             )
+            if let stdinPayload, let payloadData = stdinPayload.data(using: .utf8) {
+                proc.write(payloadData)
+                proc.closeStdin()
+            }
         } catch {
             failLaunch("Failed to start \(config.type.displayName): \(error.localizedDescription)")
             return
@@ -796,6 +817,8 @@ class ACPAgentSession: ObservableObject, Identifiable {
     /// process group (SIGTERM, then SIGKILL after a grace period).
     func stop() {
         pendingLaunchToken = nil
+        let stopStreamGen = streamGeneration
+        stoppingGeneration = stopStreamGen
         let processAlive = spawned?.isRunning == true
         if isStandardACPProtocol, processAlive, let sid = sessionId {
             writeJsonRpc(ACPStandardJsonRpcParser.buildSessionCancelNotification(sessionId: sid))
@@ -808,22 +831,31 @@ class ACPAgentSession: ObservableObject, Identifiable {
                 isStopping = true
                 state = .disconnected
                 let generation = processGeneration
-                Task { @MainActor [weak self] in
+                stopGraceTask?.cancel()
+                stopGraceTask = Task { @MainActor [weak self] in
                     do { try await Task.sleep(nanoseconds: UInt64(Self.cancelGracePeriod * 1_000_000_000)) } catch { return }
                     guard let self, self.isStopping, self.processGeneration == generation else { return }
-                    self.finalizeStop(finishStream: true)
+                    self.finalizeStop(finishStream: true, expectedStreamGeneration: stopStreamGen)
                 }
                 return
             }
         }
-        finalizeStop(finishStream: true)
+        finalizeStop(finishStream: true, expectedStreamGeneration: stopStreamGen)
     }
 
-    private func finalizeStop(finishStream: Bool) {
+    private func finalizeStop(finishStream: Bool, expectedStreamGeneration: UInt64? = nil) {
+        stopGraceTask?.cancel()
+        stopGraceTask = nil
         isStopping = false
+        let targetGen = expectedStreamGeneration ?? stoppingGeneration
+        stoppingGeneration = nil
         terminateCurrentProcess()
         state = .disconnected
         if finishStream {
+            // Never kill the next turn's continuation if a new eventStream has already been created.
+            if let targetGen, targetGen != streamGeneration {
+                return
+            }
             flushPendingYields()
             eventContinuation?.finish()
             eventContinuation = nil
@@ -850,6 +882,9 @@ class ACPAgentSession: ObservableObject, Identifiable {
             track(closeId, method: "session/close", timeout: nil)
             writeJsonRpc(ACPStandardJsonRpcParser.buildSessionCloseRequest(id: closeId, sessionId: sid))
         }
+        stopGraceTask?.cancel()
+        stopGraceTask = nil
+        stoppingGeneration = nil
         isStopping = false
         terminateCurrentProcess()
         sessionId = nil
@@ -1062,13 +1097,16 @@ class ACPAgentSession: ObservableObject, Identifiable {
         }
         Task { @MainActor in
             let approved: Bool
-            switch config.permissionMode {
-            case .fullAuto:
+            if effectiveAllowsFullAuto {
                 approved = true
-            case .autoApproveReads where request.isReadOnly:
+            } else if config.permissionMode == .autoApproveReads && request.isReadOnly {
                 approved = true
-            default:
-                var args: [String: String] = ["agent": config.name, "action": request.tool]
+            } else {
+                var args: [String: String] = [
+                    "agent": config.name,
+                    "action": request.tool,
+                    "readonly": request.isReadOnly ? "true" : "false"
+                ]
                 if let path = request.filePath { args["path"] = path }
                 if let command = request.command { args["command"] = command }
                 let identity = request.command != nil ? "acp.execute" : (request.kind.map { "acp.\($0.lowercased())" } ?? "acp.action")
@@ -1125,17 +1163,15 @@ class ACPAgentSession: ObservableObject, Identifiable {
     
     /// Environment for an agent process (ACP adapter or headless CLI).
     private func buildEnvironment(workspacePath: String, executablePath: String) -> [String: String] {
-        // Build isolated environment: purge session IDs and internal backend tokens
+        // Build isolated environment: purge session IDs, ephemeral sandbox proxies, and internal backend tokens
         var env = ProcessInfo.processInfo.environment
-        env.removeValue(forKey: "MICROCODE_LOCAL_API_TOKEN")
+        ACPToolEnvironment.stripInheritedSandboxVars(from: &env)
         
         // Purge session/conversation tracking IDs to prevent crosstalk, keep API keys & auth intact!
         let keysToRemove = env.keys.filter { key in
             key.contains("CONVERSATION_ID") ||
             key.contains("TRAJECTORY_ID") ||
             key.contains("SESSION_ID") ||
-            key == "CLAUDECODE" ||
-            key == "CLAUDE_CODE_ENTRYPOINT" ||
             key == "CHROME_DEVTOOLS_MCP_JS" ||
             key == "__CFBundleIdentifier"
         }
@@ -1149,33 +1185,70 @@ class ACPAgentSession: ObservableObject, Identifiable {
             existing: env["PATH"] ?? "/usr/bin:/bin",
             extraLeading: [URL(fileURLWithPath: executablePath).deletingLastPathComponent().path]
         )
-        
-        // Forward configured API keys from MicroCode settings if not already in env
-        let geminiKey = UserDefaults.standard.string(forKey: "gemini_api_key") ?? ""
-        let openaiKey = UserDefaults.standard.string(forKey: "openai_api_key") ?? ""
-        let anthropicKey = UserDefaults.standard.string(forKey: "anthropic_api_key") ?? ""
-        let deepseekKey = UserDefaults.standard.string(forKey: "deepseek_api_key") ?? ""
-        
-        if !geminiKey.isEmpty {
-            if env["GEMINI_API_KEY"] == nil { env["GEMINI_API_KEY"] = geminiKey }
-            if env["GOOGLE_API_KEY"] == nil { env["GOOGLE_API_KEY"] = geminiKey }
-        }
-        if !(env["GEMINI_API_KEY"] ?? "").isEmpty && env["GEMINI_DEFAULT_AUTH_TYPE"] == nil {
-            env["GEMINI_DEFAULT_AUTH_TYPE"] = "gemini-api-key"
-        }
+
         if (env["TERM"] ?? "").isEmpty || env["TERM"] == "dumb" {
             env["TERM"] = "xterm-256color"
         }
         if env["COLORTERM"] == nil {
             env["COLORTERM"] = "truecolor"
         }
-        if !openaiKey.isEmpty && env["OPENAI_API_KEY"] == nil {
+
+        let fm = FileManager.default
+        let homePath = fm.homeDirectoryForCurrentUser.path
+        let effectiveType: ACPAgentType = activeTurnUsesAGYBridge ? .agy : config.type
+        let hasClaudeOAuth = fm.fileExists(atPath: "\(homePath)/.claude/.credentials.json")
+            || fm.fileExists(atPath: "\(homePath)/.claude.json")
+        let hasCodexOAuth = fm.fileExists(atPath: "\(homePath)/.codex/auth.json")
+        let hasGeminiOAuth = fm.fileExists(atPath: "\(homePath)/.gemini/oauth_creds.json")
+            || fm.fileExists(atPath: "\(homePath)/.gemini/google_accounts.json")
+        let hasAGYOAuth = fm.fileExists(atPath: "\(homePath)/.gemini/antigravity")
+
+        // Never leak MicroCode BYOK API keys into OAuth-authenticated CLIs (which would unexpectedly bill
+        // API credits or override the user's OAuth subscription). Strip conflicting inherited API key env vars
+        // when local OAuth credentials exist, unless explicitly overridden in `config.environment`.
+        let claudeUsesOAuth = (effectiveType == .claudeCode && hasClaudeOAuth && config.environment["ANTHROPIC_API_KEY"] == nil)
+        let codexUsesOAuth = (effectiveType == .codexEngine && hasCodexOAuth && config.environment["OPENAI_API_KEY"] == nil)
+        let geminiUsesOAuth = (effectiveType == .geminiCLI && hasGeminiOAuth
+            && config.environment["GEMINI_API_KEY"] == nil && config.environment["GOOGLE_API_KEY"] == nil)
+        let agyUsesOAuth = (effectiveType == .agy && hasAGYOAuth
+            && config.environment["GEMINI_API_KEY"] == nil && config.environment["GOOGLE_API_KEY"] == nil)
+
+        if claudeUsesOAuth {
+            env.removeValue(forKey: "ANTHROPIC_API_KEY")
+        }
+        if codexUsesOAuth {
+            env.removeValue(forKey: "OPENAI_API_KEY")
+        }
+        if geminiUsesOAuth || agyUsesOAuth {
+            env.removeValue(forKey: "GEMINI_API_KEY")
+            env.removeValue(forKey: "GOOGLE_API_KEY")
+            env.removeValue(forKey: "GEMINI_DEFAULT_AUTH_TYPE")
+        }
+        if agyUsesOAuth {
+            if config.environment["ANTHROPIC_API_KEY"] == nil { env.removeValue(forKey: "ANTHROPIC_API_KEY") }
+            if config.environment["OPENAI_API_KEY"] == nil { env.removeValue(forKey: "OPENAI_API_KEY") }
+        }
+
+        // Forward configured BYOK API keys from MicroCode settings ONLY when the target CLI does not rely on local OAuth
+        let geminiKey = UserDefaults.standard.string(forKey: "gemini_api_key") ?? ""
+        let openaiKey = UserDefaults.standard.string(forKey: "openai_api_key") ?? ""
+        let anthropicKey = UserDefaults.standard.string(forKey: "anthropic_api_key") ?? ""
+        let deepseekKey = UserDefaults.standard.string(forKey: "deepseek_api_key") ?? ""
+
+        if !geminiKey.isEmpty && !geminiUsesOAuth && !agyUsesOAuth {
+            if env["GEMINI_API_KEY"] == nil { env["GEMINI_API_KEY"] = geminiKey }
+            if env["GOOGLE_API_KEY"] == nil { env["GOOGLE_API_KEY"] = geminiKey }
+        }
+        if !geminiUsesOAuth && !agyUsesOAuth && !(env["GEMINI_API_KEY"] ?? "").isEmpty && env["GEMINI_DEFAULT_AUTH_TYPE"] == nil {
+            env["GEMINI_DEFAULT_AUTH_TYPE"] = "gemini-api-key"
+        }
+        if !openaiKey.isEmpty && !codexUsesOAuth && !agyUsesOAuth && env["OPENAI_API_KEY"] == nil {
             env["OPENAI_API_KEY"] = openaiKey
         }
-        if !anthropicKey.isEmpty && env["ANTHROPIC_API_KEY"] == nil {
+        if !anthropicKey.isEmpty && !claudeUsesOAuth && !agyUsesOAuth && env["ANTHROPIC_API_KEY"] == nil {
             env["ANTHROPIC_API_KEY"] = anthropicKey
         }
-        if !deepseekKey.isEmpty && env["DEEPSEEK_API_KEY"] == nil {
+        if !deepseekKey.isEmpty && !claudeUsesOAuth && !codexUsesOAuth && !geminiUsesOAuth && !agyUsesOAuth && env["DEEPSEEK_API_KEY"] == nil {
             env["DEEPSEEK_API_KEY"] = deepseekKey
         }
         
@@ -1201,8 +1274,6 @@ class ACPAgentSession: ObservableObject, Identifiable {
             }
         }
         
-        let effectiveType: ACPAgentType = activeTurnUsesAGYBridge ? .agy : config.type
-        
         // If continuing an ongoing AGY session within MicroCode, inject our dedicated conversation ID
         if effectiveType == .agy, let sid = self.sessionId {
             env["ANTIGRAVITY_CONVERSATION_ID"] = sid
@@ -1214,58 +1285,79 @@ class ACPAgentSession: ObservableObject, Identifiable {
         return env
     }
 
-    /// Vendor headless CLI arguments (fallback when no ACP adapter is available).
-    private func buildHeadlessArguments(executablePath: String, task: String, workspacePath: String) -> [String] {
+    private struct HeadlessInvocation {
+        let arguments: [String]
+        let stdinPayload: String?
+    }
+
+    /// Prompts above this UTF-8 byte size are piped over stdin rather than argv to eliminate macOS ARG_MAX (`E2BIG`) failures.
+    private static let stdinPromptByteThreshold = 8_192
+
+    /// Vendor headless CLI arguments + optional stdin payload (fallback when no ACP adapter is available).
+    private func buildHeadlessInvocation(executablePath: String, task: String, workspacePath: String) -> HeadlessInvocation {
         let effectiveType: ACPAgentType = activeTurnUsesAGYBridge ? .agy : config.type
         let safeExtraArgs = effectiveType.supportsEffortFlag
             ? config.arguments
             : ACPAgentConfig.stripEffortArguments(config.arguments)
-        let process = HeadlessArgumentSink()
-        
+        let allowsBypass = effectiveAllowsFullAuto
+        let isLargePrompt = task.utf8.count > Self.stdinPromptByteThreshold
+
         // Build arguments based on agent type (CLI fallback mode)
         switch effectiveType {
         case .claudeCode:
-            process.arguments = buildClaudeCodeArgs(task: task, model: self.model, workspacePath: workspacePath, executablePath: executablePath)
+            // `claude -p` reads UTF-8 prompt from stdin when positional prompt is omitted (immune to ARG_MAX).
+            let args = buildClaudeCodeArgs(task: nil, model: self.model, workspacePath: workspacePath, executablePath: executablePath)
+            return HeadlessInvocation(arguments: args, stdinPayload: task)
         case .agy:
-            process.arguments = buildAGYArgs(task: task, model: self.model, extraArgs: safeExtraArgs)
+            // For large prompts, pass `--print=""` and pipe prompt over stdin to avoid E2BIG.
+            let args = buildAGYArgs(task: isLargePrompt ? nil : task, model: self.model, extraArgs: safeExtraArgs)
+            return HeadlessInvocation(arguments: args, stdinPayload: isLargePrompt ? task : nil)
         case .openCode:
-            process.arguments = buildOpenCodeArgs(task: task, model: self.model, extraArgs: safeExtraArgs)
+            // `opencode run` reads piped stdin when positional message is omitted.
+            let args = buildOpenCodeArgs(task: isLargePrompt ? nil : task, model: self.model, extraArgs: safeExtraArgs)
+            return HeadlessInvocation(arguments: args, stdinPayload: isLargePrompt ? task : nil)
         case .codexEngine:
-            process.arguments = CodexProcessArguments.build(
+            // `codex exec ... -` (and `codex exec resume ... <id> -`) reads prompt from stdin for large prompts,
+            // while keeping argv for small prompts for compatibility with short-command callers and fixtures.
+            let args = CodexProcessArguments.build(
                 task: task, model: self.model, sessionID: sessionId,
-                permissionMode: config.permissionMode, extra: safeExtraArgs,
-                workspacePath: workspacePath
+                permissionMode: allowsBypass ? .fullAuto : config.permissionMode,
+                extra: safeExtraArgs,
+                workspacePath: workspacePath,
+                readFromStdin: isLargePrompt
             )
+            return HeadlessInvocation(arguments: args, stdinPayload: isLargePrompt ? task : nil)
         case .geminiCLI:
             // Full Auto only: without --yolo, headless Gemini CLI runs read-only (write/shell tools are not offered).
-            var args = ["-p", task, "--output-format", "stream-json"] + (config.permissionMode.allowsCLIBypass ? ["--yolo"] : [])
+            // `gemini -p ""` appends piped stdin cleanly without hitting ARG_MAX.
+            var args = ["-p", "", "--output-format", "stream-json"] + (allowsBypass ? ["--yolo"] : [])
             if let sanitizedModel = Self.sanitizeGeminiCLIModel(self.model) {
                 args += ["-m", sanitizedModel]
             }
             args += safeExtraArgs
-            process.arguments = args
+            return HeadlessInvocation(arguments: args, stdinPayload: task)
         case .qwenCode:
-            var args = ["-p", task, "--output-format", "stream-json"] + (config.permissionMode.allowsCLIBypass ? ["--yolo"] : [])
+            var args = ["-p", "", "--output-format", "stream-json"] + (allowsBypass ? ["--yolo"] : [])
             if let model = self.model, !model.isEmpty, model.lowercased().contains("qwen") {
                 args += ["-m", model]
             }
             args += safeExtraArgs
-            process.arguments = args
+            return HeadlessInvocation(arguments: args, stdinPayload: task)
         case .cursorAgent:
-            var args = ["-p", task, "--output-format", "stream-json"] + (config.permissionMode.allowsCLIBypass ? ["--force"] : [])
+            var args = ["-p", task, "--output-format", "stream-json"] + (allowsBypass ? ["--force"] : [])
             if let model = self.model, !model.isEmpty,
                !model.contains("/"), !model.lowercased().contains("argon"), !model.lowercased().contains("5-5") {
                 args += ["--model", model]
             }
             args += safeExtraArgs
-            process.arguments = args
+            return HeadlessInvocation(arguments: args, stdinPayload: nil)
         case .githubCopilot:
             var args: [String] = []
             if URL(fileURLWithPath: executablePath).lastPathComponent == "gh" {
                 args.append("copilot")
             }
             args += ["-p", task]
-            if config.permissionMode.allowsCLIBypass {
+            if allowsBypass {
                 args.append("--allow-all-tools")
             }
             if let model = self.model, !model.isEmpty,
@@ -1273,40 +1365,37 @@ class ACPAgentSession: ObservableObject, Identifiable {
                 args += ["--model", model]
             }
             args += safeExtraArgs
-            process.arguments = args
+            return HeadlessInvocation(arguments: args, stdinPayload: nil)
         case .goose:
-            process.arguments = ["acp"] + safeExtraArgs
+            return HeadlessInvocation(arguments: ["acp"] + safeExtraArgs, stdinPayload: nil)
         case .cline:
             var args = [task]
-            if config.permissionMode == .fullAuto {
+            if allowsBypass {
                 args.append("--auto-approve")
             }
             args += safeExtraArgs
-            process.arguments = args
+            return HeadlessInvocation(arguments: args, stdinPayload: nil)
         case .aider:
-            process.arguments = buildAiderArgs(task: task, extraArgs: safeExtraArgs)
+            return HeadlessInvocation(arguments: buildAiderArgs(task: task, extraArgs: safeExtraArgs), stdinPayload: nil)
         case .custom:
-            process.arguments = safeExtraArgs + [task]
+            return HeadlessInvocation(arguments: safeExtraArgs + [task], stdinPayload: nil)
         case .zedEngine:
             var args = safeExtraArgs
             if let model = self.model, !model.isEmpty {
                 args += ["--model", model]
             }
             args += [task]
-            process.arguments = args
+            return HeadlessInvocation(arguments: args, stdinPayload: nil)
         }
-        return process.arguments
-    }
-
-    /// Collects the argv built by the per-agent switch above.
-    private final class HeadlessArgumentSink {
-        var arguments: [String] = []
     }
     
     /// Build Claude Code CLI arguments (with automatic MicroCode IDE MCP Superpower Bridge)
-    private func buildClaudeCodeArgs(task: String, model: String? = nil, workspacePath: String? = nil, executablePath: String? = nil) -> [String] {
-        var args = [
-            "-p", task,
+    private func buildClaudeCodeArgs(task: String?, model: String? = nil, workspacePath: String? = nil, executablePath: String? = nil) -> [String] {
+        var args = ["-p"]
+        if let task {
+            args.append(task)
+        }
+        args += [
             "--output-format", "stream-json",
             "--include-partial-messages",
             "--verbose"
@@ -1331,7 +1420,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
         
         // Permission bypass only in Full Auto. In the other modes nobody can answer a prompt in `-p` mode,
         // so anything that would ask is denied instead of stalling (reads still work).
-        if config.permissionMode.allowsCLIBypass {
+        if effectiveAllowsFullAuto {
             args += ["--dangerously-skip-permissions"]
         } else if executablePath != nil, headlessClaudeSupportsPermissionPrompts {
             args += ["--permission-prompts", "none"]
@@ -1356,13 +1445,16 @@ class ACPAgentSession: ObservableObject, Identifiable {
     /// Note: `agy` model slugs (`gemini-4-argon-low`, `claude-opus-5-5-high`, `gpt-oss-120b-medium`, etc.)
     /// already encode their reasoning effort tier directly. Passing `--effort` causes `agy` to exit with code 1
     /// (`conflicts with --effort` or `--effort is not supported for model`), so `--effort` must never be passed.
-    private func buildAGYArgs(task: String, model: String? = nil, extraArgs: [String]? = nil) -> [String] {
+    private func buildAGYArgs(task: String?, model: String? = nil, extraArgs: [String]? = nil) -> [String] {
         var args = [
             "--output-format", "stream-json",
             "--disable-slash-commands"
         ]
-        // Full Auto only; otherwise read-only plan mode so print mode never waits on an unanswerable prompt.
-        args += config.permissionMode.allowsCLIBypass ? ["--dangerously-skip-permissions"] : ["--mode", "plan"]
+        // Note: Do NOT pass `--mode plan` in agy print mode — agy rejects `--mode plan` with
+        // `failed to construct executor: plan model not specified; you must specify a valid model`.
+        if effectiveAllowsFullAuto {
+            args.append("--dangerously-skip-permissions")
+        }
         
         // Pass the chosen id through; with no choice, let `agy` use its own default model.
         if let chosen = Self.normalizedRequestedModel(model), !chosen.contains("/") {
@@ -1378,36 +1470,101 @@ class ACPAgentSession: ObservableObject, Identifiable {
         let userExtra = ACPAgentConfig.stripEffortArguments(extraArgs ?? config.arguments)
         args += userExtra
         
-        args.append("--print=\(task)")
+        if let task {
+            args.append("--print=\(task)")
+        } else {
+            args.append("--print=")
+        }
         
         return args
     }
     
-    /// Last-resort `agy --model` value for callers that must always pass a model and have none:
-    /// the first model `agy models` reported, else AGY's long-standing default slug.
+    /// Last-resort `agy --model` value for callers that must always pass a model and have none.
     nonisolated static var agyFallbackModel: String {
-        ACPLiveModelRegistry.ids(for: "agy").first ?? "gemini-3.8-flash-low"
+        let live = ACPLiveModelRegistry.ids(for: "agy")
+        return live.first(where: { !$0.lowercased().contains("orchestrator") }) ?? live.first ?? ""
     }
 
-    /// Model id for `agy --model`. The chosen id is passed through unchanged (no allow-list rewriting);
-    /// an id that matches a live `agy models` entry case-insensitively is returned in AGY's spelling, and a
-    /// bare family alias (`opus`, `sonnet`, `haiku`, `flash`, `pro`) is mapped to the first live AGY model of
-    /// that family because `agy` itself does not accept bare aliases. Empty / provider-qualified ids
-    /// (`vendor/model`) cannot be AGY models and fall back to `agyFallbackModel`.
+    /// Resolves any requested model ID (including retired or effort-suffixed slugs like `gemini-4-argon-medium`)
+    /// to a guaranteed-valid live model ID from `agy models`. Never returns an unrecognized slug when `liveModels` is non-empty.
+    nonisolated static func resolveLiveAGYModel(_ rawModel: String?, liveModels: [String]) -> String? {
+        guard !liveModels.isEmpty else { return nil }
+        let nonOrchestrator = liveModels.filter { !$0.lowercased().contains("orchestrator") }
+        let primaryPool = nonOrchestrator.isEmpty ? liveModels : nonOrchestrator
+
+        guard let raw = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              !raw.contains("/") else {
+            return primaryPool.first
+        }
+
+        // 1. Exact case-insensitive match against the live list
+        if let exact = liveModels.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
+            return exact
+        }
+
+        let lower = raw.lowercased()
+        let requestedEffort: String? = {
+            if lower.hasSuffix("-xhigh") || lower.hasSuffix("-extra") { return "-xhigh" }
+            if lower.hasSuffix("-high") { return "-high" }
+            if lower.hasSuffix("-medium") { return "-medium" }
+            if lower.hasSuffix("-low") { return "-low" }
+            return nil
+        }()
+
+        func pick(in pool: [String], containing token: String) -> String? {
+            let matches = pool.filter { $0.lowercased().contains(token) }
+            guard !matches.isEmpty else { return nil }
+            if let eff = requestedEffort, let effMatch = matches.first(where: { $0.lowercased().hasSuffix(eff) }) {
+                return effMatch
+            }
+            if let med = matches.first(where: { $0.lowercased().hasSuffix("-medium") }) {
+                return med
+            }
+            return matches.first
+        }
+
+        // 2. Explicit orchestrator request
+        if lower.contains("orchestrator") {
+            let orch = liveModels.filter { $0.lowercased().contains("orchestrator") }
+            if lower.contains("argon"), let m = orch.first(where: { $0.lowercased().contains("argon") }) { return m }
+            if lower.contains("neon"), let m = orch.first(where: { $0.lowercased().contains("neon") }) { return m }
+            if let m = orch.first { return m }
+        }
+
+        // 3. Claude family mapping
+        if lower.contains("claude") || lower == "opus" || lower == "sonnet" || lower == "haiku" {
+            if lower.contains("opus"), let m = pick(in: primaryPool, containing: "opus") { return m }
+            if lower.contains("sonnet") || lower.contains("haiku"), let m = pick(in: primaryPool, containing: "sonnet") { return m }
+            if let m = pick(in: primaryPool, containing: "claude") { return m }
+        }
+
+        // 4. Gemini family mapping (preserves tier & effort when mapping retired slugs like gemini-4-argon-medium -> gemini-4-neon-medium)
+        if lower.contains("carbon"), let m = pick(in: primaryPool, containing: "carbon") { return m }
+        if lower.contains("hydrogen") || lower.contains("flash"), let m = pick(in: primaryPool, containing: "hydrogen") { return m }
+        if lower.contains("neon") || lower.contains("argon") || lower.contains("gemini") || lower.contains("pro") {
+            if let m = pick(in: primaryPool, containing: "neon") { return m }
+            if let m = pick(in: primaryPool, containing: "gemini") { return m }
+        }
+
+        // 5. Effort-matched fallback in primary live pool
+        if let eff = requestedEffort, let effMatch = primaryPool.first(where: { $0.lowercased().hasSuffix(eff) }) {
+            return effMatch
+        }
+        return primaryPool.first
+    }
+
+    /// Model id for `agy --model`. Always resolves to a live `agy models` entry when available so `agy --print`
+    /// never fails with `not recognized as a known model` or `plan model not specified`.
     nonisolated static func normalizeAGYModel(_ rawModel: String?) -> String {
+        let live = ACPLiveModelRegistry.ids(for: "agy")
+        if let resolved = resolveLiveAGYModel(rawModel, liveModels: live) {
+            return resolved
+        }
         guard let raw = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               !raw.contains("/") else {
             return agyFallbackModel
-        }
-        let live = ACPLiveModelRegistry.ids(for: "agy")
-        if let exact = live.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
-            return exact
-        }
-        let lower = raw.lowercased()
-        if ["opus", "sonnet", "haiku", "flash", "pro"].contains(lower),
-           let family = live.first(where: { $0.lowercased().contains(lower) }) {
-            return family
         }
         return raw
     }
@@ -1605,7 +1762,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
     }
     
     /// Build OpenCode CLI arguments
-    private func buildOpenCodeArgs(task: String, model: String? = nil, extraArgs: [String]? = nil) -> [String] {
+    private func buildOpenCodeArgs(task: String?, model: String? = nil, extraArgs: [String]? = nil) -> [String] {
         var args = [
             "run",
             "--format", "json"
@@ -1620,7 +1777,9 @@ class ACPAgentSession: ObservableObject, Identifiable {
         }
         
         let userExtra = extraArgs ?? ACPAgentConfig.stripEffortArguments(config.arguments)
-        args += [task]
+        if let task {
+            args += [task]
+        }
         args += userExtra.filter { $0 != "--auto" }
         
         return args
@@ -1632,7 +1791,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
             "--no-auto-commits",
             "--no-git"
         ]
-        if config.permissionMode == .fullAuto {
+        if effectiveAllowsFullAuto {
             args.append("--yes")
         }
         args += ["--message", task]
@@ -1835,6 +1994,27 @@ class ACPAgentSession: ObservableObject, Identifiable {
                     return
                 }
             }
+            if isStopping {
+                let stopGen = stoppingGeneration
+                if stopGen == nil || stopGen == streamGeneration {
+                    if let errorMessage {
+                        processEvent(.error(errorMessage))
+                    } else {
+                        let stopReason = result["stopReason"] as? String ?? "end_turn"
+                        let usage = result["usage"] as? [String: Any]
+                        processEvent(.complete(ACPTaskResult(
+                            sessionId: "acp_turn_\(stopReason)",
+                            result: "",
+                            totalCostUSD: nil,
+                            tokensUsed: (usage?["totalTokens"] as? NSNumber)?.intValue,
+                            model: currentModelId ?? model
+                        )))
+                    }
+                    flushPendingYields()
+                }
+                finalizeStop(finishStream: true, expectedStreamGeneration: stopGen)
+                return
+            }
             if let errorMessage {
                 processEvent(.error(errorMessage))
             } else {
@@ -1847,10 +2027,6 @@ class ACPAgentSession: ObservableObject, Identifiable {
                     tokensUsed: (usage?["totalTokens"] as? NSNumber)?.intValue,
                     model: currentModelId ?? model
                 )))
-            }
-            if isStopping {
-                flushPendingYields()
-                finalizeStop(finishStream: true)
             }
 
         case "session/set_model":
@@ -2003,7 +2179,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
             }
 
         case "session/request_permission":
-            if config.permissionMode == .fullAuto {
+            if effectiveAllowsFullAuto {
                 let options = (params["options"] as? [[String: Any]]) ?? []
                 let allowId = options.first(where: { ($0["kind"] as? String)?.hasPrefix("allow") == true })?["optionId"] as? String ?? "allow_once"
                 writeJsonRpc(ACPStandardJsonRpcParser.buildPermissionResponse(requestId: reqId, optionId: allowId))
@@ -2043,13 +2219,19 @@ class ACPAgentSession: ObservableObject, Identifiable {
             }
             var env = ProcessInfo.processInfo.environment
             env.removeValue(forKey: "MICROCODE_LOCAL_API_TOKEN")
+            var extraPathDirs: [String] = []
             if let envArr = params["env"] as? [[String: Any]] {
                 for entry in envArr {
                     if let k = entry["name"] as? String, let v = entry["value"] as? String {
-                        env[k] = v
+                        if k == "PATH" {
+                            extraPathDirs = v.split(separator: ":").map(String.init)
+                        } else {
+                            env[k] = v
+                        }
                     }
                 }
             }
+            env["PATH"] = ACPToolEnvironment.augmentedPATH(existing: env["PATH"], extraLeading: extraPathDirs)
             let byteLimit = (params["outputByteLimit"] as? NSNumber)?.intValue
             do {
                 let proc = try ACPSpawnedProcess.spawn(
@@ -2302,6 +2484,7 @@ class ACPHostService: ObservableObject {
     private let configKey = "ACPAgentConfigs"
     private var modelSelectionCancellable: AnyCancellable?
     private var adapterRefreshTask: Task<Void, Never>?
+    private var loginPathDiscoveryTask: Task<Void, Never>?
     
     init() {
         loadConfigs()
@@ -2412,7 +2595,7 @@ class ACPHostService: ObservableObject {
     
     // MARK: - Agent Detection
     
-    /// Scan PATH and standard user locations for known agent binaries
+    /// Scan PATH, standard user locations, and the user's login-shell PATH (nvm, volta, fnm, mise, pnpm, bun, etc.)
     func detectInstalledAgents() {
         let agentTypes: [ACPAgentType] = [
             .claudeCode, .agy, .openCode, .codexEngine,
@@ -2425,6 +2608,23 @@ class ACPHostService: ObservableObject {
         }
         bindModelSelectionIfNeeded()
         refreshAdapterResolutions()
+
+        // Warm ACPLoginShellPATH off the main thread and re-scan undetected agents once login-shell PATH is cached.
+        loginPathDiscoveryTask?.cancel()
+        loginPathDiscoveryTask = Task { @MainActor [weak self] in
+            let dirs = await ACPLoginShellPATH.directories()
+            guard let self, !Task.isCancelled, !dirs.isEmpty else { return }
+            var foundNew = false
+            for type in agentTypes where self.detectedAgents[type] == nil {
+                self.detectAgent(type)
+                if self.detectedAgents[type] != nil {
+                    foundNew = true
+                }
+            }
+            if foundNew {
+                self.refreshAdapterResolutions(force: false)
+            }
+        }
     }
     
     /// Resolve command name or path to a verified executable path on disk
@@ -2460,6 +2660,10 @@ class ACPHostService: ObservableObject {
             "/usr/local/bin/\(trimmed)",
             "\(home)/.cargo/bin/\(trimmed)",
             "\(home)/.bun/bin/\(trimmed)",
+            "\(home)/.volta/bin/\(trimmed)",
+            "\(home)/.fnm/current/bin/\(trimmed)",
+            "\(home)/.local/share/mise/shims/\(trimmed)",
+            "\(home)/Library/pnpm/\(trimmed)",
             "\(home)/.npm-global/bin/\(trimmed)",
             "/usr/bin/\(trimmed)",
             "/bin/\(trimmed)",
@@ -2475,6 +2679,14 @@ class ACPHostService: ObservableObject {
             }
         }
         
+        // Search cached login-shell PATH directories (nvm, volta, fnm, mise, pnpm, etc.)
+        for dir in ACPLoginShellPATH.cachedDirectories() {
+            let candidate = (dir as NSString).appendingPathComponent(trimmed)
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+
         // Search environment PATH directly without spawning subprocesses or pumping runloops
         if let envPath = ProcessInfo.processInfo.environment["PATH"] {
             let dirs = envPath.split(separator: ":").map(String.init)

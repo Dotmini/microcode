@@ -22,6 +22,11 @@ import CoreImage
 public final class NativeComputerUseService {
     public static let shared = NativeComputerUseService()
 
+    fileprivate final class WeakAXBox {
+        weak var value: AnyObject?
+        init(_ value: AnyObject?) { self.value = value }
+    }
+
     public struct ComputerUseMark {
         public let id: Int
         public let role: String
@@ -40,6 +45,13 @@ public final class NativeComputerUseService {
         }
         fileprivate let axElement: AXUIElement?
         fileprivate weak var inProcessView: NSView?
+        fileprivate var inProcessAXBox: WeakAXBox? = nil
+        fileprivate var inProcessAXObject: AnyObject? { inProcessAXBox?.value }
+    }
+
+    /// Releases cached accessibility & Set-of-Mark references so closed windows/views are never pinned in RAM.
+    public func clearCache() {
+        cachedMarks.removeAll(keepingCapacity: false)
     }
 
     public struct TargetWindowInfo {
@@ -427,71 +439,141 @@ public final class NativeComputerUseService {
                         screenFrame: item.frame,
                         windowFrame: winFrame,
                         axElement: item.elem,
-                        inProcessView: nil
+                        inProcessView: nil,
+                        inProcessAXBox: nil
                     ))
                 }
             }
         }
 
-        // Layer B: In-Process AppKit `NSView` Hierarchy Fallback (works 100% WITHOUT macOS Accessibility TCC for MicroCode's own windows!)
+        // Layer B: In-Process AppKit + SwiftUI `NSAccessibility` Hierarchy Fallback
+        // Works 100% WITHOUT macOS Accessibility TCC and EVEN across macOS Spaces / behind fullscreen apps!
         if rawMarks.isEmpty && target.isMicroCodeProcess {
             let nsWin = NSApp.windows.first(where: { $0.windowNumber == Int(target.windowId) })
                 ?? NSApp.mainWindow
                 ?? NSApp.windows.first(where: { $0.isVisible })
-            if let nsWin, let rootView = nsWin.contentView {
-                let screenH = NSScreen.main?.frame.height ?? 1080
-                var viewItems: [(role: String, label: String, frame: CGRect, view: NSView)] = []
+            if let nsWin {
+                let screenH = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 1080
+                let visibleClip = target.bounds.insetBy(dx: -8, dy: -8)
+                let interactiveRoles: Set<String> = [
+                    "AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton",
+                    "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXTab", "AXTabGroup",
+                    "AXLink", "AXComboBox", "AXSearchField", "AXSegmentedControl", "AXDisclosureTriangle"
+                ]
 
-                func walkNSView(_ v: NSView, depth: Int) {
-                    guard depth <= 22, !v.isHidden, v.alphaValue > 0.05, viewItems.count < 95 else { return }
-                    let winRect = v.convert(v.bounds, to: nil)
-                    let screenRectAppKit = nsWin.convertToScreen(winRect)
-                    let qFrame = CGRect(
-                        x: screenRectAppKit.origin.x,
-                        y: screenH - (screenRectAppKit.origin.y + screenRectAppKit.height),
-                        width: screenRectAppKit.width,
-                        height: screenRectAppKit.height
-                    )
+                var interactiveItems: [(role: String, label: String, value: String, enabled: Bool, frame: CGRect, view: NSView?, axObj: AnyObject?)] = []
+                var passiveItems: [(role: String, label: String, value: String, enabled: Bool, frame: CGRect, view: NSView?, axObj: AnyObject?)] = []
+                var visitedObjIDs = Set<ObjectIdentifier>()
 
-                    if qFrame.width >= 14 && qFrame.height >= 12 && qFrame.width < target.bounds.width * 0.95 {
-                        var label = v.accessibilityLabel() ?? v.accessibilityTitle() ?? v.toolTip ?? ""
-                        var role = ""
-                        if let btn = v as? NSButton {
-                            role = "AXButton"
-                            if label.isEmpty { label = btn.title }
-                        } else if let tf = v as? NSTextField {
-                            role = tf.isEditable ? "AXTextField" : "AXStaticText"
-                            if label.isEmpty { label = tf.placeholderString ?? tf.stringValue }
-                        } else if let seg = v as? NSSegmentedControl {
-                            role = "AXSegmentedControl"
-                            var segLabels: [String] = []
-                            for i in 0..<seg.segmentCount {
-                                if let l = seg.label(forSegment: i), !l.isEmpty { segLabels.append(l) }
-                            }
-                            if label.isEmpty { label = segLabels.joined(separator: " | ") }
-                        } else if let pop = v as? NSPopUpButton {
-                            role = "AXPopUpButton"
-                            if label.isEmpty { label = pop.titleOfSelectedItem ?? pop.title }
-                        } else if !label.isEmpty {
-                            role = v.accessibilityRole()?.rawValue ?? "AXControl"
+                func walkInProcessAX(_ obj: AnyObject, depth: Int) {
+                    guard depth <= 24, interactiveItems.count < 110, (interactiveItems.count + passiveItems.count) < 160 else { return }
+                    let oid = ObjectIdentifier(obj)
+                    guard visitedObjIDs.insert(oid).inserted else { return }
+
+                    let axProto = obj as? NSAccessibilityProtocol
+                    let role: String = {
+                        if let r = axProto?.accessibilityRole() {
+                            return r.rawValue
                         }
+                        if let v = obj as? NSView, let r = v.accessibilityRole() {
+                            return r.rawValue
+                        }
+                        return ""
+                    }()
 
-                        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !role.isEmpty && (!cleanLabel.isEmpty || role == "AXTextField") {
-                            let center = CGPoint(x: qFrame.midX, y: qFrame.midY)
-                            if !isDuplicateCenter(center, label: cleanLabel) {
-                                viewItems.append((role, cleanLabel.isEmpty ? role : String(cleanLabel.prefix(80)), qFrame, v))
+                    let appKitFrame: CGRect? = {
+                        if let f = axProto?.accessibilityFrame(), f.width > 0, f.height > 0 {
+                            return f
+                        }
+                        if let v = obj as? NSView {
+                            guard !v.isHidden, v.alphaValue > 0.05 else { return nil }
+                            let winRect = v.convert(v.bounds, to: nil)
+                            return nsWin.convertToScreen(winRect)
+                        }
+                        return nil
+                    }()
+
+                    if let f = appKitFrame,
+                       f.width >= 10, f.height >= 10,
+                       f.width <= target.bounds.width * 1.02,
+                       f.height <= target.bounds.height * 1.02 {
+                        let qFrame = CGRect(
+                            x: f.origin.x,
+                            y: screenH - (f.origin.y + f.height),
+                            width: f.width,
+                            height: f.height
+                        )
+                        let center = CGPoint(x: qFrame.midX, y: qFrame.midY)
+                        if visibleClip.contains(center) {
+                            let rawLabelCandidates: [String?] = [
+                                axProto?.accessibilityLabel(),
+                                axProto?.accessibilityTitle(),
+                                axProto?.accessibilityHelp(),
+                                (obj as? NSView)?.toolTip,
+                                (obj as? NSButton)?.title,
+                                (obj as? NSTextField)?.placeholderString,
+                                (obj as? NSTextField)?.stringValue
+                            ]
+                            let label = rawLabelCandidates
+                                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                .first(where: { !$0.isEmpty }) ?? ""
+                            let valStr = (axProto?.accessibilityValue() as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            let enabled = (obj as? NSControl)?.isEnabled ?? (axProto?.isAccessibilityEnabled() ?? true)
+
+                            let isInteractive = interactiveRoles.contains(role)
+                            if isInteractive || (!label.isEmpty && label.count <= 90 && (role.contains("Button") || role.contains("Cell") || role == "AXStaticText")) {
+                                if !isDuplicateCenter(center, label: label) {
+                                    let finalLabel = label.isEmpty ? role.replacingOccurrences(of: "AX", with: "") : String(label.prefix(80))
+                                    let entry = (
+                                        role: role.isEmpty ? "AXControl" : role,
+                                        label: finalLabel,
+                                        value: String(valStr.prefix(80)),
+                                        enabled: enabled,
+                                        frame: qFrame,
+                                        view: obj as? NSView,
+                                        axObj: obj
+                                    )
+                                    if isInteractive {
+                                        interactiveItems.append(entry)
+                                    } else if passiveItems.count < 35 {
+                                        passiveItems.append(entry)
+                                    }
+                                }
                             }
                         }
                     }
 
-                    for sub in v.subviews {
-                        walkNSView(sub, depth: depth + 1)
+                    let axChildren: [Any]? = {
+                        if let ch = axProto?.accessibilityChildren(), !ch.isEmpty {
+                            return ch
+                        }
+                        if let v = obj as? NSView, let ch = v.accessibilityChildren(), !ch.isEmpty {
+                            return ch
+                        }
+                        if let w = obj as? NSWindow, let ch = w.accessibilityChildren(), !ch.isEmpty {
+                            return ch
+                        }
+                        return nil
+                    }()
+                    if let children = axChildren {
+                        for child in children.prefix(80) {
+                            walkInProcessAX(child as AnyObject, depth: depth + 1)
+                        }
+                    } else if let v = obj as? NSView {
+                        for sub in v.subviews.prefix(80) {
+                            walkInProcessAX(sub, depth: depth + 1)
+                        }
                     }
                 }
 
-                walkNSView(rootView, depth: 0)
-                for item in viewItems {
+                walkInProcessAX(nsWin, depth: 0)
+                if let rootView = nsWin.contentView {
+                    walkInProcessAX(rootView, depth: 0)
+                }
+
+                // Always emit interactive controls first so toolbar/sidebar buttons are never starved by transcript text
+                let mergedItems = interactiveItems + passiveItems.prefix(max(0, 95 - interactiveItems.count))
+                for item in mergedItems {
                     let winFrame = CGRect(
                         x: item.frame.origin.x - target.bounds.origin.x,
                         y: item.frame.origin.y - target.bounds.origin.y,
@@ -503,12 +585,13 @@ public final class NativeComputerUseService {
                         id: nextId,
                         role: item.role,
                         label: item.label,
-                        value: "",
-                        enabled: true,
+                        value: item.value,
+                        enabled: item.enabled,
                         screenFrame: item.frame,
                         windowFrame: winFrame,
                         axElement: nil,
-                        inProcessView: item.view
+                        inProcessView: item.view,
+                        inProcessAXBox: item.axObj.map { WeakAXBox($0) }
                     ))
                 }
             }
@@ -545,7 +628,8 @@ public final class NativeComputerUseService {
                         screenFrame: screenFrame,
                         windowFrame: winFrame,
                         axElement: nil,
-                        inProcessView: nil
+                        inProcessView: nil,
+                        inProcessAXBox: nil
                     ))
                     addedOCRCount += 1
                 }
@@ -564,6 +648,22 @@ public final class NativeComputerUseService {
             filtered = filtered.filter {
                 $0.label.lowercased().contains(q) || $0.role.lowercased().contains(q) || $0.value.lowercased().contains(q)
             }
+            // Rank exact & interactive controls ahead of passive static-text/OCR substring matches
+            let interactiveSet: Set<String> = [
+                "AXButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXTab",
+                "AXCheckBox", "AXRadioButton", "AXLink", "AXTextField", "AXTextArea",
+                "AXComboBox", "AXSearchField", "AXSegmentedControl", "AXDisclosureTriangle"
+            ]
+            func matchScore(_ m: ComputerUseMark) -> Int {
+                let lbl = m.label.lowercased()
+                let isInteractive = interactiveSet.contains(m.role)
+                var score = isInteractive ? 100 : (m.role == "OCRText" ? 10 : 0)
+                if lbl == q { score += 50 }
+                else if lbl.hasPrefix(q) { score += 25 }
+                else if lbl.contains(q) { score += 10 }
+                return score
+            }
+            filtered.sort { matchScore($0) > matchScore($1) }
         }
         if let r = roleFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !r.isEmpty {
             filtered = filtered.filter { $0.role.lowercased().contains(r) }
@@ -798,27 +898,44 @@ public final class NativeComputerUseService {
                     ]
                 }
             }
-            // 1B: In-Process AppKit `NSControl.performClick` for MicroCode's own controls (works without TCC!)
-            if targetWindow.isMicroCodeProcess, let view = mark.inProcessView {
-                if let btn = view as? NSButton {
-                    btn.performClick(nil)
+            // 1B: In-Process AppKit / SwiftUI NSAccessibility press for MicroCode's own controls
+            // Works 100% in background without TCC and even across macOS Spaces!
+            if targetWindow.isMicroCodeProcess {
+                if let view = mark.inProcessView {
+                    if let btn = view as? NSButton {
+                        btn.performClick(nil)
+                        return [
+                            "success": true,
+                            "action": "click",
+                            "delivery_used": "in_process_nsbutton_background",
+                            "cursor_moved": false,
+                            "focus_stolen": false,
+                            "mark_id": mark.id,
+                            "element": mark.label,
+                            "role": mark.role,
+                            "coordinates": ["x": mark.screenCenter.x, "y": mark.screenCenter.y]
+                        ]
+                    } else if let tf = view as? NSTextField, tf.isEditable {
+                        tf.window?.makeFirstResponder(tf)
+                        return [
+                            "success": true,
+                            "action": "focus_textfield",
+                            "delivery_used": "in_process_first_responder",
+                            "cursor_moved": false,
+                            "focus_stolen": false,
+                            "mark_id": mark.id,
+                            "element": mark.label,
+                            "role": mark.role,
+                            "coordinates": ["x": mark.screenCenter.x, "y": mark.screenCenter.y]
+                        ]
+                    }
+                }
+                if let axProto = mark.inProcessAXObject as? NSAccessibilityProtocol,
+                   axProto.accessibilityPerformPress() {
                     return [
                         "success": true,
                         "action": "click",
-                        "delivery_used": "in_process_nsbutton_background",
-                        "cursor_moved": false,
-                        "focus_stolen": false,
-                        "mark_id": mark.id,
-                        "element": mark.label,
-                        "role": mark.role,
-                        "coordinates": ["x": mark.screenCenter.x, "y": mark.screenCenter.y]
-                    ]
-                } else if let tf = view as? NSTextField, tf.isEditable {
-                    tf.window?.makeFirstResponder(tf)
-                    return [
-                        "success": true,
-                        "action": "focus_textfield",
-                        "delivery_used": "in_process_first_responder",
+                        "delivery_used": "in_process_ax_press_background",
                         "cursor_moved": false,
                         "focus_stolen": false,
                         "mark_id": mark.id,
@@ -947,27 +1064,95 @@ public final class NativeComputerUseService {
             ? CGPoint(x: x!, y: y!)
             : CGPoint(x: targetWindow.bounds.midX, y: targetWindow.bounds.midY)
 
-        let savedCursor = CGEvent(source: nil)?.location
-        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-        try? await Task.sleep(nanoseconds: 15_000_000)
+        // 1. Background in-process NSScrollView delivery for MicroCode windows (zero cursor/focus steal, 100% reliable)
+        if targetWindow.isMicroCodeProcess,
+           let win = NSApp.windows.first(where: { UInt32($0.windowNumber) == targetWindow.windowId }) ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible }),
+           let contentView = win.contentView {
+            let winRelX = pt.x - targetWindow.bounds.origin.x
+            let winRelYFromTop = pt.y - targetWindow.bounds.origin.y
+            let appKitWinPt = NSPoint(x: winRelX, y: win.frame.height - winRelYFromTop)
+            let localPt = contentView.convert(appKitWinPt, from: nil)
 
+            func findScrollViews(in root: NSView) -> [NSScrollView] {
+                var result: [NSScrollView] = []
+                if let sv = root as? NSScrollView {
+                    result.append(sv)
+                }
+                for sub in root.subviews {
+                    result.append(contentsOf: findScrollViews(in: sub))
+                }
+                return result
+            }
+
+            let hitScrollView: NSScrollView? = {
+                if let hit = contentView.hitTest(localPt), let sv = hit.enclosingScrollView ?? (hit as? NSScrollView) {
+                    return sv
+                }
+                let candidates = findScrollViews(in: contentView).filter { sv in
+                    guard !sv.isHiddenOrHasHiddenAncestor, let doc = sv.documentView else { return false }
+                    let rectInContent = sv.convert(sv.bounds, to: contentView)
+                    let isVertScrollable = doc.bounds.height > sv.contentView.bounds.height + 2
+                    let isHorizScrollable = doc.bounds.width > sv.contentView.bounds.width + 2
+                    return rectInContent.contains(localPt) && (isVertScrollable || isHorizScrollable)
+                }
+                return candidates.min(by: { ($0.bounds.width * $0.bounds.height) < ($1.bounds.width * $1.bounds.height) })
+            }()
+
+            if let sv = hitScrollView, let docView = sv.documentView {
+                let clipBounds = sv.contentView.bounds
+                let maxY = max(0, docView.bounds.height - clipBounds.height)
+                let maxX = max(0, docView.bounds.width - clipBounds.width)
+                let currentOrigin = clipBounds.origin
+                // Convention: positive deltaY scrolls UP toward older content (decreases origin.y on flipped views);
+                // negative deltaY scrolls DOWN toward newer content (increases origin.y on flipped views).
+                let newY: CGFloat = docView.isFlipped
+                    ? max(0, min(maxY, currentOrigin.y - CGFloat(deltaY)))
+                    : max(0, min(maxY, currentOrigin.y + CGFloat(deltaY)))
+                let newX: CGFloat = max(0, min(maxX, currentOrigin.x - CGFloat(deltaX)))
+                sv.contentView.scroll(to: NSPoint(x: newX, y: newY))
+                sv.reflectScrolledClipView(sv.contentView)
+                NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: sv.contentView)
+                return [
+                    "success": true,
+                    "action": "scroll",
+                    "delivery_used": "in_process_nsscrollview",
+                    "delta_y": Int(deltaY),
+                    "delta_x": Int(deltaX),
+                    "origin_before": ["x": Double(currentOrigin.x), "y": Double(currentOrigin.y)],
+                    "origin_after": ["x": Double(newX), "y": Double(newY)],
+                    "max_y": Double(maxY),
+                    "at": ["x": pt.x, "y": pt.y]
+                ]
+            }
+        }
+
+        // 2. External app CGEvent scroll with true cursor warp + target activation
+        let savedCursor = CGEvent(source: nil)?.location
+        activateApplication(pid: targetWindow.pid)
+        CGWarpMouseCursorPosition(pt)
+        try? await Task.sleep(nanoseconds: 25_000_000)
+
+        let src = CGEventSource(stateID: .hidSystemState)
         if let scrollEv = CGEvent(
-            scrollWheelEvent2Source: nil,
+            scrollWheelEvent2Source: src,
             units: .pixel,
             wheelCount: 2,
             wheel1: deltaY,
             wheel2: deltaX,
             wheel3: 0
         ) {
+            scrollEv.location = pt
             scrollEv.post(tap: .cghidEventTap)
         }
 
         if let savedCursor {
-            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: savedCursor, mouseButton: .left)?.post(tap: .cghidEventTap)
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            CGWarpMouseCursorPosition(savedCursor)
         }
         return [
             "success": true,
             "action": "scroll",
+            "delivery_used": "cgevent_hid",
             "delta_y": Int(deltaY),
             "delta_x": Int(deltaX),
             "at": ["x": pt.x, "y": pt.y]
@@ -1236,25 +1421,28 @@ public final class NativeComputerUseService {
                 let drawSoM = (payload["set_of_mark"] as? Bool) ?? (action == "observe")
                 let outPath = payload["output_path"] as? String
                 let includeImage = (payload["include_image"] as? Bool) ?? true
+                let includeMetadata = (payload["include_marks"] as? Bool) ?? (action == "observe" || drawSoM)
                 let obs = try await captureAndAnnotate(
                     target: target,
                     drawSetOfMark: drawSoM,
                     outputPath: outPath
                 )
-                let themeSummary = AppleVisionEngine.sampleColorAndThemeProfile(cgImage: obs.cgImage)
-                let spatialMap = Self.buildSpatialScreenMap(window: target, marks: obs.marks, visualTheme: themeSummary)
                 var resp: [String: Any] = [
                     "success": true,
                     "path": obs.path,
                     "capture_method": obs.captureMethod,
                     "window": Self.encodeWindow(target),
                     "logical_size": ["width": obs.imageSize.width, "height": obs.imageSize.height],
-                    "permissions": permissionStatus(promptIfNeeded: false),
-                    "visual_theme": themeSummary,
-                    "spatial_map": spatialMap,
-                    "mark_count": obs.marks.count,
-                    "marks": obs.marks.prefix(85).map(Self.encodeMark)
+                    "permissions": permissionStatus(promptIfNeeded: false)
                 ]
+                if includeMetadata {
+                    let themeSummary = AppleVisionEngine.sampleColorAndThemeProfile(cgImage: obs.cgImage)
+                    let spatialMap = Self.buildSpatialScreenMap(window: target, marks: obs.marks, visualTheme: themeSummary)
+                    resp["visual_theme"] = themeSummary
+                    resp["spatial_map"] = spatialMap
+                    resp["mark_count"] = obs.marks.count
+                    resp["marks"] = obs.marks.prefix(85).map(Self.encodeMark)
+                }
                 if includeImage && !obs.base64JPEG.isEmpty {
                     resp["image_base64"] = obs.base64JPEG
                     resp["image_mime_type"] = "image/jpeg"
@@ -1286,7 +1474,11 @@ public final class NativeComputerUseService {
                     )
                 var zoomTargets: [[String: Any]] = []
                 if let vision = visionSummary {
-                    var nextZoomMarkId = max(201, (self.cachedMarks.keys.max() ?? 200) + 1)
+                    // Replace prior zoom marks (>= 201) instead of growing cachedMarks indefinitely
+                    for key in self.cachedMarks.keys where key >= 201 {
+                        self.cachedMarks.removeValue(forKey: key)
+                    }
+                    var nextZoomMarkId = 201
                     for block in vision.spatialBlocks.prefix(40) {
                         let winRect = CGRect(
                             x: crop.origin.x + block.normalizedTopLeftRect.origin.x * crop.width,

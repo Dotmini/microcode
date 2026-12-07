@@ -12,6 +12,7 @@ import SwiftUI
 
 struct ACPAgentChatView: View {
     @ObservedObject var acpHost = ACPHostService.shared
+    @ObservedObject private var toolApprovalManager = ToolApprovalManager.shared
     @State private var inputText: String = ""
     @State private var acpMessages: [ACPChatMessage] = []
     @State private var streamConsumerTask: Task<Void, Never>?
@@ -63,6 +64,13 @@ struct ACPAgentChatView: View {
             
             Divider()
                 .background(Color.white.opacity(0.08))
+            
+            if toolApprovalManager.pendingRequest != nil {
+                ToolApprovalView(manager: toolApprovalManager)
+                    .padding(.horizontal)
+                    .padding(.vertical, 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             
             // Input area
             HStack(alignment: .bottom) {

@@ -261,8 +261,12 @@ final class IOSDeviceCaptureService: NSObject, ObservableObject {
         statusMessage = "Wireless stream ended"
     }
     
+    private var isMonitoringDevices = false
+
     /// Monitor for device connect/disconnect
     func startMonitoring() {
+        guard !isMonitoringDevices else { return }
+        isMonitoringDevices = true
         enableScreenCaptureDevices()
         NotificationCenter.default.addObserver(
             self,
@@ -279,6 +283,7 @@ final class IOSDeviceCaptureService: NSObject, ObservableObject {
     }
     
     func stopMonitoring() {
+        isMonitoringDevices = false
         NotificationCenter.default.removeObserver(self)
     }
     

@@ -692,6 +692,11 @@ public final class PreviewHotReloadEngine: ObservableObject {
     private var workspaceWatcherTimer: Timer?
     private var watchedFileModDates: [String: Date] = [:]
     private var lastScannedWorkspacePath: String = ""
+    private var isScanningWorkspaceDisk: Bool = false
+
+    public func purgeLiveBufferOverrides() {
+        liveBufferOverrides.removeAll(keepingCapacity: false)
+    }
 
     private init() {
         if UserDefaults.standard.object(forKey: Self.autoReloadKey) == nil {
@@ -974,16 +979,19 @@ public final class PreviewHotReloadEngine: ObservableObject {
     // MARK: - Lightweight Workspace File Modification Watcher
 
     private func startLightweightWorkspaceWatcher() {
-        workspaceWatcherTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isAutoHotReloadEnabled else { return }
                 guard PreviewDockService.shared.isDockVisible || DeviceRuntimeService.shared.showingEmbeddedDeviceDock else { return }
                 self.scanWorkspaceForRecentChanges(source: "Disk")
             }
         }
+        timer.tolerance = 0.5
+        workspaceWatcherTimer = timer
     }
 
     public func scanWorkspaceForRecentChanges(source: String = "Disk") {
+        guard !isScanningWorkspaceDisk else { return }
         guard let wsPath = AgentService.shared.currentWorkspace ?? AppState.shared?.workspaceFolder?.path,
               !wsPath.isEmpty else { return }
 
@@ -994,38 +1002,59 @@ public final class PreviewHotReloadEngine: ObservableObject {
             return
         }
 
-        let rootURL = URL(fileURLWithPath: wsPath)
-        let CandidateDirs = ["", "src", "app", "lib", "public", "components", "pages", "views", "styles", "assets"]
-        let watchedExts: Set<String> = [
-            "html", "htm", "css", "scss", "js", "jsx", "ts", "tsx", "vue", "svelte",
-            "swift", "kt", "kts", "java", "dart", "py", "cs", "razor", "xaml", "axaml", "ar", "md", "svg", "json"
-        ]
-        let fm = FileManager.default
+        isScanningWorkspaceDisk = true
+        let snapshot = watchedFileModDates
+        Task.detached(priority: .utility) {
+            let rootURL = URL(fileURLWithPath: wsPath)
+            let candidateDirs = ["", "src", "app", "lib", "public", "components", "pages", "views", "styles", "assets"]
+            let watchedExts: Set<String> = [
+                "html", "htm", "css", "scss", "js", "jsx", "ts", "tsx", "vue", "svelte",
+                "swift", "kt", "kts", "java", "dart", "py", "cs", "razor", "xaml", "axaml", "ar", "md", "svg", "json"
+            ]
+            let fm = FileManager.default
+            var newDates: [String: Date] = [:]
+            var changedItem: (path: String, date: Date)? = nil
 
-        for sub in CandidateDirs {
-            let dirURL = sub.isEmpty ? rootURL : rootURL.appendingPathComponent(sub)
-            guard let items = try? fm.contentsOfDirectory(
-                at: dirURL,
-                includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
+            for sub in candidateDirs {
+                let dirURL = sub.isEmpty ? rootURL : rootURL.appendingPathComponent(sub)
+                guard let items = try? fm.contentsOfDirectory(
+                    at: dirURL,
+                    includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
 
-            for item in items {
-                let ext = item.pathExtension.lowercased()
-                guard watchedExts.contains(ext) else { continue }
-                guard let vals = try? item.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
-                      vals.isRegularFile == true,
-                      let modDate = vals.contentModificationDate else { continue }
+                for item in items {
+                    let ext = item.pathExtension.lowercased()
+                    guard watchedExts.contains(ext) else { continue }
+                    guard let vals = try? item.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
+                          vals.isRegularFile == true,
+                          let modDate = vals.contentModificationDate else { continue }
 
-                let itemPath = item.standardizedFileURL.path
-                if let prevDate = watchedFileModDates[itemPath] {
-                    if modDate.timeIntervalSince(prevDate) > 0.05 {
-                        watchedFileModDates[itemPath] = modDate
-                        notifyFileSaved(path: itemPath, content: nil, source: source)
-                        return
+                    let itemPath = item.standardizedFileURL.path
+                    if let prevDate = snapshot[itemPath] {
+                        if modDate.timeIntervalSince(prevDate) > 0.05 {
+                            changedItem = (itemPath, modDate)
+                            break
+                        }
+                    } else {
+                        newDates[itemPath] = modDate
                     }
-                } else {
-                    watchedFileModDates[itemPath] = modDate
+                }
+                if changedItem != nil { break }
+            }
+
+            let finalChanged = changedItem
+            let finalNewDates = newDates
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isScanningWorkspaceDisk = false
+                guard self.lastScannedWorkspacePath == wsPath else { return }
+                for (p, d) in finalNewDates {
+                    self.watchedFileModDates[p] = d
+                }
+                if let hit = finalChanged {
+                    self.watchedFileModDates[hit.path] = hit.date
+                    self.notifyFileSaved(path: hit.path, content: nil, source: source)
                 }
             }
         }

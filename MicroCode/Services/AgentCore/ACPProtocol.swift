@@ -384,7 +384,7 @@ struct ACPAgentConfig: Codable, Identifiable, Hashable {
             command: command,
             arguments: [],
             environment: [:],
-            permissionMode: .reviewEach,
+            permissionMode: .autoApproveReads,
             isEnabled: true,
             autoDetected: true,
             lastConnected: nil
@@ -1126,6 +1126,34 @@ struct AGYStreamParser {
                 if !thinking.isEmpty {
                     return .thinking(thinking)
                 }
+            } else if stepType == "tool" {
+                let state = (step["state"] as? String ?? "").uppercased()
+                let stepIndex = (step["step_index"] as? Int) ?? (step["step_index"] as? NSNumber)?.intValue
+                let toolInfo = step["tool_info"] as? [String: Any] ?? [:]
+                let id = (toolInfo["id"] as? String)
+                    ?? (step["tool_call_id"] as? String)
+                    ?? (stepIndex.map { "agy_step_\($0)" } ?? UUID().uuidString)
+                let name = (step["tool_name"] as? String)
+                    ?? (toolInfo["name"] as? String)
+                    ?? "tool"
+                var params = (toolInfo["parameters"] as? [String: Any])
+                    ?? (toolInfo["input"] as? [String: Any])
+                    ?? (toolInfo["arguments"] as? [String: Any])
+                    ?? [:]
+                if params["path"] == nil, let p = params["Path"] as? String { params["path"] = p }
+                if params["command"] == nil, let c = params["CommandLine"] as? String { params["command"] = c }
+                if params["query"] == nil, let q = params["Query"] as? String { params["query"] = q }
+                if state == "DONE" || state == "COMPLETED" || state == "ERROR" || state == "FAILED" {
+                    let output = (toolInfo["output"] as? String)
+                        ?? (toolInfo["result"] as? String)
+                        ?? (toolInfo["error"] as? String)
+                        ?? (step["output"] as? String)
+                        ?? ""
+                    let isError = (state == "ERROR" || state == "FAILED" || (toolInfo["is_error"] as? Bool == true) || (toolInfo["error"] as? String != nil))
+                    return .toolResult(ACPToolResult(toolCallId: id, content: output, isError: isError))
+                } else {
+                    return .toolCall(ACPToolCall(id: id, name: name, input: params))
+                }
             } else if stepType == "tool_call" {
                 let toolData = step["tool_call"] as? [String: Any] ?? [:]
                 let id = toolData["id"] as? String ?? UUID().uuidString
@@ -1287,7 +1315,8 @@ struct CodexProcessArguments {
 
     static func build(task: String, model: String?, sessionID: String?,
                       permissionMode: ACPPermissionMode, extra: [String],
-                      workspacePath: String? = nil) -> [String] {
+                      workspacePath: String? = nil,
+                      readFromStdin: Bool = false) -> [String] {
         var args = ["exec"]
         if sessionID != nil { args.append("resume") }
         args.append("--json")
@@ -1303,7 +1332,7 @@ struct CodexProcessArguments {
         }
         args += extra
         if let sessionID { args.append(sessionID) }
-        args.append(task)
+        args.append(readFromStdin ? "-" : task)
         return args
     }
 }
@@ -1751,6 +1780,10 @@ enum ACPToolEnvironment {
             "/usr/local/bin",
             "\(home)/.cargo/bin",
             "\(home)/.bun/bin",
+            "\(home)/.volta/bin",
+            "\(home)/.fnm/current/bin",
+            "\(home)/.local/share/mise/shims",
+            "\(home)/Library/pnpm",
             "\(home)/.npm-global/bin",
             "/usr/bin",
             "/bin",
@@ -1775,10 +1808,47 @@ enum ACPToolEnvironment {
         return ordered.joined(separator: ":")
     }
 
+    /// Strips ephemeral IDE/sandbox session and temporary proxy/cert env vars so child CLIs (`agy`, `claude`, `codex`, `opencode`)
+    /// always connect directly using the user's real network & credentials even when MicroCode was launched from an agent terminal.
+    static func stripInheritedSandboxVars(from env: inout [String: String]) {
+        let hadAntigravityHost = env.keys.contains { $0.hasPrefix("ANTIGRAVITY_") || $0.hasPrefix("AGY_") }
+        let certKeys = [
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+            "CURL_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "GIT_SSL_CAINFO",
+            "PIP_CERT",
+            "AWS_CA_BUNDLE",
+            "SSL_CERT_FILE"
+        ]
+        var hadTempProxyCert = false
+        for key in certKeys {
+            if let val = env[key], val.contains("proxy_cert_") {
+                hadTempProxyCert = true
+                env.removeValue(forKey: key)
+            }
+        }
+        if hadAntigravityHost || hadTempProxyCert {
+            for proxyKey in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
+                if let val = env[proxyKey], val.contains("127.0.0.1") || val.contains("localhost") {
+                    env.removeValue(forKey: proxyKey)
+                }
+            }
+        }
+        env.removeValue(forKey: "MICROCODE_LOCAL_API_TOKEN")
+        env.removeValue(forKey: "CLAUDECODE")
+        env.removeValue(forKey: "CLAUDE_CODE_ENTRYPOINT")
+        for key in Array(env.keys) {
+            if key.hasPrefix("ANTIGRAVITY_") || key.hasPrefix("AGY_") {
+                env.removeValue(forKey: key)
+            }
+        }
+    }
+
     /// Environment for a short helper run (`--help`, `models`): augmented PATH, no colors, no app tokens.
     static func environment(forExecutable executable: String?) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
-        env.removeValue(forKey: "MICROCODE_LOCAL_API_TOKEN")
+        stripInheritedSandboxVars(from: &env)
         let leading = executable.map { [URL(fileURLWithPath: $0).deletingLastPathComponent().path] } ?? []
         env["PATH"] = augmentedPATH(existing: env["PATH"], extraLeading: leading)
         env["NO_COLOR"] = "1"
@@ -1862,10 +1932,10 @@ enum ACPAdapterResolver {
     private enum Spec {
         /// A separate adapter binary (e.g. `claude-code-acp`).
         case dedicated(binaries: [String], install: String)
-        /// The agent CLI's own flag, detected from `--help` (e.g. `gemini --experimental-acp`).
+        /// The agent CLI's own flag, detected from `--help` (e.g. `gemini --acp`).
         case flag(candidates: [String], install: String)
-        /// The agent CLI's own subcommand, detected from `--help` (e.g. `opencode acp`).
-        case subcommand(String, install: String)
+        /// The agent CLI's own subcommand, detected from `--help` (e.g. `agy acp --stdio`, `opencode acp`).
+        case subcommand(String, extraArgs: [String] = [], install: String)
         /// Always ACP (the CLI has no headless prompt mode MicroCode uses), e.g. `goose acp`.
         case always([String], install: String)
     }
@@ -1874,12 +1944,14 @@ enum ACPAdapterResolver {
         switch type {
         case .claudeCode:
             return .dedicated(binaries: ["claude-code-acp", "claude-agent-acp"], install: "npm install -g @zed-industries/claude-code-acp")
+        case .agy:
+            return .subcommand("acp", extraArgs: ["--stdio"], install: "curl -fsSL https://antigravity.google/install.sh | bash")
         case .codexEngine:
             return .dedicated(binaries: ["codex-acp"], install: "npm install -g @zed-industries/codex-acp")
         case .geminiCLI:
-            return .flag(candidates: ["--experimental-acp", "--acp"], install: "npm install -g @google/gemini-cli@latest")
+            return .flag(candidates: ["--acp", "--experimental-acp"], install: "npm install -g @google/gemini-cli@latest")
         case .qwenCode:
-            return .flag(candidates: ["--experimental-acp", "--acp"], install: "npm install -g @qwen-code/qwen-code@latest")
+            return .flag(candidates: ["--acp", "--experimental-acp"], install: "npm install -g @qwen-code/qwen-code@latest")
         case .openCode:
             return .subcommand("acp", install: "npm install -g opencode-ai@latest")
         case .goose:
@@ -1890,11 +1962,11 @@ enum ACPAdapterResolver {
     }
 
     /// Agent types that have an ACP adapter MicroCode knows how to launch.
-    static let supportedTypes: [ACPAgentType] = [.claudeCode, .codexEngine, .geminiCLI, .qwenCode, .openCode, .goose]
+    static let supportedTypes: [ACPAgentType] = [.claudeCode, .agy, .codexEngine, .geminiCLI, .qwenCode, .openCode, .goose]
 
     static func installCommand(for type: ACPAgentType) -> String? {
         switch spec(for: type) {
-        case .dedicated(_, let install), .flag(_, let install), .subcommand(_, let install), .always(_, let install):
+        case .dedicated(_, let install), .flag(_, let install), .subcommand(_, _, let install), .always(_, let install):
             return install
         case .none:
             return nil
@@ -1965,7 +2037,7 @@ enum ACPAdapterResolver {
                 adapterLabel: "\(base) \(matched ?? candidates[0])",
                 installCommand: install, usesAgentBinary: true
             )
-        case .subcommand(let name, let install):
+        case .subcommand(let name, let extraArgs, let install):
             var exe = agentExecutable
             if exe == nil { exe = await ACPLoginShellPATH.resolve(type.defaultCommand) }
             var supported = false
@@ -1974,9 +2046,10 @@ enum ACPAdapterResolver {
                 supported = help.range(of: "(^|\\s)\(name)(\\s|$)", options: .regularExpression) != nil
             }
             let base = exe.map { URL(fileURLWithPath: $0).lastPathComponent } ?? type.defaultCommand
+            let labelTokens = [base, name] + extraArgs
             resolution = ACPAdapterResolution(
-                type: type, executable: supported ? exe : nil, arguments: supported ? [name] : [],
-                adapterLabel: "\(base) \(name)", installCommand: install, usesAgentBinary: true
+                type: type, executable: supported ? exe : nil, arguments: supported ? ([name] + extraArgs) : [],
+                adapterLabel: labelTokens.joined(separator: " "), installCommand: install, usesAgentBinary: true
             )
         case .always(let args, let install):
             var exe = agentExecutable

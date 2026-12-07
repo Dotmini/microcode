@@ -9,6 +9,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import MicroCodeAgentKit
 
 // MARK: - Settings Sheet Window Anchor
 
@@ -42,6 +43,7 @@ struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.dismiss) var dismiss
     @StateObject private var modelCatalog = AIModelCatalog.shared
+    @ObservedObject private var agentService = AgentService.shared
     @State private var hostSheetWindow: NSWindow? = nil
     
     // Local state for editing
@@ -444,6 +446,26 @@ struct SettingsView: View {
                 
                 Toggle("Auto-Approve Tool Execution (Files, Shell, Refactor)", isOn: $agentAutoApproveTools)
                     .onChange(of: agentAutoApproveTools) { _ in hasChanges = true }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Reasoning Effort:")
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer()
+                        Picker("", selection: $appState.aiReasoningEffort) {
+                            ForEach(AIReasoningEffort.allCases) { effort in
+                                Text(effort.displayName).tag(effort)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 240)
+                    }
+                    Text(appState.aiReasoningEffort.subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary.opacity(0.8))
+                }
+
+                Toggle("Allow Explicit Model Failover on Outage / Rate Limit (always displays banner)", isOn: $agentService.autoFailoverEnabled)
                 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
@@ -819,6 +841,20 @@ struct SettingsView: View {
                     // Mode Button: Web Subscription (No API)
                     Button {
                         aiKeyMode = "subscription"
+                        let subAuth = SubscriptionAuthManager.shared
+                        let targetProv: SubscriptionProviderType? = subAuth.isConnected(subAuth.activeProvider)
+                            ? subAuth.activeProvider
+                            : subAuth.connectedProviders().first
+                        if let prov = targetProv {
+                            subAuth.activeProvider = prov
+                            UserDefaults.standard.set(prov.rawValue, forKey: "subscriptionActiveProvider")
+                            selectedProvider = prov.aiProviderID
+                            selectedModel = prov.modelInfos.first?.modelID ?? prov.defaultModel
+                        } else if selectedProvider == "local" || selectedProvider == "omni" || selectedProvider.isEmpty {
+                            let fallbackProv = subAuth.activeProvider
+                            selectedProvider = fallbackProv.aiProviderID
+                            selectedModel = fallbackProv.modelInfos.first?.modelID ?? fallbackProv.defaultModel
+                        }
                         hasChanges = true
                     } label: {
                         HStack(spacing: 6) {

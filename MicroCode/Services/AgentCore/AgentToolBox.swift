@@ -14,6 +14,7 @@ import AppKit
 import CoreText
 import PDFKit
 import Darwin
+import MicroCodeAgentKit
 
 // MARK: - Agent Tool Protocol
 
@@ -65,6 +66,17 @@ class AgentToolBox: ObservableObject {
     @Published var executionTarget: AgentExecutionTarget = .local
     private var readCache: [String: (value: String, date: Date)] = [:]
     private let readCacheTTL: TimeInterval = 3
+    private let maxReadCacheEntries = 48
+    private let maxReadCacheBytes = 4_000_000
+    private let maxHistoryResultPreviewChars = 2_048
+
+    /// Purges transient tool caches and trims older execution history on idle/memory pressure.
+    public func purgeCaches() {
+        readCache.removeAll(keepingCapacity: false)
+        if executionHistory.count > 60 {
+            executionHistory.removeFirst(executionHistory.count - 60)
+        }
+    }
     // A compile, dependency install, or first Android build legitimately
     // outlives the old 45 second limit.  The runner reports its state instead
     // of silently cancelling it mid-build; individual shell calls still have
@@ -559,13 +571,31 @@ class AgentToolBox: ObservableObject {
                     }
                 }
             }
-            let execution = ToolExecution(toolName: toolName, params: resolvedParams, result: result, success: true, duration: Date().timeIntervalSince(startTime))
+            let historyPreview = result.count > maxHistoryResultPreviewChars
+                ? String(result.prefix(maxHistoryResultPreviewChars)) + "\n… [truncated \(result.count) chars]"
+                : result
+            let execution = ToolExecution(toolName: toolName, params: resolvedParams, result: historyPreview, success: true, duration: Date().timeIntervalSince(startTime))
             AgentToolTrace.shared.record(tool: toolName, arguments: resolvedParams, success: true, duration: execution.duration, error: nil)
             executionHistory.append(execution)
             if executionHistory.count > 300 { executionHistory.removeFirst(executionHistory.count - 300) }
-            if cacheable { readCache[cacheKey] = (result, Date()) }
+            if cacheable && result.utf8.count <= 512_000 {
+                let now = Date()
+                // Sweep expired entries before insert so read-only sessions never grow unboundedly
+                readCache = readCache.filter { now.timeIntervalSince($0.value.date) < readCacheTTL }
+                var totalBytes = readCache.values.reduce(0) { $0 + $1.value.utf8.count }
+                if readCache.count >= maxReadCacheEntries || totalBytes + result.utf8.count > maxReadCacheBytes {
+                    let oldestKeys = readCache.sorted { $0.value.date < $1.value.date }.map(\.key)
+                    for oldKey in oldestKeys {
+                        guard readCache.count >= maxReadCacheEntries || totalBytes + result.utf8.count > maxReadCacheBytes else { break }
+                        if let removed = readCache.removeValue(forKey: oldKey) {
+                            totalBytes -= removed.value.utf8.count
+                        }
+                    }
+                }
+                readCache[cacheKey] = (result, now)
+            }
             if isMutatingCall {
-                readCache.removeAll(keepingCapacity: true)
+                readCache.removeAll(keepingCapacity: false)
                 if let path = resolvedParams["path"] as? String {
                     TokenOptimizer.shared.invalidateFileRead(path: path)
                     RepoMapService.shared.invalidateFile(path)
@@ -602,8 +632,10 @@ class AgentToolBox: ObservableObject {
             }
             return result
         } catch {
-            let execution = ToolExecution(toolName: toolName, params: params, result: error.localizedDescription, success: false, duration: Date().timeIntervalSince(startTime))
+            let errPreview = String(error.localizedDescription.prefix(maxHistoryResultPreviewChars))
+            let execution = ToolExecution(toolName: toolName, params: params, result: errPreview, success: false, duration: Date().timeIntervalSince(startTime))
             executionHistory.append(execution)
+            if executionHistory.count > 300 { executionHistory.removeFirst(executionHistory.count - 300) }
             AgentToolTrace.shared.record(tool: toolName, arguments: resolvedParams, success: false, duration: execution.duration, error: error.localizedDescription)
             throw error
         }
@@ -801,31 +833,7 @@ class AgentToolBox: ObservableObject {
     }
 
     nonisolated static func isReadOnlyShellCommand(_ command: String) -> Bool {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return true }
-        // Any redirection (> or >>), tee, sed -i, rm, mv, cp, mkdir, touch, chmod, git commit/push/checkout/reset/stash/apply is mutating
-        if trimmed.contains(" >") || trimmed.contains(">>") || trimmed.contains("| tee ") || trimmed.contains("sed -i") {
-            return false
-        }
-        let segments = trimmed
-            .components(separatedBy: CharacterSet(charactersIn: ";&|"))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let readOnlyPrefixes = [
-            "cd ", "ls", "pwd", "wc", "cat ", "head ", "tail ", "grep ", "egrep ", "fgrep ", "rg ",
-            "sed -n", "awk ", "find ", "which ", "whereis ", "type ", "file ", "stat ", "du ", "df ",
-            "echo ", "printf ", "env", "printenv", "uname", "whoami", "date", "ps ", "pgrep ",
-            "git status", "git diff", "git log", "git show", "git branch", "git rev-parse", "git ls-files", "git remote"
-        ]
-        for seg in segments {
-            if seg == "cd" || seg == "ls" || seg == "pwd" || seg == "wc" || seg == "env" || seg == "true" {
-                continue
-            }
-            if !readOnlyPrefixes.contains(where: { seg == $0 || seg.hasPrefix($0) }) {
-                return false
-            }
-        }
-        return true
+        ToolApprovalManager.isReadOnlyShellCommand(command)
     }
 
     /// Executes filesystem, search, and git tools directly on the active Remote Server when executionTarget == .remote
@@ -1410,10 +1418,13 @@ struct CreatePlanTool: AgentTool {
         }
         
         let approved = await ImplementationPlanManager.shared.presentMarkdownPlan(rawMarkdown, title: title)
+        let timedOut = await MainActor.run { ImplementationPlanManager.shared.lastDecisionTimedOut }
         
         if approved {
             AgentExecutionContext.planModeGate?.unlock() // the user approved: edits are allowed from here on
             return "Implementation plan APPROVED by user. You may now proceed with code edits and executing the proposed changes."
+        } else if timedOut {
+            return "Implementation plan is still pending review (review window timed out without an explicit Approve or Reject click). Do NOT modify any files and do NOT claim the user rejected it — briefly note that the plan is ready in the Plan panel and wait for the user's decision."
         } else {
             return "Implementation plan REJECTED by user. Do NOT modify any files. Ask the user for feedback or propose a revised approach."
         }
@@ -2676,10 +2687,11 @@ struct FileReadTool: AgentTool {
             return windowedOutput
         }
         
-        if content.count > 2_000_000 {
-            return String(content.prefix(2_000_000)) + "\n\n... (file truncated at 2M chars, total: \(content.count) chars)"
-        }
-        return content
+        return FileReadLineFormatter.formatWholeFile(
+            content: content,
+            fileName: fileName,
+            maxChars: 2_000_000
+        )
     }
 }
 
@@ -4640,6 +4652,14 @@ struct ShellCommandTool: AgentTool {
         let stderrHandle = stderrPipe.fileHandleForReading
         
         let collector = ProcessOutputCollector()
+        let runId = AgentExecutionContext.toolCallId ?? UUID().uuidString
+        let liveEmitter = LiveShellChunkEmitter(
+            runId: runId,
+            chatId: AgentExecutionContext.chatId,
+            command: command,
+            cwd: targetCwd
+        )
+        defer { liveEmitter.flushAndFinish() }
         let readinessMarkers = [
             "http://localhost:",
             "https://localhost:",
@@ -4668,27 +4688,24 @@ struct ShellCommandTool: AgentTool {
         stdoutHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
             if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            if let str = String(data: chunk, encoding: .utf8), !str.isEmpty {
+            let str = String(data: chunk, encoding: .utf8) ?? String(decoding: chunk, as: UTF8.self)
+            if !str.isEmpty {
                 collector.appendText(str, readinessMarkers: readinessMarkers)
+                liveEmitter.appendText(str, isStderr: false)
             }
         }
         
         stderrHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
             if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            if let str = String(data: chunk, encoding: .utf8), !str.isEmpty {
+            let str = String(data: chunk, encoding: .utf8) ?? String(decoding: chunk, as: UTF8.self)
+            if !str.isEmpty {
                 collector.appendText(str, readinessMarkers: readinessMarkers)
+                liveEmitter.appendText(str, isStderr: true)
             }
         }
         
+        liveEmitter.begin()
         try process.run()
         
         NotificationCenter.default.post(
@@ -4696,6 +4713,7 @@ struct ShellCommandTool: AgentTool {
             object: nil,
             userInfo: [
                 "phase": "started",
+                "runId": runId,
                 "command": command,
                 "cwd": targetCwd
             ]
@@ -4824,6 +4842,151 @@ struct ShellCommandTool: AgentTool {
         return resultMsg
     }
     
+    /// Thread-safe, ~10fps throttled live stdout/stderr emitter (with trailing flush timer)
+    /// so long-running shell commands stream output into the active chat tool card promptly
+    /// without overwhelming MainActor layout.
+    private final class LiveShellChunkEmitter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let runId: String
+        private let chatId: String?
+        private let command: String
+        private let cwd: String
+        private var pending: String = ""
+        private var pendingHasStderr: Bool = false
+        private var trailingFlushScheduled: Bool = false
+        private var started: Bool = false
+        private var finished: Bool = false
+        private var lastFlushUptime: TimeInterval = 0
+        private let flushInterval: TimeInterval = 0.09
+
+        init(runId: String, chatId: String?, command: String, cwd: String) {
+            self.runId = runId
+            self.chatId = chatId
+            self.command = command
+            self.cwd = cwd
+        }
+
+        func begin() {
+            lock.lock()
+            guard !started && !finished else {
+                lock.unlock()
+                return
+            }
+            started = true
+            lock.unlock()
+            let rid = runId, cid = chatId, cmd = command, dir = cwd
+            // Use serial DispatchQueue.main.async so begin -> append -> end always execute in strict FIFO order.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    AgentService.shared.beginLiveShellOutput(chatId: cid, runId: rid, command: cmd, cwd: dir)
+                }
+            }
+        }
+
+        func append(_ data: Data, isStderr: Bool) {
+            guard !data.isEmpty else { return }
+            let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+            appendText(text, isStderr: isStderr)
+        }
+
+        func appendText(_ text: String, isStderr: Bool) {
+            guard !text.isEmpty else { return }
+            var toEmit: String? = nil
+            var emitStderr = isStderr
+            var shouldScheduleTrailing = false
+            lock.lock()
+            if finished {
+                lock.unlock()
+                return
+            }
+            pending += text
+            if isStderr { pendingHasStderr = true }
+            // Cap pending buffer so runaway output never spikes memory
+            if pending.count > 12_000 {
+                pending = String(pending.suffix(8_000))
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if lastFlushUptime == 0 || (now - lastFlushUptime) >= flushInterval || pending.count >= 1_024 {
+                toEmit = pending
+                emitStderr = pendingHasStderr
+                pending = ""
+                pendingHasStderr = false
+                lastFlushUptime = now
+            } else if !trailingFlushScheduled {
+                trailingFlushScheduled = true
+                shouldScheduleTrailing = true
+            }
+            lock.unlock()
+            if let chunk = toEmit {
+                emitChunk(chunk, isStderr: emitStderr)
+            } else if shouldScheduleTrailing {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + flushInterval) { [weak self] in
+                    self?.flushTrailing()
+                }
+            }
+        }
+
+        private func flushTrailing() {
+            var toEmit: String? = nil
+            var emitStderr = false
+            lock.lock()
+            trailingFlushScheduled = false
+            if !finished && !pending.isEmpty {
+                toEmit = pending
+                emitStderr = pendingHasStderr
+                pending = ""
+                pendingHasStderr = false
+                lastFlushUptime = ProcessInfo.processInfo.systemUptime
+            }
+            lock.unlock()
+            if let chunk = toEmit {
+                emitChunk(chunk, isStderr: emitStderr)
+            }
+        }
+
+        func flushAndFinish() {
+            lock.lock()
+            let wasStarted = started
+            finished = true
+            let remaining = pending
+            let emitStderr = pendingHasStderr
+            pending = ""
+            pendingHasStderr = false
+            lock.unlock()
+            if wasStarted && !remaining.isEmpty {
+                emitChunk(remaining, isStderr: emitStderr)
+            }
+            guard wasStarted else { return }
+            let rid = runId, cid = chatId
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    AgentService.shared.endLiveShellOutput(chatId: cid, runId: rid)
+                }
+            }
+        }
+
+        private func emitChunk(_ chunk: String, isStderr: Bool) {
+            let rid = runId, cid = chatId, cmd = command, dir = cwd
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    AgentService.shared.appendLiveShellOutput(chatId: cid, runId: rid, chunk: chunk)
+                }
+            }
+            NotificationCenter.default.post(
+                name: NSNotification.Name("MicroCodeAgentTerminalCommand"),
+                object: nil,
+                userInfo: [
+                    "phase": "output",
+                    "runId": rid,
+                    "command": cmd,
+                    "cwd": dir,
+                    "chunk": chunk,
+                    "stream": isStderr ? "stderr" : "stdout"
+                ]
+            )
+        }
+    }
+
     private func executeStandardCommand(
         process: Process,
         command: String,
@@ -4837,27 +5000,30 @@ struct ShellCommandTool: AgentTool {
         
         let stdoutCollector = ProcessOutputCollector()
         let stderrCollector = ProcessOutputCollector()
+        let runId = AgentExecutionContext.toolCallId ?? UUID().uuidString
+        let liveEmitter = LiveShellChunkEmitter(
+            runId: runId,
+            chatId: AgentExecutionContext.chatId,
+            command: command,
+            cwd: targetCwd
+        )
+        defer { liveEmitter.flushAndFinish() }
         
         stdoutHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
             if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-            } else {
-                stdoutCollector.appendData(chunk)
-            }
+            stdoutCollector.appendData(chunk)
+            liveEmitter.append(chunk, isStderr: false)
         }
         
         stderrHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
             if chunk.isEmpty { handle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-            } else {
-                stderrCollector.appendData(chunk)
-            }
+            stderrCollector.appendData(chunk)
+            liveEmitter.append(chunk, isStderr: true)
         }
         
+        liveEmitter.begin()
         try process.run()
         
         NotificationCenter.default.post(
@@ -4865,6 +5031,7 @@ struct ShellCommandTool: AgentTool {
             object: nil,
             userInfo: [
                 "phase": "started",
+                "runId": runId,
                 "command": command,
                 "cwd": targetCwd
             ]
@@ -5672,9 +5839,9 @@ struct MultiFileReadTool: AgentTool {
                     let content = try String(contentsOf: url, encoding: .utf8)
                     let lines = content.components(separatedBy: "\n")
                     let limited = Array(lines.prefix(maxLines))
-                    let fileContent = limited.joined(separator: "\n")
+                    let fileContent = limited.enumerated().map { "\($0.offset + 1): \($0.element)" }.joined(separator: "\n")
                     let truncated = lines.count > maxLines
-                    var sec = "\n═══ \(url.lastPathComponent) ═══\n" + fileContent
+                    var sec = "\n═══ \(url.lastPathComponent) (Lines 1-\(limited.count) of \(lines.count)) ═══\n" + fileContent
                     if truncated { sec += "\n... (\(lines.count - maxLines) more lines)" }
                     sec += "\n"
                     return (sec, fileContent.count)

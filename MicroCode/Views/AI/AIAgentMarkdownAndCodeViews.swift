@@ -189,17 +189,59 @@ final class MarkdownAttrCache {
     }
 }
 
+/// Value-type styling snapshot for chat message rows & Markdown subviews.
+/// Replacing `@EnvironmentObject var appState: AppState` with this `Equatable` value
+/// prevents unrelated `AppState` mutations (cursor moves, typing, telemetry) from invalidating
+/// every historical message row and defeating `.equatable()`.
+struct ChatRowAppearance: Equatable {
+    var fontName: String = "SF Pro"
+    var fontSize: CGFloat = 13.5
+    var isDark: Bool = true
+    var elevatedBackground: Color = Color(red: 0.14, green: 0.14, blue: 0.16)
+
+    @MainActor
+    static func from(_ appState: AppState) -> ChatRowAppearance {
+        ChatRowAppearance(
+            fontName: appState.agentFontName,
+            fontSize: appState.agentFontSize,
+            isDark: appState.appTheme.isDark,
+            elevatedBackground: Color(nsColor: appState.appTheme.elevatedBackground)
+        )
+    }
+}
+
+private struct ChatRowAppearanceKey: EnvironmentKey {
+    static let defaultValue = ChatRowAppearance()
+}
+
+extension EnvironmentValues {
+    var chatRowAppearance: ChatRowAppearance {
+        get { self[ChatRowAppearanceKey.self] }
+        set { self[ChatRowAppearanceKey.self] = newValue }
+    }
+}
+
+extension MarkdownAttrCache {
+    @MainActor
+    static func handleOpenURL(_ url: URL) -> OpenURLAction.Result {
+        if let appState = AppState.shared {
+            return handleOpenURL(url, appState: appState)
+        }
+        return .systemAction
+    }
+}
+
 /// Renders inline markdown (bold, italic, code, links)
 struct MarkdownTextView: View, Equatable {
     let text: String
-    @EnvironmentObject var appState: AppState
+    @Environment(\.chatRowAppearance) private var appearance
     
     static func == (lhs: MarkdownTextView, rhs: MarkdownTextView) -> Bool {
         return lhs.text == rhs.text
     }
     
     private var fontSize: CGFloat {
-        appState.agentFontSize
+        appearance.fontSize
     }
     
     static func resolvedFont(name: String, size: CGFloat) -> Font {
@@ -210,16 +252,17 @@ struct MarkdownTextView: View, Equatable {
     }
     
     var body: some View {
-        let font = Self.resolvedFont(name: appState.agentFontName, size: fontSize)
+        let font = Self.resolvedFont(name: appearance.fontName, size: fontSize)
         let attr = MarkdownAttrCache.getOrParse(text, fontSize: fontSize)
         Text(attr)
             .font(font)
             .frame(maxWidth: .infinity, alignment: .leading)
             .foregroundColor(.primary)
             .lineSpacing(5)
+            .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
             .environment(\.openURL, OpenURLAction { url in
-                MarkdownAttrCache.handleOpenURL(url, appState: appState)
+                MarkdownAttrCache.handleOpenURL(url)
             })
     }
 }
@@ -228,7 +271,7 @@ struct MarkdownTextView: View, Equatable {
 struct HeadingView: View {
     let level: Int
     let content: String
-    @EnvironmentObject var appState: AppState
+    @Environment(\.chatRowAppearance) private var appearance
     
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -240,7 +283,7 @@ struct HeadingView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .environment(\.openURL, OpenURLAction { url in
-                    MarkdownAttrCache.handleOpenURL(url, appState: appState)
+                    MarkdownAttrCache.handleOpenURL(url)
                 })
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -254,7 +297,7 @@ struct HeadingView: View {
     }
     
     private var fontSize: CGFloat {
-        let base = appState.agentFontSize
+        let base = appearance.fontSize
         switch level {
         case 1: return base * 1.52
         case 2: return base * 1.30
@@ -272,7 +315,6 @@ struct HeadingView: View {
 /// Renders a full multi-block Markdown document (.md files like task.md, implement.md, walkthrough.md, README.md) as formatted rich text
 struct RenderedMarkdownDocumentView: View, Equatable {
     let markdown: String
-    @EnvironmentObject var appState: AppState
     
     static func == (lhs: RenderedMarkdownDocumentView, rhs: RenderedMarkdownDocumentView) -> Bool {
         lhs.markdown == rhs.markdown
@@ -281,7 +323,7 @@ struct RenderedMarkdownDocumentView: View, Equatable {
     var body: some View {
         let blocks = MessageContentParser.parse(markdown)
         Group {
-            if blocks.count > 6 {
+            if blocks.count > 80 {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     renderedBlocks(blocks)
                 }
@@ -292,7 +334,7 @@ struct RenderedMarkdownDocumentView: View, Equatable {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
-            MarkdownAttrCache.handleOpenURL(url, appState: appState)
+            MarkdownAttrCache.handleOpenURL(url)
         })
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -341,7 +383,7 @@ struct RenderedMarkdownDocumentView: View, Equatable {
 struct ListView: View {
     let items: [String]
     let isOrdered: Bool
-    @EnvironmentObject var appState: AppState
+    @Environment(\.chatRowAppearance) private var appearance
     
     private var hasCheckboxItems: Bool {
         items.contains { raw in
@@ -365,19 +407,19 @@ struct ListView: View {
                     marker.foregroundColor = .secondary
                     combined.append(marker)
                     let body = String(afterIndent[subMarkerRange.upperBound...])
-                    combined.append(MarkdownAttrCache.getOrParse(body, fontSize: appState.agentFontSize))
+                    combined.append(MarkdownAttrCache.getOrParse(body, fontSize: appearance.fontSize))
                 } else {
                     var marker = AttributedString(String(indentSpaces) + "◦  ")
                     marker.foregroundColor = .secondary
                     combined.append(marker)
-                    combined.append(MarkdownAttrCache.getOrParse(afterIndent, fontSize: appState.agentFontSize))
+                    combined.append(MarkdownAttrCache.getOrParse(afterIndent, fontSize: appearance.fontSize))
                 }
             } else {
                 topLevelOrder += 1
                 var marker = AttributedString(isOrdered ? "\(topLevelOrder).  " : "•  ")
                 marker.foregroundColor = .secondary
                 combined.append(marker)
-                combined.append(MarkdownAttrCache.getOrParse(rawItem, fontSize: appState.agentFontSize))
+                combined.append(MarkdownAttrCache.getOrParse(rawItem, fontSize: appearance.fontSize))
             }
         }
         return combined
@@ -386,14 +428,15 @@ struct ListView: View {
     var body: some View {
         if !hasCheckboxItems {
             // Single contiguous Text so users can drag-select across multiple bullets and Cmd+C in one stroke
-            let font = MarkdownTextView.resolvedFont(name: appState.agentFontName, size: appState.agentFontSize)
+            let font = MarkdownTextView.resolvedFont(name: appearance.fontName, size: appearance.fontSize)
             Text(unifiedListAttributedString)
                 .font(font)
                 .foregroundColor(.primary)
                 .lineSpacing(6)
+                .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .environment(\.openURL, OpenURLAction { url in
-                    MarkdownAttrCache.handleOpenURL(url, appState: appState)
+                    MarkdownAttrCache.handleOpenURL(url)
                 })
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, 8)
@@ -406,7 +449,7 @@ struct ListView: View {
                     if trimmedItem.hasPrefix("[x] ") || trimmedItem.hasPrefix("[X] ") {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "checkmark.square.fill")
-                                .font(.system(size: appState.agentFontSize, weight: .semibold))
+                                .font(.system(size: appearance.fontSize, weight: .semibold))
                                 .foregroundColor(.accentColor)
                                 .padding(.top, 2)
                             MarkdownTextView(text: String(trimmedItem.dropFirst(4)))
@@ -414,7 +457,7 @@ struct ListView: View {
                     } else if trimmedItem.hasPrefix("[ ] ") {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "square")
-                                .font(.system(size: appState.agentFontSize, weight: .regular))
+                                .font(.system(size: appearance.fontSize, weight: .regular))
                                 .foregroundColor(.secondary)
                                 .padding(.top, 2)
                             MarkdownTextView(text: String(trimmedItem.dropFirst(4)))
@@ -422,7 +465,7 @@ struct ListView: View {
                     } else {
                         HStack(alignment: .top, spacing: 8) {
                             Text(isOrdered ? "\(index + 1)." : "•")
-                                .font(.system(size: appState.agentFontSize, weight: .semibold))
+                                .font(.system(size: appearance.fontSize, weight: .semibold))
                                 .foregroundColor(.secondary)
                                 .frame(width: isOrdered ? 24 : 14, alignment: .trailing)
                             
@@ -440,7 +483,7 @@ struct ListView: View {
 /// Renders blockquote & GitHub-style Alerts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`)
 struct BlockquoteView: View {
     let content: String
-    @EnvironmentObject var appState: AppState
+    @Environment(\.chatRowAppearance) private var appearance
 
     private struct CalloutStyle {
         let accent: Color
@@ -485,7 +528,7 @@ struct BlockquoteView: View {
 
     var body: some View {
         let resolved = callout
-        let font = MarkdownTextView.resolvedFont(name: appState.agentFontName, size: appState.agentFontSize)
+        let font = MarkdownTextView.resolvedFont(name: appearance.fontName, size: appearance.fontSize)
         HStack(alignment: .top, spacing: 0) {
             Rectangle()
                 .fill(resolved.accent.opacity(0.85))
@@ -503,7 +546,7 @@ struct BlockquoteView: View {
                 }
 
                 if !resolved.cleanedBody.isEmpty {
-                    Text(MarkdownAttrCache.getOrParse(resolved.cleanedBody, fontSize: appState.agentFontSize))
+                    Text(MarkdownAttrCache.getOrParse(resolved.cleanedBody, fontSize: appearance.fontSize))
                         .font(font)
                         .foregroundColor(.primary.opacity(0.88))
                         .tint(.accentColor)
@@ -511,7 +554,7 @@ struct BlockquoteView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                         .environment(\.openURL, OpenURLAction { url in
-                            MarkdownAttrCache.handleOpenURL(url, appState: appState)
+                            MarkdownAttrCache.handleOpenURL(url)
                         })
                 }
             }
@@ -2152,7 +2195,7 @@ struct HTMLBlockView: View {
 struct TableBlockView: View, Equatable {
     let headers: [String]
     let rows: [[String]]
-    @EnvironmentObject var appState: AppState
+    @Environment(\.chatRowAppearance) private var appearance
     @State private var copiedTable: Bool = false
     @State private var measuredWidth: CGFloat = 520
 
@@ -2250,8 +2293,8 @@ struct TableBlockView: View, Equatable {
     @ViewBuilder
     private func tableGridContent(columnWidths: [CGFloat]) -> some View {
         let totalW = columnWidths.reduce(0, +) + CGFloat(max(0, columnWidths.count - 1))
-        let cellFontSize = max(11.5, appState.agentFontSize - 0.5)
-        let cellFont = MarkdownTextView.resolvedFont(name: appState.agentFontName, size: cellFontSize)
+        let cellFontSize = max(11.5, appearance.fontSize - 0.5)
+        let cellFont = MarkdownTextView.resolvedFont(name: appearance.fontName, size: cellFontSize)
 
         VStack(alignment: .leading, spacing: 0) {
             // Header Row
@@ -2376,7 +2419,7 @@ struct TableBlockView: View, Equatable {
         }
         .padding(.vertical, 4)
         .environment(\.openURL, OpenURLAction { url in
-            MarkdownAttrCache.handleOpenURL(url, appState: appState)
+            MarkdownAttrCache.handleOpenURL(url)
         })
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
@@ -2683,7 +2726,7 @@ struct DynamicTag: Equatable {
 
 // MARK: - Purpose-Built Agent Mode Diff & Code Block (120fps Metal Rasterized, Zero Nested ScrollView)
 
-fileprivate struct AgentParsedDiffBlock {
+struct AgentParsedDiffBlock {
     struct Line: Identifiable {
         enum Kind {
             case addition
@@ -2708,7 +2751,7 @@ fileprivate struct AgentParsedDiffBlock {
     let lines: [Line]
 }
 
-fileprivate final class AgentCodeAndDiffCache {
+final class AgentCodeAndDiffCache {
     private static var diffCache: [Int: AgentParsedDiffBlock] = [:]
     private static let lock = NSLock()
     

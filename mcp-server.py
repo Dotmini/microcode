@@ -1021,13 +1021,18 @@ def tool_computer_use_capture(args: dict):
     output_path = args.get("output_path", "/tmp/microcode_screenshot.png")
     set_of_mark = bool(args.get("set_of_mark", False))
     include_image = bool(args.get("include_image", True))
-    res = engine.observe(
-        app=args.get("app"),
-        window_id=args.get("window_id"),
-        set_of_mark=set_of_mark,
-        output_path=output_path,
-        include_image=include_image,
-    )
+    payload = {
+        "action": "capture",
+        "set_of_mark": set_of_mark,
+        "output_path": output_path,
+        "include_image": include_image,
+        "include_marks": bool(args.get("include_marks", set_of_mark)),
+    }
+    if args.get("app"):
+        payload["app"] = args["app"]
+    if args.get("window_id") is not None:
+        payload["window_id"] = int(args["window_id"])
+    res = engine.call_native(payload)
     return _format_multimodal_computer_use_response(res)
 
 def tool_computer_use_live_test(args: dict):

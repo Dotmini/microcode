@@ -188,12 +188,12 @@ final class AIStreamingThreeDotsNSView: NSView {
     }
 
     private func updateDotColors() {
-        var accent: CGColor = NSColor.controlAccentColor.cgColor
+        var dotColor: CGColor = NSColor.labelColor.withAlphaComponent(0.55).cgColor
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            accent = NSColor.controlAccentColor.cgColor
+            dotColor = NSColor.labelColor.withAlphaComponent(0.55).cgColor
         }
         for dot in dotLayers {
-            dot.backgroundColor = accent
+            dot.backgroundColor = dotColor
         }
     }
 

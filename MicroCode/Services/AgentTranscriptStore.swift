@@ -7,6 +7,9 @@
 //
 
 import Foundation
+#if canImport(MicroCodeAgentKit)
+import MicroCodeAgentKit
+#endif
 
 struct TranscriptManifest: Codable {
     struct Entry: Codable, Hashable {
@@ -26,9 +29,11 @@ final class AgentTranscriptStore {
     static let shared = AgentTranscriptStore()
 
     private let fileManager = FileManager.default
+    private let baseDirectory: URL?
     private let ioQueue = DispatchQueue(label: "com.dotmini.microcode.transcript-io", qos: .utility)
     private let lock = NSLock()
     private var manifestCache: [String: TranscriptManifest] = [:]
+    private var deletedChatKeys: Set<String> = []
     private var messageDigestCache: [String: Int] = [:]
 
     private let encoder: JSONEncoder = {
@@ -36,22 +41,18 @@ final class AgentTranscriptStore {
         encoder.outputFormatting = [.sortedKeys]
         return encoder
     }()
-    private let decoder = JSONDecoder()
 
-    private init() {}
+    init(baseDirectory: URL? = nil) {
+        self.baseDirectory = baseDirectory
+    }
 
     private func cacheKey(chatID: String, scope: AgentSessionScope) -> String {
         "\(scope.rawValue):\(chatID)"
     }
 
-    private func messageDigest(_ message: AgentMessageData) -> Int {
+    func messageDigest(_ message: AgentMessageData) -> Int {
         var hasher = Hasher()
-        hasher.combine(message.id)
-        hasher.combine(message.role)
-        hasher.combine(message.content.count)
-        hasher.combine(String(message.content.suffix(256)))
-        hasher.combine(message.toolResults?.count ?? 0)
-        hasher.combine(message.attachments)
+        hasher.combine(message)
         return hasher.finalize()
     }
 
@@ -70,10 +71,11 @@ final class AgentTranscriptStore {
         }
 
         lock.lock()
-        var current = manifestCache[cKey] ?? manifestFromDisk(chatID: chatID, scope: scope) ?? TranscriptManifest()
+        let wasDeleted = deletedChatKeys.contains(cKey)
+        var current = manifestCache[cKey] ?? (wasDeleted ? nil : manifestFromDisk(chatID: chatID, scope: scope)) ?? TranscriptManifest()
         var known = Dictionary(uniqueKeysWithValues: current.entries.map { ($0.id, $0) })
         var dirtyMessages: [AgentMessageData] = []
-        var manifestChanged = false
+        var manifestChanged = wasDeleted
 
         for message in messages {
             let mKey = "\(cKey):\(message.id)"
@@ -107,6 +109,7 @@ final class AgentTranscriptStore {
             }
             current.updatedAt = Date()
             manifestCache[cKey] = current
+            deletedChatKeys.remove(cKey)
         }
         let snapshotManifest = current
         let totalCount = current.entries.count
@@ -157,8 +160,11 @@ final class AgentTranscriptStore {
 
     func remove(chatID: String, scope: AgentSessionScope) {
         let cKey = cacheKey(chatID: chatID, scope: scope)
+        let digestPrefix = "\(cKey):"
         lock.lock()
         manifestCache.removeValue(forKey: cKey)
+        deletedChatKeys.insert(cKey)
+        messageDigestCache = messageDigestCache.filter { !$0.key.hasPrefix(digestPrefix) }
         lock.unlock()
         ioQueue.async { [weak self] in
             guard let self = self else { return }
@@ -175,7 +181,8 @@ final class AgentTranscriptStore {
             messageDigestCache.removeValue(forKey: "\(cKey):\(id)")
         }
         var updatedManifest: TranscriptManifest?
-        if var current = manifestCache[cKey] ?? manifestFromDisk(chatID: chatID, scope: scope) {
+        let existing = manifestCache[cKey] ?? (deletedChatKeys.contains(cKey) ? nil : manifestFromDisk(chatID: chatID, scope: scope))
+        if var current = existing {
             current.entries.removeAll { idSet.contains($0.id) }
             current.updatedAt = Date()
             manifestCache[cKey] = current
@@ -195,9 +202,10 @@ final class AgentTranscriptStore {
     }
 
     private func load(entries: [TranscriptManifest.Entry], chatID: String, scope: AgentSessionScope) -> [AgentMessageData] {
-        entries.compactMap { entry in
+        let localDecoder = JSONDecoder()
+        return entries.compactMap { entry in
             guard let data = try? Data(contentsOf: messageURL(messageID: entry.id, chatID: chatID, scope: scope)) else { return nil }
-            return try? decoder.decode(AgentMessageData.self, from: data)
+            return try? localDecoder.decode(AgentMessageData.self, from: data)
         }
     }
 
@@ -207,6 +215,10 @@ final class AgentTranscriptStore {
         if let cached = manifestCache[cKey] {
             lock.unlock()
             return cached
+        }
+        if deletedChatKeys.contains(cKey) {
+            lock.unlock()
+            return nil
         }
         let disk = manifestFromDisk(chatID: chatID, scope: scope)
         if let disk = disk {
@@ -219,7 +231,7 @@ final class AgentTranscriptStore {
     private func manifestFromDisk(chatID: String, scope: AgentSessionScope) -> TranscriptManifest? {
         let url = chatDirectory(chatID: chatID, scope: scope).appendingPathComponent("manifest.json")
         guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? decoder.decode(TranscriptManifest.self, from: data)
+        return try? JSONDecoder().decode(TranscriptManifest.self, from: data)
     }
 
     private func saveManifest(_ manifest: TranscriptManifest, chatID: String, scope: AgentSessionScope) {
@@ -234,6 +246,11 @@ final class AgentTranscriptStore {
     }
 
     private func chatDirectory(chatID: String, scope: AgentSessionScope) -> URL {
+        if let baseDirectory {
+            return baseDirectory
+                .appendingPathComponent(scope.rawValue, isDirectory: true)
+                .appendingPathComponent(safeFileComponent(chatID), isDirectory: true)
+        }
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
         return appSupport

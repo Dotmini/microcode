@@ -342,13 +342,7 @@ struct WebSubscriptionLoginSheet: View {
                             await SubscriptionAuthManager.shared.detectLocalCLISessions()
                             await MainActor.run {
                                 if let acc = SubscriptionAuthManager.shared.getAccount(.claude) {
-                                    SubscriptionAuthManager.shared.activeProvider = .claude
-                                    UserDefaults.standard.set(SubscriptionProviderType.claude.rawValue, forKey: "subscriptionActiveProvider")
-                                    UserDefaults.standard.set("subscription", forKey: "aiKeyMode")
-                                    UserDefaults.standard.set(SubscriptionProviderType.claude.aiProviderID, forKey: "aiProvider")
-                                    if let firstModel = SubscriptionProviderType.claude.modelInfos.first?.modelID {
-                                        UserDefaults.standard.set(firstModel, forKey: "aiModel")
-                                    }
+                                    syncConnectedProviderToAppState(provider: .claude)
                                     detectedUser = acc.emailOrUser
                                     isSuccess = true
                                     isScanning = false
@@ -648,12 +642,21 @@ struct WebSubscriptionLoginSheet: View {
             sessionToken: token,
             source: "Web Sign-In (1-Click)"
         )
+        let resolvedModel = provider.modelInfos.first?.modelID ?? provider.defaultModel
         SubscriptionAuthManager.shared.activeProvider = provider
         UserDefaults.standard.set(provider.rawValue, forKey: "subscriptionActiveProvider")
         UserDefaults.standard.set("subscription", forKey: "aiKeyMode")
+        UserDefaults.standard.set("subscription", forKey: "lastNativeKeyMode")
         UserDefaults.standard.set(provider.aiProviderID, forKey: "aiProvider")
-        if let firstModel = provider.modelInfos.first?.modelID {
-            UserDefaults.standard.set(firstModel, forKey: "aiModel")
+        UserDefaults.standard.set(resolvedModel, forKey: "aiModel")
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                applyConnectedProviderToAppState(provider: provider, model: resolvedModel)
+            }
+        } else {
+            Task { @MainActor in
+                applyConnectedProviderToAppState(provider: provider, model: resolvedModel)
+            }
         }
         
         isSuccess = true
@@ -669,6 +672,34 @@ struct WebSubscriptionLoginSheet: View {
                 timer.invalidate()
                 dismiss()
             }
+        }
+    }
+
+    @MainActor
+    private func syncConnectedProviderToAppState(provider: SubscriptionProviderType) {
+        let resolvedModel = provider.modelInfos.first?.modelID ?? provider.defaultModel
+        SubscriptionAuthManager.shared.activeProvider = provider
+        UserDefaults.standard.set(provider.rawValue, forKey: "subscriptionActiveProvider")
+        UserDefaults.standard.set("subscription", forKey: "aiKeyMode")
+        UserDefaults.standard.set("subscription", forKey: "lastNativeKeyMode")
+        UserDefaults.standard.set(provider.aiProviderID, forKey: "aiProvider")
+        UserDefaults.standard.set(resolvedModel, forKey: "aiModel")
+        applyConnectedProviderToAppState(provider: provider, model: resolvedModel)
+    }
+
+    @MainActor
+    private func applyConnectedProviderToAppState(provider: SubscriptionProviderType, model: String) {
+        var seen = Set<ObjectIdentifier>()
+        for state in AppState.activeInstances.allObjects {
+            seen.insert(ObjectIdentifier(state))
+            state.aiProvider = provider.aiProviderID
+            state.aiModel = model
+            state.saveSettings()
+        }
+        if let sharedState = AppState.shared, !seen.contains(ObjectIdentifier(sharedState)) {
+            sharedState.aiProvider = provider.aiProviderID
+            sharedState.aiModel = model
+            sharedState.saveSettings()
         }
     }
 }

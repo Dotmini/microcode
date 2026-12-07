@@ -710,12 +710,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         ReportLogManager.shared.log("App Terminating", type: .info)
-        AgentService.shared.saveChats()
+        AgentService.shared.saveChats(touchUpdatedAt: false)
         AgentService.shared.saveArx()
         PhoneCompanionService.shared.stopOnlineTunnel()
         LocalLLMGatewayService.shared.stopWorldwideTunnel()
         CollaborationService.shared.stopOnlineTunnel()
         DevPortTunnelService.shared.stopAllTunnels()
+        OpenThaiOCREngine.shared.stopDaemon()
+        AgentDesktopFFILoader.shared.evictAllSessions()
+        ExternalMCPManager.shared.stopAll()
+        ExtensionHostService.shared.deactivateAll()
+        UniversalAppPreviewBridge.shared.stopRunningPreview(resetCanvas: false)
         for (_, client) in LSPManager.shared.activeClients {
             client.stop()
         }

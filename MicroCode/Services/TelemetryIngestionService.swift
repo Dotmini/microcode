@@ -124,58 +124,69 @@ final class TelemetryIngestionService: ObservableObject {
         }
     }
     
-    private func pollDockerContainers() async {
+    private nonisolated static func runDockerCommand(_ arguments: [String]) -> (status: Int32, stdout: String, stderr: String)? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["docker", "ps", "--format", "{{.Names}}"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-        
+        process.arguments = arguments
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
         do {
             try process.run()
-            process.waitUntilExit()
-            
-            guard process.terminationStatus == 0 else { return }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
-            let containers = output.components(separatedBy: "\n").filter { !$0.isEmpty }
-            
-            for container in containers {
-                await fetchDockerLogs(container: container, tail: 5)
-            }
         } catch {
-            // Docker not available
+            return nil
+        }
+        // Drain both pipes concurrently before waitUntilExit() to avoid 64KB pipe deadlock and keep MainActor unblocked
+        var outData = Data()
+        var errData = Data()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.wait()
+        process.waitUntilExit()
+        return (
+            process.terminationStatus,
+            String(data: outData, encoding: .utf8) ?? "",
+            String(data: errData, encoding: .utf8) ?? ""
+        )
+    }
+
+    private func pollDockerContainers() async {
+        let result = await Task.detached(priority: .utility) {
+            Self.runDockerCommand(["docker", "ps", "--format", "{{.Names}}"])
+        }.value
+        guard let result, result.status == 0 else { return }
+        let containers = result.stdout.components(separatedBy: "\n").filter { !$0.isEmpty }
+        for container in containers {
+            await fetchDockerLogs(container: container, tail: 5)
         }
     }
     
     private func fetchDockerLogs(container: String, tail: Int) async {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["docker", "logs", "--tail", "\(tail)", "--since", "10s", container]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        let errPipe = Pipe()
-        process.standardError = errPipe
-        
-        do {
-            try process.run()
-            process.waitUntilExit()
-            
-            let stdout = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            let combined = stdout + stderr
-            
-            for line in combined.components(separatedBy: "\n") where !line.isEmpty {
-                let level = detectLogLevel(line)
-                let event = RuntimeTelemetryEvent(
-                    id: UUID(),
-                    source: .docker,
-                    timestamp: Date(),
-                    level: level,
-                    service: container,
-                    message: line,
-                    stackTrace: nil,
+        let result = await Task.detached(priority: .utility) {
+            Self.runDockerCommand(["docker", "logs", "--tail", "\(tail)", "--since", "10s", container])
+        }.value
+        guard let result else { return }
+        let combined = result.stdout + result.stderr
+        for line in combined.components(separatedBy: "\n") where !line.isEmpty {
+            let level = detectLogLevel(line)
+            let event = RuntimeTelemetryEvent(
+                id: UUID(),
+                source: .docker,
+                timestamp: Date(),
+                level: level,
+                service: container,
+                message: line,
+                stackTrace: nil,
                     metadata: ["container": container]
                 )
                 
@@ -189,64 +200,54 @@ final class TelemetryIngestionService: ObservableObject {
                     }
                 }
             }
-        } catch { }
     }
     
     private func captureDockerCrash(container: String, errorLine: String) async {
-        // Get full logs for crash context
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["docker", "logs", "--tail", "50", container]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
+        // Get full logs for crash context off MainActor
+        let result = await Task.detached(priority: .utility) {
+            Self.runDockerCommand(["docker", "logs", "--tail", "50", container])
+        }.value
+        guard let result else { return }
+        let output = result.stdout + result.stderr
+        let lines = output.components(separatedBy: "\n")
         
-        do {
-            try process.run()
-            process.waitUntilExit()
-            
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
-            let lines = output.components(separatedBy: "\n")
-            
-            // Extract stack trace (lines starting with "at " or containing file:line patterns)
-            let stackLines = lines.filter { line in
-                line.trimmingCharacters(in: .whitespaces).hasPrefix("at ") ||
-                line.contains("File \"") || // Python
-                line.contains(".go:") ||     // Go
-                line.contains(".rs:") ||     // Rust
-                line.contains(".java:") ||   // Java
-                line.contains(".js:") ||     // JavaScript
-                line.contains(".swift:")     // Swift
-            }
-            
-            let crash = CrashContext(
-                id: UUID(),
-                service: container,
-                timestamp: Date(),
-                stackTrace: stackLines.isEmpty ? errorLine : stackLines.joined(separator: "\n"),
-                exitCode: nil,
-                signal: errorLine.contains("SIGSEGV") ? "SIGSEGV" :
-                        errorLine.contains("SIGABRT") ? "SIGABRT" :
-                        errorLine.contains("SIGKILL") ? "SIGKILL" : nil,
-                lastLogs: Array(lines.suffix(20)),
-                memoryUsageMB: nil,
-                cpuUsagePercent: nil,
-                containerImage: nil,
-                environment: [:]
-            )
-            
-            crashes.append(crash)
-            
-            // Record in Flight Recorder
-            FlightRecorder.shared.record(
-                actor: .system,
-                action: .agentError,
-                target: AuditTarget(type: "telemetry", path: container),
-                details: "Crash detected: \(String(errorLine.prefix(200)))",
-                metadata: ["source": "docker", "container": container]
-            )
-        } catch { }
+        // Extract stack trace (lines starting with "at " or containing file:line patterns)
+        let stackLines = lines.filter { line in
+            line.trimmingCharacters(in: .whitespaces).hasPrefix("at ") ||
+            line.contains("File \"") || // Python
+            line.contains(".go:") ||     // Go
+            line.contains(".rs:") ||     // Rust
+            line.contains(".java:") ||   // Java
+            line.contains(".js:") ||     // JavaScript
+            line.contains(".swift:")     // Swift
+        }
+        
+        let crash = CrashContext(
+            id: UUID(),
+            service: container,
+            timestamp: Date(),
+            stackTrace: stackLines.isEmpty ? errorLine : stackLines.joined(separator: "\n"),
+            exitCode: nil,
+            signal: errorLine.contains("SIGSEGV") ? "SIGSEGV" :
+                    errorLine.contains("SIGABRT") ? "SIGABRT" :
+                    errorLine.contains("SIGKILL") ? "SIGKILL" : nil,
+            lastLogs: Array(lines.suffix(20)),
+            memoryUsageMB: nil,
+            cpuUsagePercent: nil,
+            containerImage: nil,
+            environment: [:]
+        )
+        
+        crashes.append(crash)
+        
+        // Record in Flight Recorder
+        FlightRecorder.shared.record(
+            actor: .system,
+            action: .agentError,
+            target: AuditTarget(type: "telemetry", path: container),
+            details: "Crash detected: \(String(errorLine.prefix(200)))",
+            metadata: ["source": "docker", "container": container]
+        )
     }
     
     // MARK: - OpenTelemetry HTTP Endpoint

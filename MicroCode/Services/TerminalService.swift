@@ -129,9 +129,21 @@ class TerminalService: ObservableObject {
         }
     }
     
+    deinit {
+        stop()
+    }
+
     func stop() {
+        outputPipe?.fileHandleForReading.readabilityHandler = nil
+        errorPipe?.fileHandleForReading.readabilityHandler = nil
+        try? inputPipe?.fileHandleForWriting.close()
+        try? outputPipe?.fileHandleForReading.close()
+        try? errorPipe?.fileHandleForReading.close()
         process?.terminate()
         process = nil
+        inputPipe = nil
+        outputPipe = nil
+        errorPipe = nil
         isRunning = false
     }
     

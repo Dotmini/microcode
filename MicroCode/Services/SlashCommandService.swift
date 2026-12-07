@@ -16,7 +16,6 @@ enum SlashCommandType: String, CaseIterable, Identifiable {
     case arx = "arx"
     case compare = "compare"
     case squad = "squad"
-    case pns = "pns"
     case search = "search"
     case terminal = "terminal"
     case help = "help"
@@ -40,7 +39,6 @@ enum SlashCommandType: String, CaseIterable, Identifiable {
         case .arx: return "Export, import, or apply patch from a Portable .ARX Agent Capsule"
         case .compare: return "Compare responses from 2 AI models side-by-side"
         case .squad: return "Configure or launch multi-agent specialist team"
-        case .pns: return "Open PNS 24/7 Neural System Console or dispatch a 24/7 marathon mission"
         case .search: return "Search workspace for query"
         case .terminal: return "Include last terminal output"
         case .help: return "Show list of all slash commands"
@@ -64,7 +62,6 @@ enum SlashCommandType: String, CaseIterable, Identifiable {
         case .arx: return "shippingbox.fill"
         case .compare: return "rectangle.split.2x1"
         case .squad: return "square.stack.3d.up"
-        case .pns: return "point.3.connected.trianglepath.dotted"
         case .search: return "magnifyingglass"
         case .terminal: return "terminal"
         case .help: return "info.circle"
@@ -159,8 +156,6 @@ class SlashCommandService: ObservableObject {
             return argument
         case .squad:
             return argument
-        case .pns:
-            return argument
         case .search:
             return "Search the workspace and analyze results for: \(argument)"
         case .terminal:
@@ -169,26 +164,7 @@ class SlashCommandService: ObservableObject {
             return "Available Commands:\n" + SlashCommandType.allCases.map { "- `/\($0.rawValue)` — \($0.description)" }.joined(separator: "\n")
         case .plan:
             let trimmedArg = argument.trimmingCharacters(in: .whitespacesAndNewlines)
-            let objective = trimmedArg.isEmpty ? "the requested task" : trimmedArg
-            return """
-            [PLAN MODE — MANDATORY DEEP ANALYSIS BEFORE PLANNING (ห้ามมั่วเด็ดขาด)]:
-            Objective: \(objective)
-
-            EXECUTION INSTRUCTIONS:
-            1. PHASE 1: THOROUGH RESEARCH & EXPLORATION FIRST:
-               - You MUST inspect and read the actual workspace codebase using read tools (`list_directory_tree`, `file_read`, `grep_search`, `find_symbol`, `git_status`) to understand existing architecture, dependencies, data models, and logic flow.
-               - NEVER invent file paths or write generic boilerplate steps (such as "Phase 1: Baseline Analysis", "1.1 Inspect files").
-               - The plan MUST be grounded in REAL files, REAL functions, and REAL changes discovered during research.
-            2. PHASE 2: STRUCTURED & CONCRETE IMPLEMENTATION PLAN:
-               - Formulate a detailed plan referencing exact file paths with explicit tags: `[NEW]`, `[MODIFY]`, or `[DELETE]`.
-               - Detail specific methods, structs, and logic changes.
-               - Specify Open Questions & architectural risks.
-               - Specify exact verification commands (e.g. `xcodebuild`, `cargo test`, `swift test`).
-            3. PHASE 3: PRESENT FOR USER APPROVAL:
-               - Present the plan using `create_plan(title: ..., markdown: ...)` and WAIT for user approval.
-            4. ABSOLUTE ZERO CODE MUTATION:
-               - STRICTLY DO NOT edit or modify any files until the user explicitly clicks Approve.
-            """
+            return trimmedArg.isEmpty ? "/plan" : "/plan \(trimmedArg)"
         case .task:
             return nil
         }

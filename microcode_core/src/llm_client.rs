@@ -1,5 +1,19 @@
 use serde_json::json;
+use std::sync::OnceLock;
+use std::time::Duration;
 use crate::CoreError;
+
+static GHOST_TEXT_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn ghost_text_client() -> &'static reqwest::Client {
+    GHOST_TEXT_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
 
 #[uniffi::export]
 pub async fn fetch_ghost_text(
@@ -26,7 +40,7 @@ pub async fn fetch_ghost_text(
         "stop": ["\n\n", "<|endoftext|>", "<|file_separator|>", "```", "<｜end of sentence｜>"]
     });
 
-    let client = reqwest::Client::new();
+    let client = ghost_text_client();
     
     // Convert /chat/completions endpoint to /completions if necessary
     let url = endpoint.replace("/chat/completions", "/completions");

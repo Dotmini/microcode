@@ -121,7 +121,8 @@ public final class SubscriptionHealthProbe: ObservableObject {
                     model: model,
                     apiKey: "",
                     tools: nil,
-                    keyModeOverride: "subscription"
+                    keyModeOverride: "subscription",
+                    subscriptionProviderOverride: provider
                 )
             }
             let ms = Int(Date().timeIntervalSince(started) * 1000)

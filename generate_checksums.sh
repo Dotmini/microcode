@@ -13,6 +13,7 @@ rm -f "$CHECKSUM_FILE"
 echo "📁 Generating checksums..."
 
 find MicroCode -name "*.swift" -type f | sort | while read f; do shasum -a 256 "$f" >> "$CHECKSUM_FILE"; done
+find Sources/MicroCodeAgentKit -name "*.swift" -type f 2>/dev/null | sort | while read f; do shasum -a 256 "$f" >> "$CHECKSUM_FILE"; done
 find MicroCodeSupport \( -name "*.mm" -o -name "*.m" -o -name "*.h" \) -type f 2>/dev/null | sort | while read f; do shasum -a 256 "$f" >> "$CHECKSUM_FILE"; done
 find backend/src -name "*.rs" -type f 2>/dev/null | sort | while read f; do shasum -a 256 "$f" >> "$CHECKSUM_FILE"; done
 find extension-host/src -name "*.rs" -type f 2>/dev/null | sort | while read f; do shasum -a 256 "$f" >> "$CHECKSUM_FILE"; done

@@ -9,6 +9,7 @@
 import SwiftUI
 import Combine
 import MicroCodeSupport
+import MicroCodeAgentKit
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
@@ -356,13 +357,16 @@ struct PaperLaTeXView: View {
 struct RichMessageRow: View, Equatable {
     let message: AgentMessageModel
     var isStreaming: Bool = false
+    var isLatestMessage: Bool = false
+    var activeToolExecution: String? = nil
+    var liveShellExecutions: [LiveShellExecution] = []
+    var appearance: ChatRowAppearance = ChatRowAppearance()
     var onApplyChange: ((PendingChangeModel) -> Void)? = nil
     var onRejectChange: ((PendingChangeModel) -> Void)? = nil
     var onRevert: (() -> Void)? = nil
     var onEditAndResend: ((String) -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     var onDelete: ((Bool) -> Void)? = nil
-    @EnvironmentObject var appState: AppState
     
     @State private var isEditing: Bool = false
     @State private var editedText: String = ""
@@ -375,9 +379,15 @@ struct RichMessageRow: View, Equatable {
                lhs.message.content == rhs.message.content &&
                lhs.message.attachments == rhs.message.attachments &&
                lhs.message.toolResults.count == rhs.message.toolResults.count &&
+               lhs.message.timelineSegments == rhs.message.timelineSegments &&
                lhs.message.pendingChanges == rhs.message.pendingChanges &&
+               lhs.message.turnTelemetryLabel == rhs.message.turnTelemetryLabel &&
                lhs.message.role == rhs.message.role &&
-               lhs.isStreaming == rhs.isStreaming
+               lhs.isStreaming == rhs.isStreaming &&
+               lhs.isLatestMessage == rhs.isLatestMessage &&
+               lhs.activeToolExecution == rhs.activeToolExecution &&
+               lhs.liveShellExecutions == rhs.liveShellExecutions &&
+               lhs.appearance == rhs.appearance
     }
     
     private var isUser: Bool { message.role == .user }
@@ -445,11 +455,15 @@ struct RichMessageRow: View, Equatable {
                     AICellContentHost(
                         message: message,
                         isStreaming: isStreaming,
+                        isLatestMessage: isLatestMessage,
+                        activeToolExecution: activeToolExecution,
+                        liveShellExecutions: liveShellExecutions,
+                        appearance: appearance,
                         onApplyChange: onApplyChange,
                         onRejectChange: onRejectChange
                     )
                     .equatable()
-                    if !isStreaming && (!message.content.isEmpty || !message.toolResults.isEmpty) {
+                    if !isStreaming && (!message.content.isEmpty || !message.toolResults.isEmpty || !message.timelineSegments.isEmpty) {
                         assistantActionToolbar
                             .opacity((isHoveringMessage || isCopied) ? 0.92 : 0)
                             .allowsHitTesting(isHoveringMessage || isCopied)
@@ -497,11 +511,28 @@ struct RichMessageRow: View, Equatable {
     }
 
     private func userBubbleText(for text: String) -> some View {
-        let isLong = isLongUserText(text)
-        let isDark = appState.appTheme.isDark
+        let parsedPlan = PlanModePolicy.cleanDisplayText(from: text)
+        let visibleText = parsedPlan.displayText
+        let isLong = isLongUserText(visibleText)
+        let isDark = appearance.isDark
         return VStack(alignment: .leading, spacing: 8) {
-            Text(isLong && !isUserMessageExpanded ? collapsedUserPreview(for: text) : text)
-                .font(MarkdownTextView.resolvedFont(name: appState.agentFontName, size: appState.agentFontSize))
+            if parsedPlan.isPlan {
+                HStack(spacing: 4) {
+                    Image(systemName: "list.bullet.clipboard")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text("Plan")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundColor(.primary.opacity(0.78))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.primary.opacity(isDark ? 0.12 : 0.08))
+                )
+            }
+            Text(isLong && !isUserMessageExpanded ? collapsedUserPreview(for: visibleText) : visibleText)
+                .font(MarkdownTextView.resolvedFont(name: appearance.fontName, size: appearance.fontSize))
                 .foregroundColor(.primary.opacity(0.95))
                 .multilineTextAlignment(.leading)
                 .lineLimit(isLong && !isUserMessageExpanded ? 14 : nil)
@@ -519,10 +550,10 @@ struct RichMessageRow: View, Equatable {
                     HStack(spacing: 5) {
                         Image(systemName: isUserMessageExpanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9.5, weight: .bold))
-                        Text(isUserMessageExpanded ? "ย่อข้อความ (Collapse)" : "แสดงข้อความทั้งหมด (\(text.count.formatted()) ตัวอักษร)")
+                        Text(isUserMessageExpanded ? "ย่อข้อความ (Collapse)" : "แสดงข้อความทั้งหมด (\(visibleText.count.formatted()) ตัวอักษร)")
                             .font(.system(size: 11, weight: .semibold))
                     }
-                    .foregroundColor(.accentColor)
+                    .foregroundColor(.secondary)
                     .padding(.top, 2)
                     .contentShape(Rectangle())
                 }
@@ -557,7 +588,7 @@ struct RichMessageRow: View, Equatable {
             if #available(macOS 13.0, *) {
                 TextField("แก้ไขข้อความของคุณ...", text: $editedText, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(Font.custom(appState.agentFontName, size: appState.agentFontSize))
+                    .font(MarkdownTextView.resolvedFont(name: appearance.fontName, size: appearance.fontSize))
                     .lineLimit(2...10)
                     .padding(10)
                     .background(Color.primary.opacity(0.05))
@@ -568,7 +599,7 @@ struct RichMessageRow: View, Equatable {
                     )
             } else {
                 TextEditor(text: $editedText)
-                    .font(Font.custom(appState.agentFontName, size: appState.agentFontSize))
+                    .font(MarkdownTextView.resolvedFont(name: appearance.fontName, size: appearance.fontSize))
                     .frame(minHeight: 60, maxHeight: 160)
                     .padding(6)
                     .background(Color.primary.opacity(0.05))
@@ -619,7 +650,7 @@ struct RichMessageRow: View, Equatable {
         }
         .padding(12)
         .frame(maxWidth: 620)
-        .background(Color(nsColor: appState.appTheme.elevatedBackground))
+        .background(appearance.elevatedBackground)
         .cornerRadius(8)
         .overlay(
             RoundedRectangle(cornerRadius: 8)
@@ -652,7 +683,7 @@ struct RichMessageRow: View, Equatable {
                 tooltip: "บันทึกคำสั่งนี้เป็นกฎของโปรเจกต์ใน .microcode/rules.md (Save as Project Rule)"
             ) {
                 let clean = AgentService.cleanUserPromptText(message.content)
-                let ws = AgentService.shared.currentWorkspace ?? appState.workspaceFolder?.path ?? FileManager.default.currentDirectoryPath
+                let ws = AgentService.shared.currentWorkspace ?? AppState.shared?.workspaceFolder?.path ?? FileManager.default.currentDirectoryPath
                 ProjectMemoryService.shared.appendLearnedRule(clean, workspace: ws)
             }
             
@@ -677,6 +708,29 @@ struct RichMessageRow: View, Equatable {
         .opacity(0.85)
     }
     
+    private var copyableAssistantText: String {
+        let clean = AIStructuredTurnCodec.stripThoughtTags(message.content)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty { return clean }
+        let proseParts = message.timelineSegments.compactMap { seg -> String? in
+            if case .prose(_, let text) = seg {
+                let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            return nil
+        }
+        if !proseParts.isEmpty { return proseParts.joined(separator: "\n\n") }
+        let thoughtParts = message.timelineSegments.compactMap { seg -> String? in
+            if case .thought(_, let content, _) = seg {
+                let t = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            return nil
+        }
+        if !thoughtParts.isEmpty { return thoughtParts.joined(separator: "\n\n") }
+        return message.content
+    }
+
     private var assistantActionToolbar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
@@ -686,9 +740,7 @@ struct RichMessageRow: View, Equatable {
                     tooltip: "คัดลอกคำตอบ (Copy response)",
                     tint: isCopied ? .primary : nil
                 ) {
-                    let clean = AIStructuredTurnCodec.stripThoughtTags(message.content)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    copyTextToClipboard(clean.isEmpty ? message.content : clean)
+                    copyTextToClipboard(copyableAssistantText)
                 }
                 
                 messageActionButton(
@@ -768,9 +820,7 @@ struct RichMessageRow: View, Equatable {
     @ViewBuilder
     private var assistantMessageContextMenu: some View {
         Button {
-            let clean = AIStructuredTurnCodec.stripThoughtTags(message.content)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            copyTextToClipboard(clean.isEmpty ? message.content : clean)
+            copyTextToClipboard(copyableAssistantText)
         } label: {
             Label("คัดลอกคำตอบ (Copy Response)", systemImage: "doc.on.doc")
         }
@@ -841,7 +891,7 @@ struct RichMessageRow: View, Equatable {
 
 struct SentUserAttachmentsView: View {
     let items: [SentAttachmentItem]
-    @EnvironmentObject var appState: AppState
+    @Environment(\.chatRowAppearance) private var appearance
 
     private var imageItems: [SentAttachmentItem] {
         items.filter { $0.category == .image && $0.loadThumbnailImage() != nil }
@@ -883,7 +933,7 @@ struct SentUserAttachmentsView: View {
     }
 
     private func singleImagePreview(item: SentAttachmentItem, image: NSImage) -> some View {
-        let isDark = appState.appTheme.isDark
+        let isDark = appearance.isDark
         let aspect = max(0.45, min(2.4, image.size.width / max(1, image.size.height)))
         let targetHeight: CGFloat = 164
         let targetWidth = min(280, max(110, targetHeight * aspect))
@@ -910,7 +960,7 @@ struct SentUserAttachmentsView: View {
     }
 
     private func multiImageTile(item: SentAttachmentItem, image: NSImage) -> some View {
-        let isDark = appState.appTheme.isDark
+        let isDark = appearance.isDark
         return Button {
             openAttachment(item)
         } label: {
@@ -932,7 +982,7 @@ struct SentUserAttachmentsView: View {
     }
 
     private func documentAttachmentCard(item: SentAttachmentItem) -> some View {
-        let isDark = appState.appTheme.isDark
+        let isDark = appearance.isDark
         let meta = iconAndTint(for: item)
         return Button {
             openAttachment(item)
@@ -1039,6 +1089,10 @@ struct SentUserAttachmentsView: View {
 private struct AICellContentHost: View, Equatable {
     let message: AgentMessageModel
     let isStreaming: Bool
+    var isLatestMessage: Bool = false
+    var activeToolExecution: String? = nil
+    var liveShellExecutions: [LiveShellExecution] = []
+    var appearance: ChatRowAppearance = ChatRowAppearance()
     var onApplyChange: ((PendingChangeModel) -> Void)?
     var onRejectChange: ((PendingChangeModel) -> Void)?
 
@@ -1046,12 +1100,73 @@ private struct AICellContentHost: View, Equatable {
         lhs.message.id == rhs.message.id &&
         lhs.message.content == rhs.message.content &&
         lhs.message.toolResults.count == rhs.message.toolResults.count &&
+        lhs.message.timelineSegments == rhs.message.timelineSegments &&
         lhs.message.pendingChanges == rhs.message.pendingChanges &&
-        lhs.isStreaming == rhs.isStreaming
+        lhs.isStreaming == rhs.isStreaming &&
+        lhs.isLatestMessage == rhs.isLatestMessage &&
+        lhs.activeToolExecution == rhs.activeToolExecution &&
+        lhs.liveShellExecutions == rhs.liveShellExecutions &&
+        lhs.appearance == rhs.appearance
     }
 
     var body: some View {
-        let blocks = MessageContentParser.parse(message.content)
+        let isLatestStreaming = isStreaming
+        let hasInterleavedTimeline = !message.timelineSegments.isEmpty
+        // Safe lookup: never trap on duplicate toolCallIds across iterations or legacy transcripts.
+        let toolResultsById: [String: ToolResultModel] = hasInterleavedTimeline
+            ? Dictionary(message.toolResults.map { ($0.toolCallId, $0) }, uniquingKeysWith: { _, latest in latest })
+            : [:]
+        let coveredToolIds: Set<String> = hasInterleavedTimeline
+            ? Set(message.timelineSegments.flatMap { seg -> [String] in
+                if case .toolGroup(_, let ids) = seg { return ids }
+                return []
+            })
+            : []
+        let uncoveredToolResults: [ToolResultModel] = hasInterleavedTimeline
+            ? message.toolResults.filter { !coveredToolIds.contains($0.toolCallId) }
+            : []
+        // Map each visible pending change by filePath and render each changed file inline at the LAST `.fileChanges`
+        // timeline segment that touched it (zero duplication across steps or with the trailing fallback section).
+        let visibleChanges = visiblePendingChanges
+        let changesByPath: [String: PendingChangeModel] = Dictionary(
+            visibleChanges.map { ($0.filePath, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        var lastInlineSegmentIdByPath: [String: String] = [:]
+        if hasInterleavedTimeline {
+            for seg in message.timelineSegments {
+                if case .fileChanges(let segId, let paths) = seg {
+                    for p in paths where changesByPath[p] != nil {
+                        lastInlineSegmentIdByPath[p] = segId
+                    }
+                }
+            }
+        }
+        let remainingBottomChanges = visibleChanges.filter { lastInlineSegmentIdByPath[$0.filePath] == nil }
+        let uncoveredContentBlocks: [MessageBlock] = {
+            guard hasInterleavedTimeline else { return [] }
+            let cleanContent = AIStructuredTurnCodec.stripThoughtTags(message.content)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanContent.isEmpty else { return [] }
+            let renderedProse = message.timelineSegments.compactMap { seg -> String? in
+                if case .prose(_, let text) = seg {
+                    let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return t.isEmpty ? nil : t
+                }
+                return nil
+            }
+            let joinedProse = renderedProse.joined(separator: "\n\n")
+            if !joinedProse.isEmpty && (joinedProse == cleanContent || joinedProse.contains(cleanContent)) {
+                return []
+            }
+            let missingParagraphs = cleanContent
+                .components(separatedBy: "\n\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && !joinedProse.contains($0) }
+            guard !missingParagraphs.isEmpty else { return [] }
+            return MessageContentParser.parse(missingParagraphs.joined(separator: "\n\n"))
+        }()
+        let blocks = hasInterleavedTimeline ? [] : MessageContentParser.parse(message.content)
         let lastThoughtIdx = blocks.lastIndex(where: {
             if case .thought = $0 { return true }
             return false
@@ -1068,23 +1183,73 @@ private struct AICellContentHost: View, Equatable {
             return Array(blocks[(idx + 1)...])
         }()
         let harness = SubAgentHarness.shared
-        let isLatestStreaming = isStreaming || (AgentService.shared.isLoading && AgentService.shared.messages.last?.id == message.id)
         return VStack(alignment: .leading, spacing: 12) {
-            ForEach(Array(preToolBlocks.enumerated()), id: \.offset) { _, block in
-                aiBlockView(block, isLatestStreaming: isLatestStreaming)
+            if hasInterleavedTimeline {
+                // Chronological multi-step timeline: thoughts, interim prose, per-step tool groups, final answer
+                ForEach(message.timelineSegments) { segment in
+                    switch segment {
+                    case .thought(_, let content, let duration):
+                        AntigravityThoughtBlockView(
+                            content: content,
+                            durationSeconds: duration,
+                            isActivelyStreaming: isLatestStreaming && duration == nil
+                        )
+                    case .prose(_, let text):
+                        let parsed = MessageContentParser.parse(text)
+                        ForEach(Array(parsed.enumerated()), id: \.offset) { _, block in
+                            aiBlockView(block, isLatestStreaming: isLatestStreaming)
+                        }
+                    case .toolGroup(_, let toolCallIds):
+                        let stepResults = toolCallIds.compactMap { toolResultsById[$0] }
+                        if !stepResults.isEmpty {
+                            ToolExecutionStepsView(results: stepResults, isStreaming: false)
+                        }
+                    case .fileChanges(let segId, let filePaths):
+                        let stepChanges: [PendingChangeModel] = filePaths.compactMap { path in
+                            guard lastInlineSegmentIdByPath[path] == segId else { return nil }
+                            return changesByPath[path]
+                        }
+                        if !stepChanges.isEmpty {
+                            pendingChangesSection(for: stepChanges)
+                        }
+                    }
+                }
+                if !uncoveredToolResults.isEmpty {
+                    ToolExecutionStepsView(results: uncoveredToolResults, isStreaming: isLatestStreaming)
+                }
+                if !uncoveredContentBlocks.isEmpty {
+                    ForEach(Array(uncoveredContentBlocks.enumerated()), id: \.offset) { _, block in
+                        aiBlockView(block, isLatestStreaming: isLatestStreaming)
+                    }
+                }
+            } else {
+                ForEach(Array(preToolBlocks.enumerated()), id: \.offset) { _, block in
+                    aiBlockView(block, isLatestStreaming: isLatestStreaming)
+                }
+                
+                if !message.toolResults.isEmpty {
+                    ToolExecutionStepsView(results: message.toolResults, isStreaming: isLatestStreaming)
+                }
+                
+                ForEach(Array(postToolBlocks.enumerated()), id: \.offset) { _, block in
+                    aiBlockView(block, isLatestStreaming: isLatestStreaming)
+                }
+            }
+
+            // Live streaming stdout/stderr terminal cards while ShellCommandTool is running
+            if isLatestStreaming && !liveShellExecutions.isEmpty {
+                ForEach(liveShellExecutions) { liveShell in
+                    LiveShellOutputCardView(execution: liveShell)
+                        .equatable()
+                }
             }
             
-            if !message.toolResults.isEmpty {
-                ToolExecutionStepsView(results: message.toolResults, isStreaming: isLatestStreaming)
-            }
-            
-            ForEach(Array(postToolBlocks.enumerated()), id: \.offset) { _, block in
-                aiBlockView(block, isLatestStreaming: isLatestStreaming)
-            }
-            
-            // Minimal pre-first-token indicator with real TimelineView wave animation
+            // Minimal pre-first-token or active-tool indicator with real TimelineView wave animation
             let waitingForVisibleTokens: Bool = {
-                guard isLatestStreaming && message.toolResults.isEmpty else { return false }
+                guard isLatestStreaming else { return false }
+                if !liveShellExecutions.isEmpty { return false }
+                if let activeTool = activeToolExecution, !activeTool.isEmpty { return true }
+                guard message.toolResults.isEmpty && !hasInterleavedTimeline else { return false }
                 if blocks.isEmpty { return true }
                 let hasNonThought = blocks.contains {
                     if case .thought = $0 { return false }
@@ -1096,7 +1261,7 @@ private struct AICellContentHost: View, Equatable {
                 return false
             }()
             if waitingForVisibleTokens {
-                if let activeTool = AgentService.shared.currentToolExecution, !activeTool.isEmpty {
+                if let activeTool = activeToolExecution, !activeTool.isEmpty {
                     HStack(spacing: 8) {
                         AIStreamingThreeDotsView()
                         Text(activeTool)
@@ -1111,7 +1276,7 @@ private struct AICellContentHost: View, Equatable {
             }
             
             // CEO & Specialist Squad Live Boardroom + SubAgent activity cluster (shown on the latest assistant message only)
-            if AgentService.shared.messages.last?.id == message.id {
+            if isLatestMessage {
                 if !harness.interAgentDialogue.isEmpty || !harness.activeContracts.isEmpty {
                     CEOSquadBoardroomInlineView()
                 }
@@ -1120,12 +1285,12 @@ private struct AICellContentHost: View, Equatable {
                 }
             }
             
-            if !visiblePendingChanges.isEmpty {
-                pendingChangesSection
+            if !remainingBottomChanges.isEmpty {
+                pendingChangesSection(for: remainingBottomChanges)
             }
             
-            if !AgentService.shared.isLoading &&
-               AgentService.shared.messages.last?.id == message.id &&
+            if !isStreaming &&
+               isLatestMessage &&
                message.content.contains("Reached maximum tool iteration safety limit") {
                 Button(action: {
                     AgentService.shared.enqueueMessage("Continue executing the task from where you left off. Continue immediately with the next necessary step.")
@@ -1148,7 +1313,7 @@ private struct AICellContentHost: View, Equatable {
                 .padding(.top, 4)
             }
             
-            if !AgentService.shared.isLoading && (message.content.contains("⚠️ Rate limit reached") || message.content.contains("⚠️ Error: Rate limited")) {
+            if !isStreaming && (message.content.contains("⚠️ Rate limit reached") || message.content.contains("⚠️ Error: Rate limited")) {
                 Button(action: {
                     AgentService.shared.enqueueMessage("Retry the previous step with pruned context. Proceed with the necessary action.")
                 }) {
@@ -1231,8 +1396,7 @@ private struct AICellContentHost: View, Equatable {
         return coalesced
     }
     
-    private var pendingChangesSection: some View {
-        let changes = visiblePendingChanges
+    private func pendingChangesSection(for changes: [PendingChangeModel]) -> some View {
         let hasPendingReview = changes.contains { $0.status == .pending }
         let sectionTitle = hasPendingReview
             ? "Proposed Changes (\(changes.count))"

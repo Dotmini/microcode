@@ -7,6 +7,7 @@ struct SubAgentDetailSheet: View {
     let subagent: SubAgentInstance
     var onClose: (() -> Void)? = nil
     
+    @ObservedObject private var toolApprovalManager = ToolApprovalManager.shared
     @State private var showFullLog = false
     
     private var elapsedTime: String {
@@ -75,6 +76,14 @@ struct SubAgentDetailSheet: View {
             .padding(.vertical, 10)
             
             Divider().opacity(0.3)
+            
+            if toolApprovalManager.pendingRequest != nil {
+                ToolApprovalView(manager: toolApprovalManager)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                Divider().opacity(0.3)
+            }
             
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {

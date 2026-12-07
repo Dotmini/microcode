@@ -58,7 +58,13 @@ impl DataFrameManager {
         };
 
         let id = Uuid::new_v4().to_string();
-        self.dfs.lock().unwrap().insert(id.clone(), df);
+        let mut dfs = self.dfs.lock().unwrap();
+        if dfs.len() >= 32 {
+            if let Some(evict_key) = dfs.keys().next().cloned() {
+                dfs.remove(&evict_key);
+            }
+        }
+        dfs.insert(id.clone(), df);
         Ok(id)
     }
 
@@ -68,19 +74,12 @@ impl DataFrameManager {
             .get(id)
             .ok_or_else(|| AppError::NotFound("DataFrame not found".to_string()))?;
 
-        let sliced = df.slice(offset, limit);
-
-        // Convert to JSON
-        let json_str =
-            serde_json::to_string(&sliced).map_err(|e| AppError::DataFrameError(e.to_string()))?;
-        // Polars serializes to a string, or we can use JsonWriter.
-        // Actually, DataFrame struct doesn't impl Serialize directly in a way we might want for API.
-        // Let's use write_json to memory.
+        let mut sliced = df.slice(offset, limit);
 
         let mut buf = Vec::new();
         JsonWriter::new(&mut buf)
             .with_json_format(JsonFormat::Json)
-            .finish(&mut sliced.clone())
+            .finish(&mut sliced)
             .map_err(|e| AppError::DataFrameError(e.to_string()))?;
 
         let json_val: serde_json::Value = serde_json::from_slice(&buf)

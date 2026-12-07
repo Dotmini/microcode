@@ -465,30 +465,43 @@ extension PhoneCompanionService {
 
     // MARK: - Authenticated Live Preview Reverse Proxy (/preview/<port>/*)
 
+    private static var cachedStaticPreviewKey: String = ""
+    private static var cachedStaticPreviewDate: Date = .distantPast
+    private static var cachedStaticPreviewURL: URL? = nil
+
     func resolveLocalStaticPreviewEntryFile() -> URL? {
-        if let target = DeviceRuntimeService.shared.targetWebURL, target.isFileURL,
-           FileManager.default.fileExists(atPath: target.path) {
-            return target
+        if let target = DeviceRuntimeService.shared.targetWebURL, target.isFileURL {
+            if FileManager.default.fileExists(atPath: target.path) {
+                return target
+            }
         }
         let wsPath = currentCompanionWorkspacePath()
         guard !wsPath.isEmpty, wsPath != "__general__" else { return nil }
+        let now = Date()
+        if Self.cachedStaticPreviewKey == wsPath && now.timeIntervalSince(Self.cachedStaticPreviewDate) < 5.0 {
+            return Self.cachedStaticPreviewURL
+        }
         let folder = URL(fileURLWithPath: wsPath)
         let fm = FileManager.default
         let bundlerConfigs = ["vite.config.ts", "vite.config.js", "vite.config.mjs", "next.config.js", "next.config.mjs", "next.config.ts", "nuxt.config.ts", "svelte.config.js", "astro.config.mjs", "angular.json"]
-        if bundlerConfigs.contains(where: { fm.fileExists(atPath: folder.appendingPathComponent($0).path) }) {
-            return nil
-        }
-        for rel in ["index.html", "public/index.html", "dist/index.html", "src/index.html"] {
-            let candidate = folder.appendingPathComponent(rel)
-            if fm.fileExists(atPath: candidate.path) {
-                if let html = try? String(contentsOf: candidate, encoding: .utf8),
-                   (html.contains("/src/main.") || html.contains("/@vite/")) {
-                    continue
+        var resolved: URL? = nil
+        if !bundlerConfigs.contains(where: { fm.fileExists(atPath: folder.appendingPathComponent($0).path) }) {
+            for rel in ["index.html", "public/index.html", "dist/index.html", "src/index.html"] {
+                let candidate = folder.appendingPathComponent(rel)
+                if fm.fileExists(atPath: candidate.path) {
+                    if let html = try? String(contentsOf: candidate, encoding: .utf8),
+                       (html.contains("/src/main.") || html.contains("/@vite/")) {
+                        continue
+                    }
+                    resolved = candidate
+                    break
                 }
-                return candidate
             }
         }
-        return nil
+        Self.cachedStaticPreviewKey = wsPath
+        Self.cachedStaticPreviewDate = now
+        Self.cachedStaticPreviewURL = resolved
+        return resolved
     }
 
     private static func mimeTypeForPreviewExtension(_ ext: String) -> String {

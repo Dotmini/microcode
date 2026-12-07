@@ -38,6 +38,8 @@ public final class OpenThaiOCREngine: @unchecked Sendable {
     private var daemonReadBuffer = Data()
     private var requestCounter: UInt64 = 0
     private var bootstrapAttempted: Bool = false
+    private var idleShutdownWorkItem: DispatchWorkItem?
+    private let idleShutdownSeconds: TimeInterval = 180.0
 
     private init() {}
 
@@ -121,8 +123,8 @@ public final class OpenThaiOCREngine: @unchecked Sendable {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: uvBin)
             p.arguments = args
-            p.standardOutput = Pipe()
-            p.standardError = Pipe()
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
             do { try p.run() } catch { return false }
             let deadline = Date().addingTimeInterval(timeout)
             while p.isRunning && Date() < deadline {
@@ -161,7 +163,7 @@ public final class OpenThaiOCREngine: @unchecked Sendable {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pyBin)
-        proc.arguments = ["-u", scriptPath, "--daemon"]
+        proc.arguments = ["-u", scriptPath, "--daemon", "--idle-timeout", "\(Int(idleShutdownSeconds))"]
         proc.currentDirectoryURL = URL(fileURLWithPath: modelDir)
 
         var env = ProcessInfo.processInfo.environment
@@ -228,6 +230,15 @@ public final class OpenThaiOCREngine: @unchecked Sendable {
         return nil
     }
 
+    private func scheduleIdleShutdownLocked() {
+        idleShutdownWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.stopDaemon()
+        }
+        idleShutdownWorkItem = item
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + idleShutdownSeconds, execute: item)
+    }
+
     public func stopDaemon() {
         daemonLock.lock()
         stopDaemonLocked()
@@ -235,6 +246,10 @@ public final class OpenThaiOCREngine: @unchecked Sendable {
     }
 
     private func stopDaemonLocked() {
+        idleShutdownWorkItem?.cancel()
+        idleShutdownWorkItem = nil
+        try? daemonStdin?.close()
+        try? daemonStdout?.close()
         if let proc = daemonProcess, proc.isRunning {
             proc.terminate()
         }
@@ -275,6 +290,7 @@ public final class OpenThaiOCREngine: @unchecked Sendable {
             stopDaemonLocked()
             return nil
         }
+        scheduleIdleShutdownLocked()
         return obj
     }
 

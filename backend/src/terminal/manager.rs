@@ -54,8 +54,11 @@ impl TerminalManager {
         // Clone reader and take writer from master PTY
         let mut reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
-        let (tx, _) = broadcast::channel(2048);
+        let (tx, _) = broadcast::channel(256);
         let tx_clone = tx.clone();
+        let id = Uuid::new_v4().to_string();
+        let cleanup_id = id.clone();
+        let sessions_ref = Arc::clone(&self.sessions);
 
         std::thread::spawn(move || {
             let mut buf = [0u8; 16384];
@@ -68,9 +71,12 @@ impl TerminalManager {
             if let Ok(mut c) = thread_child.lock() {
                 let _ = c.wait();
             }
+            // Remove naturally-exited session so PTY handles and buffers never leak
+            if let Ok(mut map) = sessions_ref.lock() {
+                map.remove(&cleanup_id);
+            }
         });
 
-        let id = Uuid::new_v4().to_string();
         let session = TerminalSession {
             id: id.clone(),
             pty_master: pair.master,

@@ -5,6 +5,7 @@ import SwiftUI
 public struct SubAgentMonitorView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var harness = SubAgentHarness.shared
+    @ObservedObject private var toolApprovalManager = ToolApprovalManager.shared
     @State private var selectedSubagentId: String? = nil
     @Environment(\.dismiss) private var dismiss
     
@@ -87,6 +88,14 @@ public struct SubAgentMonitorView: View {
             .background(Color(nsColor: appState.appTheme.workspaceBackground).opacity(0.98))
             
             Divider().opacity(0.3)
+            
+            if toolApprovalManager.pendingRequest != nil {
+                ToolApprovalView(manager: toolApprovalManager)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                Divider().opacity(0.3)
+            }
             
             // Content Area: Master List + Inline Detail Inspector
             HSplitView {

@@ -9,12 +9,18 @@ let package = Package(
     ],
     products: [
         .executable(name: "MicroCode", targets: ["MicroCode"]),
-        .library(name: "MicroCodeCore", targets: ["MicroCodeCore"])
+        .library(name: "MicroCodeCore", targets: ["MicroCodeCore"]),
+        .library(name: "MicroCodeAgentKit", targets: ["MicroCodeAgentKit"])
     ],
     dependencies: [
         .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.5.1")
     ],
     targets: [
+        .target(
+            name: "MicroCodeAgentKit",
+            dependencies: [],
+            path: "Sources/MicroCodeAgentKit"
+        ),
         .target(
             name: "MicroCodeSupport",
             dependencies: [],
@@ -34,7 +40,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "MicroCode",
-            dependencies: ["MicroCodeSupport", "MicroCodeKernel", "SwiftTerm", "MicrocodeCoreSupport", "MicroCodeCore"],
+            dependencies: ["MicroCodeAgentKit", "MicroCodeSupport", "MicroCodeKernel", "SwiftTerm", "MicrocodeCoreSupport", "MicroCodeCore"],
             path: "MicroCode",
             exclude: [
                 "Services/DeviceMetalShaders.metal",
@@ -421,6 +427,11 @@ let package = Package(
             dependencies: [],
             path: "MicrocodeCoreSupport",
             publicHeadersPath: "include"
+        ),
+        .testTarget(
+            name: "MicroCodeTests",
+            dependencies: ["MicroCodeAgentKit"],
+            path: "Tests/MicroCodeTests"
         )
     ],
     cxxLanguageStandard: .cxx17
