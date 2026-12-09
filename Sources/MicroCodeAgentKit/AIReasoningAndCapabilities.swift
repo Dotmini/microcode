@@ -27,7 +27,7 @@ public enum AIReasoningEffort: String, Codable, CaseIterable, Identifiable, Send
         case .low: return "bolt"
         case .medium: return "brain"
         case .high: return "brain.head.profile"
-        case .max: return "sparkles"
+        case .max: return "gauge.with.needle.fill"
         }
     }
 
@@ -97,6 +97,23 @@ public enum AIReasoningEffort: String, Codable, CaseIterable, Identifiable, Send
         }
     }
 
+    /// Model-aware OpenAI / Codex `reasoning_effort` value.
+    /// Uses `"xhigh"` for `.max` on Codex / GPT-5.2+ / GPT-5.6 / GPT-6 models that natively support it,
+    /// and clamps `.max` to `"high"` on earlier o-series / GPT-5.0 / GPT-5.1 models.
+    public func openAIReasoningEffort(for model: String) -> String {
+        guard self == .max else { return openAIReasoningEffort }
+        let lower = model.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let supportsXHigh = lower.contains("codex")
+            || lower.contains("gpt-5.2") || lower.contains("gpt-5-2")
+            || lower.contains("gpt-5.3") || lower.contains("gpt-5-3")
+            || lower.contains("gpt-5.4") || lower.contains("gpt-5-4")
+            || lower.contains("gpt-5.5") || lower.contains("gpt-5-5")
+            || lower.contains("gpt-5.6") || lower.contains("gpt-5-6")
+            || lower.contains("gpt-6")
+            || lower.contains("gpt-reserve")
+        return supportsXHigh ? "xhigh" : "high"
+    }
+
     /// CodeAssist / Jetski tier suffix (`"low"`, `"medium"`, or `"high"`).
     public var codeAssistTierSuffix: String {
         switch self {
@@ -104,6 +121,51 @@ public enum AIReasoningEffort: String, Codable, CaseIterable, Identifiable, Send
         case .medium: return "medium"
         case .high, .max: return "high"
         }
+    }
+
+    /// Claude Code CLI `--effort <level>` / `CLAUDE_CODE_EFFORT_LEVEL` value (`low`, `medium`, `high`, `max`).
+    public var claudeCLIEffort: String {
+        switch self {
+        case .low: return "low"
+        case .medium: return "medium"
+        case .high: return "high"
+        case .max: return "max"
+        }
+    }
+
+    /// Claude Code CLI `--effort` for a specific model. Returns `nil` for Haiku models, which reject `--effort`.
+    public func claudeCLIEffort(for model: String) -> String? {
+        let lower = model.lowercased()
+        if lower.contains("haiku") {
+            return nil
+        }
+        return claudeCLIEffort
+    }
+
+    /// Anthropic Messages API `output_config.effort` value for Claude 4.5 / 4.6 / 4.7 / 4.8 / 5.x models (nil on Haiku or older models).
+    /// `"max"` is enabled on Opus 4.6+ / 5.x and clamped to `"high"` on Sonnet / 4.5 to prevent HTTP 400 rejections.
+    public func anthropicOutputEffort(for model: String) -> String? {
+        let lower = model.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lower.contains("haiku") else { return nil }
+        guard lower.contains("claude") || lower == "opus" || lower == "sonnet" else { return nil }
+        let supportsEffort = lower.contains("-4-5") || lower.contains("-4.5")
+            || lower.contains("-4-6") || lower.contains("-4.6")
+            || lower.contains("-4-7") || lower.contains("-4.7")
+            || lower.contains("-4-8") || lower.contains("-4.8")
+            || lower.contains("opus-5") || lower.contains("sonnet-5")
+            || lower.contains("claude-5")
+            || lower == "opus" || lower == "sonnet"
+        guard supportsEffort else { return nil }
+        if self == .max {
+            let supportsMax = (lower == "opus")
+                || (lower.contains("opus")
+                    && (lower.contains("-4-6") || lower.contains("-4.6")
+                        || lower.contains("-4-7") || lower.contains("-4.7")
+                        || lower.contains("-4-8") || lower.contains("-4.8")
+                        || lower.contains("opus-5") || lower.contains("claude-5")))
+            return supportsMax ? "max" : "high"
+        }
+        return claudeCLIEffort
     }
 }
 
@@ -404,14 +466,15 @@ public enum AIModelCapabilities {
         // Tiered v1internal slugs already carry an explicit thinking tier; sending thinkingLevel causes HTTP 400.
         let base = lower.split(separator: "@", maxSplits: 1).first.map(String.init) ?? lower
         if base.hasSuffix("-low") || base.hasSuffix("-medium") || base.hasSuffix("-high")
+            || base.hasSuffix("-xhigh") || base.hasSuffix("-max")
             || base.hasSuffix("-minimal") || base.hasSuffix("-tiered") || base.hasSuffix("-extra") {
             return nil
         }
         if lower.contains("gemini-3") || lower.contains("gemini-4") || lower.contains("argon") {
-            // Gemini 3 Pro / 3.1 Pro endpoints accept LOW/HIGH (not MEDIUM); map `.medium` -> `"low"`.
-            let isGemini3Pro = (base.contains("gemini-3-pro") || base.contains("gemini-3.0-pro") || base.contains("gemini-3.1-pro"))
+            // Early Gemini 3.0 Pro endpoints accept LOW/HIGH (not MEDIUM); Gemini 3.1 Pro+ supports MEDIUM.
+            let isGemini30Pro = (base.contains("gemini-3-pro") || base.contains("gemini-3.0-pro"))
                 && !base.contains("-flash")
-            let thinkingLevel = (isGemini3Pro && effort == .medium) ? "low" : effort.geminiThinkingLevel
+            let thinkingLevel = (isGemini30Pro && effort == .medium) ? "low" : effort.geminiThinkingLevel
             return [
                 "includeThoughts": true,
                 "thinkingLevel": thinkingLevel
@@ -423,6 +486,41 @@ public enum AIModelCapabilities {
                 "thinkingBudget": effort.geminiThinkingBudget(for: lower)
             ]
         }
+        return nil
+    }
+
+    /// Strips trailing effort/thinking tier suffixes (`-xhigh`, `-extra`, `-max`, `-high`, `-medium`, `-low`, `-thinking`)
+    /// from tiered model slugs (e.g. `claude-opus-5-5-high` -> `claude-opus-5-5`).
+    public static func stripEffortSuffix(from model: String) -> String {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        for suffix in ["-xhigh", "-extra", "-max", "-high", "-medium", "-low", "-thinking"] {
+            if lower.hasSuffix(suffix), trimmed.count > suffix.count {
+                return String(trimmed.dropLast(suffix.count))
+            }
+        }
+        return trimmed
+    }
+
+    /// Returns true when the OpenAI reasoning model accepts the `reasoning_effort` parameter
+    /// (`o1-mini` and `o1-preview` require `max_completion_tokens` but reject `reasoning_effort`).
+    public static func supportsOpenAIReasoningEffort(_ model: String) -> Bool {
+        guard isOpenAIReasoningModel(model) else { return false }
+        let lower = model.lowercased()
+        if lower.contains("o1-mini") || lower.contains("o1-preview") {
+            return false
+        }
+        return true
+    }
+
+    /// Maps a Claude model identifier or display label to its Claude Code CLI family alias (`opus`, `sonnet`, `haiku`, `fable`).
+    public static func claudeFamilyAlias(for model: String) -> String? {
+        let lower = model.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lower.isEmpty else { return nil }
+        if lower.contains("fable") { return "fable" }
+        if lower.contains("opus") { return "opus" }
+        if lower.contains("sonnet") { return "sonnet" }
+        if lower.contains("haiku") { return "haiku" }
         return nil
     }
 

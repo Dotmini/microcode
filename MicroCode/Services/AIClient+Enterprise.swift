@@ -302,8 +302,13 @@ extension AIClient {
                 if !txt.isEmpty {
                     querySections.append("[Attached PDF: \(att.name)]\n\(String(txt.prefix(16000)))")
                 }
-            } else if let str = String(data: att.data, encoding: .utf8), !str.isEmpty {
-                querySections.append("[Attached File: \(att.name)]\n\(String(str.prefix(16000)))")
+            } else {
+                let raw = !att.data.isEmpty ? att.data : (att.loadRawBinaryData(maxBytes: 256_000) ?? Data())
+                if let str = String(data: raw, encoding: .utf8), !str.isEmpty {
+                    querySections.append("[Attached File: \(att.name)]\n\(String(str.prefix(16000)))")
+                } else if !att.groundedExtractedText.isEmpty {
+                    querySections.append("[Attached File: \(att.name)]\n\(String(att.groundedExtractedText.prefix(16000)))")
+                }
             }
         }
         querySections.append(prompt)
@@ -399,6 +404,7 @@ extension AIClient {
         model: String,
         tools: [[String: Any]]?,
         maxTokensOverride: Int? = nil,
+        omitThinking: Bool = false,
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
     ) async throws {
@@ -487,18 +493,20 @@ extension AIClient {
         for att in attachments {
             switch att.type {
             case .image(let mime):
+                let vData = att.effectiveVisionData
+                let vMime = att.effectiveVisionMimeType.isEmpty ? mime : att.effectiveVisionMimeType
                 let fmt: String = {
-                    let l = mime.lowercased()
+                    let l = vMime.lowercased()
                     if l.contains("png") { return "png" }
                     if l.contains("webp") { return "webp" }
                     if l.contains("gif") { return "gif" }
                     return "jpeg"
                 }()
-                if !att.data.isEmpty {
+                if !vData.isEmpty {
                     currentUserBlocks.append([
                         "image": [
                             "format": fmt,
-                            "source": ["bytes": att.data.base64EncodedString()]
+                            "source": ["bytes": vData.base64EncodedString()]
                         ]
                     ])
                 }
@@ -508,8 +516,11 @@ extension AIClient {
                     currentUserBlocks.append(["text": "[PDF: \(att.name)]\n\(txt)"])
                 }
             default:
-                if let s = String(data: att.data, encoding: .utf8), !s.isEmpty {
+                let raw = !att.data.isEmpty ? att.data : (att.loadRawBinaryData(maxBytes: 256_000) ?? Data())
+                if let s = String(data: raw, encoding: .utf8), !s.isEmpty {
                     currentUserBlocks.append(["text": "[File: \(att.name)]\n\(s)"])
+                } else if !att.groundedExtractedText.isEmpty {
+                    currentUserBlocks.append(["text": "[File: \(att.name)]\n\(att.groundedExtractedText)"])
                 }
             }
         }
@@ -540,13 +551,25 @@ extension AIClient {
         }
 
         let resolvedMaxTokens = maxTokensOverride ?? min(maxOutputTokens(for: model), 32_768)
+        let enableBedrockThinking = !omitThinking
+            && AIModelCapabilities.canEnableAnthropicThinking(model: model, maxTokens: resolvedMaxTokens)
+        var inferenceConfig: [String: Any] = ["maxTokens": resolvedMaxTokens]
+        if !enableBedrockThinking {
+            inferenceConfig["temperature"] = AIModelCapabilities.defaultCodingTemperature
+        }
         var bodyObj: [String: Any] = [
             "messages": bedrockMessages,
-            "inferenceConfig": [
-                "maxTokens": resolvedMaxTokens,
-                "temperature": AIModelCapabilities.defaultCodingTemperature
-            ]
+            "inferenceConfig": inferenceConfig
         ]
+        if enableBedrockThinking {
+            let budgetTokens = AIReasoningEffort.current.anthropicBudgetTokens(maxTokens: resolvedMaxTokens)
+            bodyObj["additionalModelRequestFields"] = [
+                "thinking": [
+                    "type": "enabled",
+                    "budget_tokens": budgetTokens
+                ]
+            ]
+        }
         if let sys = systemPrompt, !sys.isEmpty {
             bodyObj["system"] = [["text": sys]]
         }
@@ -600,6 +623,26 @@ extension AIClient {
             let raw = String(data: data, encoding: .utf8) ?? ""
             let lowerRaw = raw.lowercased()
             if code == 400,
+               enableBedrockThinking,
+               (lowerRaw.contains("thinking") || lowerRaw.contains("budget_tokens") || lowerRaw.contains("additionalmodelrequestfields") || lowerRaw.contains("temperature")) {
+                NSLog("⚠️ [streamAWSBedrockConverse] HTTP 400 thinking rejected on %@ — retrying without additionalModelRequestFields", model)
+                try await streamAWSBedrockConverse(
+                    profile: profile,
+                    session: session,
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: model,
+                    tools: tools,
+                    maxTokensOverride: maxTokensOverride,
+                    omitThinking: true,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
+            }
+            if code == 400,
                resolvedMaxTokens > 2048,
                (lowerRaw.contains("validationexception") || lowerRaw.contains("maxtokens") || lowerRaw.contains("max_tokens") || lowerRaw.contains("token")) {
                 let halved = max(2048, resolvedMaxTokens / 2)
@@ -614,6 +657,7 @@ extension AIClient {
                     model: model,
                     tools: tools,
                     maxTokensOverride: halved,
+                    omitThinking: omitThinking,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
@@ -631,6 +675,11 @@ extension AIClient {
            let message = output["message"] as? [String: Any],
            let contents = message["content"] as? [[String: Any]] {
             for block in contents {
+                if let reasoning = block["reasoningContent"] as? [String: Any],
+                   let reasoningText = reasoning["reasoningText"] as? [String: Any],
+                   let thought = reasoningText["text"] as? String, !thought.isEmpty {
+                    appendStreamToken("<thought>\(thought)</thought>", onToken: onToken)
+                }
                 if let text = block["text"] as? String, !text.isEmpty {
                     appendStreamToken(text, onToken: onToken)
                 }

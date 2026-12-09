@@ -1294,15 +1294,22 @@ struct CodexStreamParser {
 
 struct CodexProcessArguments {
     static func sanitizeModel(_ rawModel: String?) -> String? {
-        guard let trimmed = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard var trimmed = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
             return nil
+        }
+        if trimmed.lowercased().hasPrefix("openai/") {
+            trimmed = String(trimmed.dropFirst("openai/".count))
         }
         let lower = trimmed.lowercased()
         let incompatiblePrefixes = [
             "claude", "gemini", "gemma", "deepseek", "qwen", "glm", "llama", "mistral", "omni"
         ]
-        if lower.contains("/")
+        if lower.isEmpty
+            || lower == "auto"
+            || lower == "default"
+            || lower == "agent default"
+            || lower.contains("/")
             || lower.contains("argon")
             || lower == "sonnet"
             || lower == "opus"
@@ -1316,6 +1323,7 @@ struct CodexProcessArguments {
     static func build(task: String, model: String?, sessionID: String?,
                       permissionMode: ACPPermissionMode, extra: [String],
                       workspacePath: String? = nil,
+                      reasoningEffort: String? = nil,
                       readFromStdin: Bool = false) -> [String] {
         var args = ["exec"]
         if sessionID != nil { args.append("resume") }
@@ -1327,6 +1335,11 @@ struct CodexProcessArguments {
             args += ["--sandbox", "workspace-write"]
         }
         if let validModel = sanitizeModel(model) { args += ["--model", validModel] }
+        if let effort = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !effort.isEmpty,
+           !extra.contains(where: { $0.contains("model_reasoning_effort") }) {
+            args += ["-c", "model_reasoning_effort=\"\(effort)\""]
+        }
         if let ws = workspacePath, !ws.isEmpty {
             args += ACPMCPBridgeBuilder.codexConfigOverrides(workspacePath: ws)
         }
@@ -1670,6 +1683,19 @@ struct ACPConfigOption: Identifiable, Hashable {
 
     var isModelSelector: Bool { category?.lowercased() == "model" || (category == nil && id.lowercased() == "model") }
     var isModeSelector: Bool { category?.lowercased() == "mode" }
+    var isEffortSelector: Bool {
+        let cat = category?.lowercased() ?? ""
+        if ["thought_level", "reasoning_effort", "effort", "thinking", "thinking_level"].contains(cat) {
+            return true
+        }
+        let lowerId = id.lowercased()
+        return lowerId == "effort"
+            || lowerId == "thought_level"
+            || lowerId == "reasoning_effort"
+            || lowerId == "thinking_level"
+            || lowerId.contains("effort")
+            || lowerId.contains("thought_level")
+    }
 }
 
 /// A slash command from `available_commands_update`.
@@ -1761,6 +1787,10 @@ struct ACPSessionSetup {
 
     static func modelOption(in options: [ACPConfigOption]) -> ACPConfigOption? {
         options.first(where: { $0.isModelSelector })
+    }
+
+    static func effortOption(in options: [ACPConfigOption]) -> ACPConfigOption? {
+        options.first(where: { $0.isEffortSelector })
     }
 }
 

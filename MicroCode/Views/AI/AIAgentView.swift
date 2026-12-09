@@ -133,8 +133,10 @@ final class AgentWorkspaceBarState: ObservableObject {
         let engineId = config.type.engineId
         appState.aiProvider = engineId
         let engineModels = LocalEcosystemDiscovery.shared.models(for: engineId)
-        if !engineModels.contains(where: { $0.id == appState.aiModel }),
-           let firstModel = engineModels.first?.id {
+        if engineModels.isEmpty {
+            appState.aiModel = ""
+        } else if !engineModels.contains(where: { $0.id == appState.aiModel }),
+                  let firstModel = engineModels.first?.id {
             appState.aiModel = firstModel
         }
         appState.saveSettings()
@@ -173,7 +175,8 @@ final class AgentWorkspaceBarState: ObservableObject {
             }
         } else {
             let byok = AIModelCatalog.shared.providers.filter { prov in
-                guard !["omni", "agy", "codex", "claude_code", "zed", "local"].contains(prov.id) else { return false }
+                guard !["omni", "agy", "codex", "claude_code", "opencode", "zed", "gemini_cli", "cursor", "goose", "cline", "aider", "local"].contains(prov.id),
+                      !AIModelCatalog.isNamespacedEngineProviderID(prov.id) else { return false }
                 let key = appState.resolveApiKey(for: prov.id).trimmingCharacters(in: .whitespacesAndNewlines)
                 return !key.isEmpty
             }
@@ -564,7 +567,7 @@ struct AIAgentView: View {
             case .enterprise: return "building.2.crop.circle.fill"
             case .cloud: return "cloud.fill"
             case .byok: return "key.fill"
-            case .subscription: return "sparkles.rectangle.stack"
+            case .subscription: return "person.crop.circle.badge.checkmark"
             case .local: return "desktopcomputer"
             }
         }
@@ -663,15 +666,17 @@ struct AIAgentView: View {
                 if let matched = engineModels.first(where: { $0.id == appState.aiModel }) {
                     return matched.name
                 }
-                if let modelDef = AIModelCatalog.shared.model(id: appState.aiModel) {
+                if !appState.aiModel.isEmpty, let modelDef = AIModelCatalog.shared.model(id: appState.aiModel) {
                     return modelDef.name
                 }
-                if let defaultModel = engineModels.first {
+                if appState.aiModel.isEmpty, let defaultModel = engineModels.first {
                     return defaultModel.name
                 }
                 return appState.aiModel.isEmpty ? activeAgent.name : AIModelCatalog.formatModelName(appState.aiModel)
             }()
-            let cleanModel = ModelPickerLabelFormatter.cleanModelName(modelName, stripProviderPrefix: true, stripEffort: false)
+            let hasLiveEffortOption = acpHost.sessions[activeAgent.id].map { ACPSessionSetup.effortOption(in: $0.configOptions) != nil } ?? false
+            let effortCapableACP = [.claudeCode, .agy, .codexEngine, .geminiCLI, .openCode, .aider].contains(activeAgent.type) || hasLiveEffortOption
+            let cleanModel = ModelPickerLabelFormatter.cleanModelName(modelName, stripProviderPrefix: true, stripEffort: effortCapableACP)
             let shortAgent = activeAgentShortName(for: activeAgent)
             if cleanModel.lowercased().contains(shortAgent.lowercased()) || cleanModel == activeAgent.name {
                 return cleanModel
@@ -1745,7 +1750,7 @@ struct AIAgentView: View {
                                     isPaperMode = false; isCellMode = false; isTaskMode = false
                                 }
                             } label: {
-                                Label("Walkthrough Summary", systemImage: "sparkles")
+                                Label("Walkthrough Summary", systemImage: "doc.plaintext")
                             }
 
                             Button {
@@ -2753,7 +2758,7 @@ struct AIAgentView: View {
             isPlanMode = false
         }) {
             HStack(spacing: 6) {
-                Image(systemName: "sparkles")
+                Image(systemName: "list.bullet.rectangle")
                 Text("Draft Plan (/plan)")
                     .lineLimit(1)
             }
@@ -2827,7 +2832,7 @@ struct AIAgentView: View {
                     HStack(spacing: 4) {
                         taskEditorTab("Checklist", icon: "checklist", idx: 0)
                         taskEditorTab("Spec", icon: "doc.text", idx: 1)
-                        taskEditorTab("Walkthrough", icon: "sparkles", idx: 2)
+                        taskEditorTab("Walkthrough", icon: "doc.plaintext", idx: 2)
                         taskEditorTab("Logs", icon: "terminal", idx: 3, badge: agent.activityLog.count)
                         
                         if activeTaskTab == 4 {
@@ -3143,7 +3148,7 @@ struct AIAgentView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    Image(systemName: "sparkles")
+                    Image(systemName: "doc.plaintext")
                         .font(.system(size: 16))
                         .foregroundColor(.accentColor)
                     VStack(alignment: .leading, spacing: 2) {
@@ -3559,6 +3564,10 @@ struct AIAgentView: View {
                                 appState.saveSettings()
                             },
                             onSelectEnterprise: { profileID, modelID in
+                                acpHost.stopActiveAgent()
+                                activeACPAgent = nil
+                                acpHost.activeAgentId = nil
+                                UserDefaults.standard.set("enterprise", forKey: "lastNativeKeyMode")
                                 EnterpriseAIAuthService.shared.activateEnterpriseSelection(profileId: profileID, modelId: modelID)
                             },
                             onSignInSubscription: { prov in
@@ -4641,6 +4650,13 @@ struct AIAgentView: View {
                             .font(.system(size: 11.5, weight: .regular))
                             .foregroundColor(.secondary.opacity(0.72))
                             .lineLimit(1)
+                    } else if let cfg = activeExternalAgentConfig,
+                              ([.claudeCode, .agy, .codexEngine, .geminiCLI, .openCode, .aider].contains(cfg.type)
+                               || acpHost.sessions[cfg.id].map({ ACPSessionSetup.effortOption(in: $0.configOptions) != nil }) == true) {
+                        Text("\(appState.aiReasoningEffort.shortLabel) · ACP")
+                            .font(.system(size: 10.5, weight: .regular))
+                            .foregroundColor(.secondary.opacity(0.75))
+                            .lineLimit(1)
                     } else {
                         Text("ACP")
                             .font(.system(size: 10, weight: .medium))
@@ -5571,9 +5587,10 @@ struct AIAgentView: View {
             agent.isLoading = true
             agent.saveChats()
             
-            let workspace = appState.workspaceFolder?.path ?? FileManager.default.currentDirectoryPath
+            let workspace = agent.currentWorkspace ?? appState.workspaceFolder?.path ?? FileManager.default.currentDirectoryPath
             let session = acpHost.getOrCreateSession(for: activeConfig)
-            let isBridgedSubscription = (currentKeyMode == "subscription" && acpHost.activeAgentId == nil && !["agy", "claude_code", "opencode", "codex", "zed"].contains(appState.aiProvider))
+            let allACPEngineIDs: Set<String> = ["agy", "claude_code", "opencode", "codex", "zed", "gemini_cli", "cursor", "copilot", "goose", "cline", "qwen", "aider", "custom"]
+            let isBridgedSubscription = (currentKeyMode == "subscription" && acpHost.activeAgentId == nil && !allACPEngineIDs.contains(appState.aiProvider))
             let chosenModel: String? = {
                 if isBridgedSubscription && !appState.aiModel.isEmpty {
                     return appState.aiModel
@@ -5597,21 +5614,34 @@ struct AIAgentView: View {
                         isAuthenticated: isAuthed
                     )
                 case .codexEngine:
-                    let codexModels = LocalEcosystemDiscovery.shared.models(for: "codex").map(\.id)
-                    return codexModels.contains(appState.aiModel) ? appState.aiModel : codexModels.first
-                case .claudeCode:
-                    let claudeModels = LocalEcosystemDiscovery.shared.models(for: "claude_code").map(\.id)
-                    return claudeModels.contains(appState.aiModel) ? appState.aiModel : (claudeModels.first ?? "sonnet")
-                case .geminiCLI:
-                    let current = appState.aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let lower = current.lowercased()
-                    if !current.isEmpty && (lower.hasPrefix("gemini") || lower.hasPrefix("gemma")) {
-                        return current
+                    if let valid = CodexProcessArguments.sanitizeModel(appState.aiModel) {
+                        return valid
                     }
-                    return LocalEcosystemDiscovery.shared.models(for: "gemini_cli").first?.id ?? "gemini-2.5-pro"
+                    return LocalEcosystemDiscovery.shared.models(for: "codex").first?.id
+                case .claudeCode:
+                    let claudeModels = LocalEcosystemDiscovery.shared.models(for: "claude_code")
+                    let candidates = claudeModels.map { (id: $0.id, name: $0.name) }
+                    let trimmed = appState.aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        if let resolved = ACPAgentSession.resolveOfferedModelId(trimmed, in: candidates, agentType: .claudeCode) {
+                            return resolved
+                        }
+                        if trimmed.lowercased().hasPrefix("claude-") || ["opus", "sonnet", "haiku", "fable"].contains(trimmed.lowercased()) {
+                            return trimmed
+                        }
+                    }
+                    return claudeModels.first?.id ?? "sonnet"
+                case .geminiCLI:
+                    if let valid = ACPAgentSession.sanitizeGeminiCLIModel(appState.aiModel) {
+                        return valid
+                    }
+                    return LocalEcosystemDiscovery.shared.models(for: "gemini_cli").first?.id
                 case .zedEngine:
                     let zedModels = LocalEcosystemDiscovery.shared.models(for: "zed").map(\.id)
-                    return zedModels.contains(appState.aiModel) ? appState.aiModel : (zedModels.first ?? "deepseek-chat")
+                    if !appState.aiModel.isEmpty && (zedModels.isEmpty || zedModels.contains(appState.aiModel)) {
+                        return appState.aiModel
+                    }
+                    return zedModels.first
                 default:
                     return appState.aiModel.isEmpty ? nil : appState.aiModel
                 }
@@ -6141,10 +6171,11 @@ struct AIAgentView: View {
         let engineId = config.type.engineId
         appState.aiProvider = engineId
         let engineModels = LocalEcosystemDiscovery.shared.models(for: engineId)
-        if !engineModels.contains(where: { $0.id == appState.aiModel }) {
-            if let firstModel = engineModels.first?.id {
-                appState.aiModel = firstModel
-            }
+        if engineModels.isEmpty {
+            appState.aiModel = ""
+        } else if !engineModels.contains(where: { $0.id == appState.aiModel }),
+                  let firstModel = engineModels.first?.id {
+            appState.aiModel = firstModel
         }
         appState.saveSettings()
     }
@@ -6169,11 +6200,12 @@ struct AIAgentView: View {
         case "qwen": type = .qwenCode
         case "aider": type = .aider
         case "zed": type = .zedEngine
+        case "custom": type = .custom
         default: type = .agy
         }
         
         let discoveredBinary = LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == engineId })?.binaryPath
-            ?? ACPHostService.resolveExecutablePath(type.defaultCommand)
+            ?? ACPHostService.resolveAgentBinary(for: type)
             ?? type.defaultCommand
         let config: ACPAgentConfig
         if var existing = acpHost.registeredConfigs.first(where: { $0.type == type }) {
@@ -6187,10 +6219,30 @@ struct AIAgentView: View {
             acpHost.registerAgent(config)
         }
         
+        if let prevId = acpHost.activeAgentId, prevId != config.id {
+            acpHost.sessions[prevId]?.stop()
+        }
         activeACPAgent = config
         acpHost.activeAgentId = config.id
         appState.aiProvider = engineId
         appState.aiModel = modelId
+        // Sync Reasoning Effort when picking a tiered AGY slug (`-low`/`-medium`/`-high`/`-xhigh`) so composer pill never disagrees
+        if type == .agy {
+            let lowerModel = modelId.lowercased()
+            if lowerModel.hasSuffix("-xhigh") || lowerModel.hasSuffix("-extra") {
+                appState.aiReasoningEffort = .max
+            } else if lowerModel.hasSuffix("-high") {
+                appState.aiReasoningEffort = .high
+            } else if lowerModel.hasSuffix("-medium") {
+                appState.aiReasoningEffort = .medium
+            } else if lowerModel.hasSuffix("-low") {
+                appState.aiReasoningEffort = .low
+            }
+        }
+        if let session = acpHost.sessions[config.id] {
+            session.selectModel(modelId)
+            session.selectEffort(appState.aiReasoningEffort)
+        }
         appState.saveSettings()
     }
     
@@ -6396,8 +6448,10 @@ struct AIAgentView: View {
         let rootMenu = NSMenu(title: "Select AI Model")
         rootMenu.autoenablesItems = false
 
-        // Reasoning Effort quick selector right inside the unified Model + Effort menu
-        if activeExternalAgentConfig == nil {
+        // Reasoning Effort quick selector right inside the unified Model + Effort menu (Native, Subscription, and effort-capable ACP)
+        let showEffortMenu = activeExternalAgentConfig == nil
+            || [.claudeCode, .agy, .codexEngine, .geminiCLI, .openCode].contains(activeExternalAgentConfig!.type)
+        if showEffortMenu {
             let effortMenu = NSMenu(title: "Reasoning Effort")
             effortMenu.autoenablesItems = false
             for level in AIReasoningEffort.allCases {
@@ -6408,6 +6462,29 @@ struct AIAgentView: View {
                     checked: isSelected
                 ) {
                     appState.aiReasoningEffort = level
+                    if self.currentKeyMode == "subscription" {
+                        let prov = SubscriptionAuthManager.shared.activeProvider
+                        let dedup = ModelPickerLabelFormatter.deduplicate(prov.modelInfos)
+                        if let activeEntry = dedup.first(where: { $0.allModelIDs.contains(self.appState.aiModel) }) {
+                            let matched = activeEntry.resolvedModel(for: level)
+                            if matched.modelID != self.appState.aiModel {
+                                self.appState.aiModel = matched.modelID
+                                self.appState.saveSettings()
+                            }
+                        }
+                    } else if let cfg = self.activeExternalAgentConfig {
+                        if cfg.type == .agy {
+                            let liveAGY = ACPLiveModelRegistry.ids(for: "agy")
+                            let base = AIModelCapabilities.stripEffortSuffix(from: self.appState.aiModel)
+                            if !liveAGY.isEmpty,
+                               let resolved = ACPAgentSession.resolveLiveAGYModel(base, liveModels: liveAGY, preferredEffort: level),
+                               resolved != self.appState.aiModel {
+                                self.appState.aiModel = resolved
+                                self.appState.saveSettings()
+                            }
+                        }
+                        ACPHostService.shared.activeSession?.selectEffort(level)
+                    }
                 })
             }
             rootMenu.addItem(makeSubmenuItem(

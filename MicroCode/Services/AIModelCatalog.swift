@@ -550,13 +550,18 @@ final class AIModelCatalog: ObservableObject {
 
     private static let acpProviderIDs: Set<String> = [
         "agy", "codex", "claude_code", "opencode", "zed",
-        "gemini_cli", "cursor", "goose", "cline", "aider"
+        "gemini_cli", "cursor", "goose", "cline", "aider", "copilot", "qwen", "custom"
     ]
 
     func normalizedSelection(provider: String, model: String) -> (provider: String, model: String) {
         let keyMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct"
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         var effectiveProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        if keyMode == "acp" {
+            // Never let the BYOK API catalog overwrite an active external ACP / CLI agent selection
+            // (e.g. cursor, goose, cline, aider, qwen, gemini_cli before live ACP models arrive).
+            return (effectiveProvider, trimmed)
+        }
         if keyMode == "enterprise" {
             let fallbackModel = EnterpriseAIAuthService.shared.activeProfile?.defaultModel ?? "gpt-4o"
             let fallbackProv = EnterpriseAIAuthService.shared.activeProfile?.dialect.brandIconKey ?? (effectiveProvider.isEmpty ? "openai" : effectiveProvider)
@@ -887,10 +892,18 @@ final class AIModelCatalog: ObservableObject {
             status.lastError = nil
             status.source = nil
         case .noListEndpoint:
-            resetToBuiltIn(providerID)
+            // Providers without a `GET /models` endpoint (e.g. Perplexity, MiniMax) keep their curated official
+            // model list when credentials are configured, instead of wiping the picker to empty.
+            if let fallback = Self.fallbackProviders.first(where: { $0.id == providerID }), !fallback.models.isEmpty {
+                let curated = fallback.models.map { Self.marking($0, as: "API") }
+                setModels(curated, for: providerID)
+                status.source = "Curated Official API"
+            } else {
+                resetToBuiltIn(providerID)
+                status.source = nil
+            }
             status.state = .notLive
             status.lastError = nil
-            status.source = nil
         case .failed(let message):
             status.lastError = message
             let showingLiveList = status.state == .live || status.state == .cached
@@ -981,6 +994,9 @@ final class AIModelCatalog: ObservableObject {
     private func syncActiveAppStateSelection() {
         guard let appState = AppState.shared else { return }
         let mode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? ""
+        if mode == "acp" || mode == "enterprise" {
+            return
+        }
         if mode == "subscription" {
             // Re-validated against the active subscription's live list only; a still-served model is never switched.
             SubscriptionAuthManager.shared.revalidateSelection(appState: appState)
@@ -1246,6 +1262,14 @@ final class AIModelCatalog: ObservableObject {
         let lower = id.lowercased()
         if lower.range(of: openAINonChatPattern, options: .regularExpression) != nil { return false }
         if lower.contains("computer-use") { return false }       // Responses-only computer-use tool model
+        if lower.hasSuffix("-instruct") { return false }         // Legacy /v1/completions-only model
+        // OpenAI BYOK routes via /v1/chat/completions; exclude Responses-API-only models that return HTTP 404 there.
+        if lower.hasPrefix("codex-") || lower.contains("-codex")
+            || lower == "o1-pro" || lower.hasPrefix("o1-pro-")
+            || lower == "o3-pro" || lower.hasPrefix("o3-pro-")
+            || lower == "gpt-5-pro" || lower.hasPrefix("gpt-5-pro-") {
+            return false
+        }
         let tokens = nameTokens(lower)
         if tokens.contains("realtime") || tokens.contains("transcribe") { return false }
         return isChatModel(lower)
@@ -1438,19 +1462,31 @@ final class AIModelCatalog: ObservableObject {
         return .live(models, source: nil)
     }
 
-    /// Gemini `models.list` on v1beta and v1alpha, every page, keeping models whose `supportedGenerationMethods`
-    /// include `generateContent`.
-    nonisolated static func fetchGeminiModels(apiKey: String) async -> AIModelListFetchOutcome {
+    /// Gemini `models.list` on `v1beta` (matching `streamGemini` / `syncGemini`), every page, keeping models whose
+    /// `supportedGenerationMethods` include `generateContent`. Supports custom BYOK Base URLs cleanly.
+    nonisolated static func fetchGeminiModels(apiKey: String, baseURL: String? = nil, hasCustomBase: Bool = false) async -> AIModelListFetchOutcome {
         var entries: [(model: AIModelDefinition, created: Double?)] = []
         var seen = Set<String>()
         var anySuccess = false
         var lastError: AIModelListHTTPError?
-        for version in ["v1beta", "v1alpha"] {
-            guard let url = URL(string: "https://generativelanguage.googleapis.com/\(version)/models?pageSize=1000") else { continue }
-            // Key in a header (not the query string) so it never lands in URL logs.
+        let endpointURLs: [String] = {
+            if let custom = baseURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/")), !custom.isEmpty, hasCustomBase {
+                return ["\(custom)/models?pageSize=1000", "\(custom)/models"]
+            }
+            return ["https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"]
+        }()
+        for endpoint in endpointURLs {
+            guard let url = URL(string: endpoint) else { continue }
+            var headers = ["Accept": "application/json"]
+            if !apiKey.isEmpty {
+                headers["x-goog-api-key"] = apiKey
+                if hasCustomBase {
+                    headers["Authorization"] = "Bearer \(apiKey)"
+                }
+            }
             let result = await fetchModelRows(
                 firstURL: url,
-                headers: ["Accept": "application/json", "x-goog-api-key": apiKey],
+                headers: headers,
                 timeout: 12,
                 pagination: .gemini
             )
@@ -1460,7 +1496,7 @@ final class AIModelCatalog: ObservableObject {
             case .success(let rows):
                 anySuccess = true
                 for item in rows {
-                    guard let rawName = item["name"] as? String else { continue }
+                    guard let rawName = (item["name"] as? String) ?? (item["id"] as? String) else { continue }
                     let mid = rawName.replacingOccurrences(of: "models/", with: "")
                     guard !mid.isEmpty, !seen.contains(mid) else { continue }
                     if let verdict = chatCapabilityVerdict(item), !verdict { continue }
@@ -1472,11 +1508,12 @@ final class AIModelCatalog: ObservableObject {
                             id: mid,
                             name: displayName,
                             provider: "gemini",
-                            badge: liveBadge(providerId: "gemini", modelId: mid, hasCustomBase: false)
+                            badge: liveBadge(providerId: "gemini", modelId: mid, hasCustomBase: hasCustomBase)
                         ),
                         created: createdTimestamp(item)
                     ))
                 }
+                if !entries.isEmpty { break }
             }
         }
         guard anySuccess else {
@@ -1519,8 +1556,10 @@ final class AIModelCatalog: ObservableObject {
 
     private func fetchGeminiOutcome() async -> AIModelListFetchOutcome {
         let key = resolveKey("gemini")
-        guard !key.isEmpty else { return .noCredentials }
-        return await Self.fetchGeminiModels(apiKey: key)
+        let hasCustomBase = StreamableAIProvider.hasCustomByokBaseURL(for: "gemini")
+        let baseURL = StreamableAIProvider.gemini.directBaseURL
+        guard !key.isEmpty || hasCustomBase else { return .noCredentials }
+        return await Self.fetchGeminiModels(apiKey: key, baseURL: baseURL, hasCustomBase: hasCustomBase)
     }
 
     private func fetchAnthropicOutcome() async -> AIModelListFetchOutcome {
@@ -1554,23 +1593,83 @@ final class AIModelCatalog: ObservableObject {
     }
 
     private func fetchGLMOutcome() async -> AIModelListFetchOutcome {
-        if StreamableAIProvider.hasCustomByokBaseURL(for: "glm") {
+        let isSubMode = (UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct") == "subscription"
+        if !isSubMode && StreamableAIProvider.hasCustomByokBaseURL(for: "glm") {
             return await fetchOpenAICompatibleOutcome(providerId: "glm")
         }
         let key = credentialKey(for: "glm")
         guard !key.isEmpty else { return .noCredentials }
-        let headers = ["Authorization": "Bearer \(key)", "Accept": "application/json"]
+        return await Self.fetchGLMModels(apiKey: key, isSubscription: isSubMode)
+    }
+
+    /// Fetches GLM models from Z.AI / BigModel, respecting `sub_glm_region` and Coding Plan path in Subscription mode.
+    nonisolated static func fetchGLMModels(apiKey: String, isSubscription: Bool) async -> AIModelListFetchOutcome {
+        guard !apiKey.isEmpty else { return .noCredentials }
+        let headers = ["Authorization": "Bearer \(apiKey)", "Accept": "application/json"]
+        let isCN = UserDefaults.standard.string(forKey: "sub_glm_region") == "cn"
+        let endpoints: [String]
+        if isSubscription {
+            endpoints = isCN
+                ? [
+                    "https://open.bigmodel.cn/api/coding/paas/v4/models",
+                    "https://open.bigmodel.cn/api/paas/v4/models",
+                    "https://api.z.ai/api/coding/paas/v4/models",
+                    "https://api.z.ai/api/paas/v4/models"
+                ]
+                : [
+                    "https://api.z.ai/api/coding/paas/v4/models",
+                    "https://api.z.ai/api/paas/v4/models",
+                    "https://open.bigmodel.cn/api/coding/paas/v4/models",
+                    "https://open.bigmodel.cn/api/paas/v4/models"
+                ]
+        } else {
+            endpoints = [
+                "https://api.z.ai/api/paas/v4/models",
+                "https://open.bigmodel.cn/api/paas/v4/models"
+            ]
+        }
         var last: AIModelListFetchOutcome = .failed("Request failed")
-        for endpoint in ["https://api.z.ai/api/paas/v4/models", "https://open.bigmodel.cn/api/paas/v4/models"] {
+        for endpoint in endpoints {
             guard let url = URL(string: endpoint) else { continue }
             let outcome = await Self.fetchOpenAICompatibleModels(
                 providerId: "glm", url: url, headers: headers, timeout: 10,
-                hasCustomBase: false, apiKey: key, baseURL: endpoint
+                hasCustomBase: false, apiKey: apiKey, baseURL: endpoint
             )
             if case .live = outcome { return outcome }
             last = outcome
         }
         return last
+    }
+
+    /// Fetches live models directly for an API-key-backed Web Subscription portal using its explicit Subscription token
+    /// and official subscription base URL — strictly isolated from BYOK `aiKeyMode` and BYOK custom base URLs.
+    nonisolated static func fetchSubscriptionPortalModels(providerId: String, token: String) async -> AIModelListFetchOutcome {
+        let key = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return .noCredentials }
+        if providerId == "glm" {
+            return await fetchGLMModels(apiKey: key, isSubscription: true)
+        }
+        guard let streamable = StreamableAIProvider(rawValue: providerId) else {
+            return .failed("Unknown subscription provider '\(providerId)'")
+        }
+        let baseURL = AIClient.subscriptionBaseURL(for: streamable).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !baseURL.isEmpty, let url = URL(string: "\(baseURL)/models") else {
+            return .noListEndpoint
+        }
+        var headers = ["Accept": "application/json", "Authorization": "Bearer \(key)"]
+        if providerId == "openrouter" {
+            headers["HTTP-Referer"] = "https://dotmini.net"
+            headers["X-Title"] = "MicroCode IDE"
+        }
+        return await fetchOpenAICompatibleModels(
+            providerId: providerId,
+            url: url,
+            headers: headers,
+            timeout: 12,
+            hasCustomBase: false,
+            apiKey: key,
+            baseURL: baseURL
+        )
     }
 
     /// BYOK key; in Subscription mode ONLY the sealed Web Subscription portal key (strictly isolated from BYOK keys,
@@ -1587,7 +1686,7 @@ final class AIModelCatalog: ObservableObject {
         }
         let key = credentialKey(for: providerId)
         let hasCustomBase = !isSubMode && (providerId == "custom" || StreamableAIProvider.hasCustomByokBaseURL(for: providerId))
-        let allowNoKey = providerId == "9router" || providerId == "typhoon" || hasCustomBase
+        let allowNoKey = providerId == "9router" || hasCustomBase
         guard !key.isEmpty || allowNoKey else { return .noCredentials }
         // Subscription portal keys only ever go to the provider's official endpoint, never a user BYOK relay/tunnel.
         let streamable = StreamableAIProvider(rawValue: providerId)
@@ -1627,6 +1726,8 @@ final class AIModelCatalog: ObservableObject {
             "Editor-Version": "vscode/1.96.2",
             "Editor-Plugin-Version": "copilot-chat/0.24.0",
             "User-Agent": "GitHubCopilot/1.250.0",
+            "Copilot-Integration-Id": "vscode-chat",
+            "Openai-Organization": "github-copilot",
             "Accept": "application/json"
         ]
         let result = await Self.fetchModelRows(firstURL: url, headers: headers, timeout: 12, pagination: .none)
@@ -1639,6 +1740,11 @@ final class AIModelCatalog: ObservableObject {
         var seen = Set<String>()
         for item in rows {
             guard let mid = item["id"] as? String, !mid.isEmpty, seen.insert(mid).inserted else { continue }
+            if let pickerEnabled = item["model_picker_enabled"] as? Bool, !pickerEnabled { continue }
+            if let endpoints = item["supported_endpoints"] as? [String], !endpoints.isEmpty,
+               !endpoints.contains(where: { $0.contains("chat/completions") }) {
+                continue
+            }
             if let verdict = Self.chatCapabilityVerdict(item), !verdict { continue }
             let name = (item["name"] as? String) ?? Self.formatModelName(mid)
             entries.append((
@@ -1790,7 +1896,9 @@ final class AIModelCatalog: ObservableObject {
            !unsealed.hasPrefix("cli-oauth:"),
            !unsealed.hasPrefix("agy_cli_bridge:"),
            !unsealed.hasPrefix("claude_cli_bridge:"),
-           !unsealed.hasPrefix("codex_cli_bridge:") {
+           !unsealed.hasPrefix("codex_cli_bridge:"),
+           !unsealed.hasPrefix("claude_web:"),
+           !unsealed.hasPrefix("gh_cli:") {
             return unsealed
         }
         return ""

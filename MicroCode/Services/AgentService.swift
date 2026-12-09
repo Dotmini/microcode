@@ -1009,6 +1009,8 @@ class AgentService: ObservableObject {
         // stable prefix (Anthropic cache_control) so a new user turn no longer re-bills the whole system prompt.
         prompt += "\n\n## Provider Harness Contract\n\(providerHarnessProfile(for: provider, model: model))"
         prompt += AISystemPromptLayout.dynamicBoundary
+        let activeEffort = AIReasoningEffort.current
+        prompt += "\n\n## Active Session Runtime\nModel: \(model) · Provider: \(provider.rawValue) · Reasoning Effort: \(activeEffort.displayName) (\(activeEffort.rawValue))"
         
         // Editor/LSP context belongs only to the software agent. Scientific
         // requests use the scientific workspace index and explicit artifacts.

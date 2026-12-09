@@ -109,9 +109,9 @@ final class MicroCodeAgentKitTests: XCTestCase {
         XCTAssertEqual(cfg3?["thinkingLevel"] as? String, "high")
         XCTAssertNil(cfg3?["thinkingBudget"])
 
-        // Gemini 3 Pro / 3.1 Pro map `.medium` -> `"low"`, whereas Gemini 3 Flash keeps `"medium"`
-        let cfg3ProMed = AIModelCapabilities.geminiThinkingConfig(for: "gemini-3.1-pro-preview", effort: .medium)
-        XCTAssertEqual(cfg3ProMed?["thinkingLevel"] as? String, "low")
+        // Early Gemini 3.0 Pro clamps `.medium` -> `"low"`; Gemini 3.1 Pro and Gemini 3 Flash natively support `"medium"`
+        let cfg31ProMed = AIModelCapabilities.geminiThinkingConfig(for: "gemini-3.1-pro-preview", effort: .medium)
+        XCTAssertEqual(cfg31ProMed?["thinkingLevel"] as? String, "medium")
         let cfg30ProMed = AIModelCapabilities.geminiThinkingConfig(for: "gemini-3-pro", effort: .medium)
         XCTAssertEqual(cfg30ProMed?["thinkingLevel"] as? String, "low")
         let cfg3FlashMed = AIModelCapabilities.geminiThinkingConfig(for: "gemini-3-flash-preview", effort: .medium)
@@ -119,6 +119,8 @@ final class MicroCodeAgentKitTests: XCTestCase {
 
         // Tiered v1internal slugs omit thinkingConfig so they are never rejected with HTTP 400
         XCTAssertNil(AIModelCapabilities.geminiThinkingConfig(for: "gemini-4-argon-high", effort: .high))
+        XCTAssertNil(AIModelCapabilities.geminiThinkingConfig(for: "gemini-4-neon-xhigh", effort: .max))
+        XCTAssertNil(AIModelCapabilities.geminiThinkingConfig(for: "gemini-4-neon-max", effort: .max))
         XCTAssertNil(AIModelCapabilities.geminiThinkingConfig(for: "gemini-4-argon-low", effort: .low))
         XCTAssertNil(AIModelCapabilities.geminiThinkingConfig(for: "gemini-3.8-flash-tiered", effort: .medium))
         XCTAssertNil(AIModelCapabilities.geminiThinkingConfig(for: "gemini-3-flash-minimal", effort: .low))
@@ -579,5 +581,64 @@ final class MicroCodeAgentKitTests: XCTestCase {
                 )
             }
         }
+    }
+
+    func testClaudeReasoningEffortAndModelAliasNormalization() {
+        XCTAssertEqual(AIReasoningEffort.low.claudeCLIEffort, "low")
+        XCTAssertEqual(AIReasoningEffort.medium.claudeCLIEffort, "medium")
+        XCTAssertEqual(AIReasoningEffort.high.claudeCLIEffort, "high")
+        XCTAssertEqual(AIReasoningEffort.max.claudeCLIEffort, "max")
+
+        // Haiku never receives `--effort` or `output_config.effort`
+        XCTAssertNil(AIReasoningEffort.high.claudeCLIEffort(for: "claude-haiku-4-5"))
+        XCTAssertNil(AIReasoningEffort.max.claudeCLIEffort(for: "haiku"))
+        XCTAssertEqual(AIReasoningEffort.high.claudeCLIEffort(for: "claude-sonnet-4-6"), "high")
+        XCTAssertEqual(AIReasoningEffort.max.claudeCLIEffort(for: "opus"), "max")
+
+        // Anthropic `output_config.effort`: max enabled on Opus 4.6/4.7/4.8/5.x, clamped to high on Sonnet/4.5, nil on Haiku/3.5
+        XCTAssertEqual(AIReasoningEffort.max.anthropicOutputEffort(for: "claude-opus-4-6"), "max")
+        XCTAssertEqual(AIReasoningEffort.max.anthropicOutputEffort(for: "claude-opus-4-8"), "max")
+        XCTAssertEqual(AIReasoningEffort.max.anthropicOutputEffort(for: "claude-opus-5-5"), "max")
+        XCTAssertEqual(AIReasoningEffort.max.anthropicOutputEffort(for: "claude-sonnet-4-6"), "high")
+        XCTAssertEqual(AIReasoningEffort.max.anthropicOutputEffort(for: "claude-sonnet-4-7"), "high")
+        XCTAssertEqual(AIReasoningEffort.high.anthropicOutputEffort(for: "claude-sonnet-4-5"), "high")
+        XCTAssertEqual(AIReasoningEffort.low.anthropicOutputEffort(for: "claude-sonnet-4-6"), "low")
+        XCTAssertNil(AIReasoningEffort.high.anthropicOutputEffort(for: "claude-haiku-4-5"))
+        XCTAssertNil(AIReasoningEffort.high.anthropicOutputEffort(for: "claude-3-5-sonnet-20241022"))
+
+        // Effort suffix stripping and Claude family alias mapping
+        XCTAssertEqual(AIModelCapabilities.stripEffortSuffix(from: "claude-opus-5-5-high"), "claude-opus-5-5")
+        XCTAssertEqual(AIModelCapabilities.stripEffortSuffix(from: "claude-sonnet-4-6-medium"), "claude-sonnet-4-6")
+        XCTAssertEqual(AIModelCapabilities.stripEffortSuffix(from: "gemini-4-neon-xhigh"), "gemini-4-neon")
+        XCTAssertEqual(AIModelCapabilities.stripEffortSuffix(from: "claude-opus-4-6"), "claude-opus-4-6")
+
+        XCTAssertEqual(AIModelCapabilities.claudeFamilyAlias(for: "claude-opus-5-5-high"), "opus")
+        XCTAssertEqual(AIModelCapabilities.claudeFamilyAlias(for: "Claude Sonnet 4.6"), "sonnet")
+        XCTAssertEqual(AIModelCapabilities.claudeFamilyAlias(for: "claude-haiku-4-5"), "haiku")
+        XCTAssertNil(AIModelCapabilities.claudeFamilyAlias(for: "gemini-4-neon-medium"))
+    }
+
+    func testOpenAIAndCodexReasoningEffortSupport() {
+        // Codex / GPT-5.2+ / GPT-5.6 / GPT-6 natively support `xhigh` for `.max`
+        XCTAssertEqual(AIReasoningEffort.max.openAIReasoningEffort(for: "gpt-5.3-codex"), "xhigh")
+        XCTAssertEqual(AIReasoningEffort.max.openAIReasoningEffort(for: "gpt-5.6-luna"), "xhigh")
+        XCTAssertEqual(AIReasoningEffort.max.openAIReasoningEffort(for: "gpt-6-luna"), "xhigh")
+        XCTAssertEqual(AIReasoningEffort.max.openAIReasoningEffort(for: "gpt-5.4"), "xhigh")
+        XCTAssertEqual(AIReasoningEffort.high.openAIReasoningEffort(for: "gpt-5.6-luna"), "high")
+        XCTAssertEqual(AIReasoningEffort.medium.openAIReasoningEffort(for: "gpt-5.6-luna"), "medium")
+        XCTAssertEqual(AIReasoningEffort.low.openAIReasoningEffort(for: "gpt-5.6-luna"), "low")
+
+        // Earlier o-series / GPT-5.0 / GPT-5.1 clamp `.max` to `"high"`
+        XCTAssertEqual(AIReasoningEffort.max.openAIReasoningEffort(for: "o3"), "high")
+        XCTAssertEqual(AIReasoningEffort.max.openAIReasoningEffort(for: "o4-mini"), "high")
+        XCTAssertEqual(AIReasoningEffort.max.openAIReasoningEffort(for: "gpt-5"), "high")
+
+        // `o1-mini` and `o1-preview` require `max_completion_tokens` but reject `reasoning_effort`
+        XCTAssertFalse(AIModelCapabilities.supportsOpenAIReasoningEffort("o1-mini"))
+        XCTAssertFalse(AIModelCapabilities.supportsOpenAIReasoningEffort("o1-preview"))
+        XCTAssertTrue(AIModelCapabilities.supportsOpenAIReasoningEffort("o3"))
+        XCTAssertTrue(AIModelCapabilities.supportsOpenAIReasoningEffort("o4-mini"))
+        XCTAssertTrue(AIModelCapabilities.supportsOpenAIReasoningEffort("gpt-5.4"))
+        XCTAssertFalse(AIModelCapabilities.supportsOpenAIReasoningEffort("gpt-4.1"))
     }
 }

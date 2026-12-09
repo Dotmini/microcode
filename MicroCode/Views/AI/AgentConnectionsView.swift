@@ -14,6 +14,7 @@
 
 import SwiftUI
 import AppKit
+import MicroCodeAgentKit
 
 // MARK: - Agent Connection Model
 
@@ -135,7 +136,7 @@ public enum AgentConnectionType: String, CaseIterable, Identifiable {
     public var loginCommand: String {
         switch self {
         case .claudeCode: return "claude auth login"
-        case .agy: return "agy auth login"
+        case .agy: return "agy acp --login"
         case .codex: return "codex login"
         case .geminiCLI: return "gemini"
         case .openCode: return "opencode auth login"
@@ -145,7 +146,7 @@ public enum AgentConnectionType: String, CaseIterable, Identifiable {
         case .goose: return "goose configure"
         case .cline: return "cline auth"
         case .qwenCode: return "qwen"
-        case .aider: return "aider --version"
+        case .aider: return "aider --help"
         case .freeModel, .microcodeNative: return ""
         }
     }
@@ -476,7 +477,7 @@ public struct AgentConnectionsView: View {
                     Text("Don't have an AI subscription? Try a free AI model")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(.primary)
-                    Text("Sets up OpenCode / MicroCode with nemotron-3.5-lightning-free — free to run, no card needed.")
+                    Text("Sets up OpenCode / MicroCode with mimo-v2.6-flash-free — free to run, no card needed.")
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                 }
@@ -687,86 +688,47 @@ public struct AgentConnectionsView: View {
     }
     
     private func statusFor(_ type: AgentConnectionType) -> AgentStatus {
+        func authAwareStatus(engineId: String, readyLabel: String = "Ready — one click", installHint: String = "Not installed") -> AgentStatus {
+            if let engine = discovery.engines.first(where: { $0.id == engineId && $0.isInstalled }) {
+                return engine.isAuthenticated
+                    ? AgentStatus(label: readyLabel, color: .green)
+                    : AgentStatus(label: "Installed, needs sign-in", color: .orange)
+            }
+            if let acpType = type.acpType, acpHost.detectedAgents[acpType] != nil {
+                return AgentStatus(label: readyLabel, color: .green)
+            }
+            return AgentStatus(label: installHint, color: .secondary)
+        }
         switch type {
         case .claudeCode:
-            if discovery.engines.contains(where: { $0.id == "claude_code" && $0.isInstalled }) {
-                return AgentStatus(label: "Ready — one click", color: .green)
-            }
-            return AgentStatus(label: "Not installed", color: .secondary)
-            
+            return authAwareStatus(engineId: "claude_code")
         case .agy:
-            if discovery.engines.contains(where: { $0.id == "agy" && $0.isInstalled }) {
-                return AgentStatus(label: "Ready — one click", color: .green)
-            }
-            return AgentStatus(label: "Not installed", color: .secondary)
-            
+            return authAwareStatus(engineId: "agy")
         case .openCode:
-            if let engine = discovery.engines.first(where: { $0.id == "opencode" && $0.isInstalled }) {
-                if engine.isAuthenticated {
-                    return AgentStatus(label: "Ready — one click", color: .green)
-                } else {
-                    return AgentStatus(label: "Installed, needs sign-in", color: .orange)
-                }
-            }
-            return AgentStatus(label: "Not installed", color: .secondary)
-            
+            return authAwareStatus(engineId: "opencode")
         case .codex:
-            if discovery.engines.contains(where: { $0.id == "codex" && $0.isInstalled }) {
-                return AgentStatus(label: "Ready — one click", color: .green)
-            }
-            return AgentStatus(label: "Not installed", color: .secondary)
-            
+            return authAwareStatus(engineId: "codex")
         case .geminiCLI:
-            if discovery.engines.contains(where: { $0.id == "gemini_cli" && $0.isInstalled }) {
-                return AgentStatus(label: "Ready — one click", color: .green)
-            }
-            return AgentStatus(label: "Not installed (`npm i -g @google/gemini-cli`)", color: .secondary)
-            
+            return authAwareStatus(engineId: "gemini_cli", installHint: "Not installed (`npm i -g @google/gemini-cli`)")
         case .nineRouter:
             if LocalLLMService.shared.detectedServers.contains(where: { $0.type == .nineRouter && $0.isOnline }) || ACPHostService.resolveExecutablePath("9router") != nil {
                 return AgentStatus(label: "Ready on localhost:20128", color: .green)
             }
             return AgentStatus(label: "Install via `npm i -g 9router`", color: .secondary)
-            
         case .cursorAgent:
-            if discovery.engines.contains(where: { $0.id == "cursor" && $0.isInstalled }) || acpHost.detectedAgents[.cursorAgent] != nil {
-                return AgentStatus(label: "Ready — one click", color: .green)
-            }
-            return AgentStatus(label: "Not installed", color: .secondary)
-            
+            return authAwareStatus(engineId: "cursor")
         case .githubCopilot:
-            if discovery.engines.contains(where: { $0.id == "copilot" && $0.isInstalled }) || acpHost.detectedAgents[.githubCopilot] != nil {
-                return AgentStatus(label: "Ready — one click", color: .green)
-            }
-            return AgentStatus(label: "Not installed", color: .secondary)
-            
+            return authAwareStatus(engineId: "copilot")
         case .goose:
-            if discovery.engines.contains(where: { $0.id == "goose" && $0.isInstalled }) || acpHost.detectedAgents[.goose] != nil {
-                return AgentStatus(label: "Ready — native ACP v1", color: .green)
-            }
-            return AgentStatus(label: "Not installed (`brew install block-goose-cli`)", color: .secondary)
-            
+            return authAwareStatus(engineId: "goose", readyLabel: "Ready — native ACP v1", installHint: "Not installed (`brew install block-goose-cli`)")
         case .cline:
-            if discovery.engines.contains(where: { $0.id == "cline" && $0.isInstalled }) || acpHost.detectedAgents[.cline] != nil {
-                return AgentStatus(label: "Ready — one click", color: .green)
-            }
-            return AgentStatus(label: "Not installed (`npm i -g cline`)", color: .secondary)
-            
+            return authAwareStatus(engineId: "cline", installHint: "Not installed (`npm i -g cline`)")
         case .qwenCode:
-            if discovery.engines.contains(where: { $0.id == "qwen" && $0.isInstalled }) || acpHost.detectedAgents[.qwenCode] != nil {
-                return AgentStatus(label: "Ready — one click", color: .green)
-            }
-            return AgentStatus(label: "Not installed (`npm i -g @qwen-code/qwen-code`)", color: .secondary)
-            
+            return authAwareStatus(engineId: "qwen", installHint: "Not installed (`npm i -g @qwen-code/qwen-code`)")
         case .aider:
-            if discovery.engines.contains(where: { $0.id == "aider" && $0.isInstalled }) || acpHost.detectedAgents[.aider] != nil {
-                return AgentStatus(label: "Ready — one click", color: .green)
-            }
-            return AgentStatus(label: "Not installed (`pipx install aider-chat`)", color: .secondary)
-            
+            return authAwareStatus(engineId: "aider", installHint: "Not installed (`pipx install aider-chat`)")
         case .microcodeNative:
             return AgentStatus(label: "Ready — one click", color: .green)
-            
         case .freeModel:
             return AgentStatus(label: "Free to run", color: .blue)
         }
@@ -1264,6 +1226,7 @@ public struct AgentSetupWizardView: View {
                         
                         Picker("", selection: $selectedEffort) {
                             Text("Agent default").tag("Agent default")
+                            Text("Max (Deepest thinking budget)").tag("Max")
                             Text("High (Real-time thinking stream)").tag("High")
                             Text("Medium").tag("Medium")
                             Text("Low").tag("Low")
@@ -1275,7 +1238,7 @@ public struct AgentSetupWizardView: View {
             }
             
             HStack(spacing: 5) {
-                Image(systemName: "sparkles")
+                Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 9.5))
                     .foregroundColor(.primary)
                 Text(target.acpType?.supportsEffortFlag == true
@@ -1430,8 +1393,8 @@ public struct AgentSetupWizardView: View {
         proc.standardInput = stdin
         
         var env = ProcessInfo.processInfo.environment
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        env["PATH"] = "\(home)/.local/bin:\(home)/.opencode/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        ACPToolEnvironment.stripInheritedSandboxVars(from: &env)
+        env["PATH"] = ACPToolEnvironment.augmentedPATH(existing: env["PATH"] ?? "/usr/bin:/bin")
         proc.environment = env
         
         currentProcess = proc
@@ -1455,6 +1418,25 @@ public struct AgentSetupWizardView: View {
                 self.acpHost.detectInstalledAgents()
                 // A just-installed adapter / CLI must be picked up now, not after the probe cache expires.
                 self.acpHost.refreshAdapterResolutions(force: true)
+                if p.terminationStatus == 0 {
+                    let targetKind = self.target
+                    Task {
+                        if targetKind == .claudeCode {
+                            AIClient.invalidateClaudeSubscriptionCache()
+                        }
+                        await SubscriptionAuthManager.shared.detectLocalCLISessions()
+                        if targetKind == .claudeCode {
+                            await SubscriptionAuthManager.shared.fetchLiveModels(for: .claude)
+                        } else if targetKind == .codex {
+                            await SubscriptionAuthManager.shared.fetchLiveModels(for: .chatgpt)
+                        } else if targetKind == .geminiCLI || targetKind == .agy {
+                            await SubscriptionAuthManager.shared.fetchLiveModels(for: .gemini)
+                        } else if targetKind == .githubCopilot {
+                            await SubscriptionAuthManager.shared.fetchLiveModels(for: .copilot)
+                        }
+                        await LocalEcosystemDiscovery.shared.refresh(force: true)
+                    }
+                }
             }
         }
         
@@ -1501,7 +1483,8 @@ public struct AgentSetupWizardView: View {
         }
         
         if let acpType = target.acpType {
-            if let _ = acpHost.quickConnect(acpType, effort: effortParam) {
+            if let connectedConfig = acpHost.quickConnect(acpType, effort: effortParam) {
+                acpHost.setPermissionMode(selectedPermission, for: connectedConfig.id)
                 let prevMode = UserDefaults.standard.string(forKey: "aiKeyMode") ?? ""
                 if !prevMode.isEmpty && prevMode != "acp" {
                     UserDefaults.standard.set(prevMode, forKey: "lastNativeKeyMode")
@@ -1512,10 +1495,30 @@ public struct AgentSetupWizardView: View {
                 let targetModel = selectedModel == "Agent default"
                     ? (discovery.models(for: engId).first?.id ?? "")
                     : selectedModel
-                if !targetModel.isEmpty {
-                    appState.aiModel = targetModel
+                appState.aiModel = targetModel
+                if let effRaw = effortParam?.lowercased(), let mappedEffort = AIReasoningEffort(rawValue: effRaw) {
+                    appState.aiReasoningEffort = mappedEffort
                 }
                 appState.saveSettings()
+                Task {
+                    if acpType == .claudeCode {
+                        AIClient.invalidateClaudeSubscriptionCache()
+                    }
+                    await SubscriptionAuthManager.shared.detectLocalCLISessions()
+                    switch acpType {
+                    case .claudeCode:
+                        await SubscriptionAuthManager.shared.fetchLiveModels(for: .claude)
+                    case .codexEngine:
+                        await SubscriptionAuthManager.shared.fetchLiveModels(for: .chatgpt)
+                    case .geminiCLI, .agy:
+                        await SubscriptionAuthManager.shared.fetchLiveModels(for: .gemini)
+                    case .githubCopilot:
+                        await SubscriptionAuthManager.shared.fetchLiveModels(for: .copilot)
+                    default:
+                        break
+                    }
+                    await LocalEcosystemDiscovery.shared.refreshLiveModels(for: engId, force: true)
+                }
                 onConnected()
             } else {
                 connectionError = "Could not find '\(acpType.defaultCommand)' executable. Please run the installation command above."

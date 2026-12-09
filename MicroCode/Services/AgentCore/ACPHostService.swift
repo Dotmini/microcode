@@ -10,6 +10,7 @@
 import Foundation
 import SwiftUI
 import Combine
+import MicroCodeAgentKit
 
 // MARK: - ACP Managed Terminal (ACP v1 `terminal/*` Bidirectional Support)
 
@@ -195,6 +196,8 @@ class ACPAgentSession: ObservableObject, Identifiable {
     private var gatedPromptText: String?
     /// Model the user asked for; applied with `session/set_model` / `set_config_option` on live sessions.
     private var requestedModelId: String?
+    /// Reasoning effort the user asked for; applied via `session/set_config_option` when the agent advertises an effort option.
+    private var requestedEffort: AIReasoningEffort?
     private var lastUnavailableModelReported: String?
     /// Model passed on the command line of a flag-based adapter (`gemini --experimental-acp -m …`).
     private var launchedWithModelArgument: String?
@@ -351,7 +354,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
                 do { try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)) } catch { return }
                 guard let self, self.processGeneration == generation,
                       let pending = self.pendingRequests.removeValue(forKey: id) else { return }
-                self.handleRequestTimeout(method: pending.method, id: id, after: timeout)
+                self.handleRequestTimeout(method: pending.method, id: id, payload: pending.payload, after: timeout)
             }
         }
         pendingRequests[id] = PendingRPC(method: method, payload: payload, timeout: timeoutTask)
@@ -365,6 +368,8 @@ class ACPAgentSession: ObservableObject, Identifiable {
         let requested = Self.normalizedRequestedModel(model)
         if requested != requestedModelId { lastUnavailableModelReported = nil }
         self.requestedModelId = requested
+        // Always sync the latest composer Reasoning Effort so switching providers never leaves stale effort pinned.
+        self.requestedEffort = AppState.shared?.aiReasoningEffort ?? AIReasoningEffort.current
         TelemetryService.shared.recordAIUsage(
             provider: "ACP · \(config.type.displayName)",
             model: model ?? "",
@@ -494,9 +499,11 @@ class ACPAgentSession: ObservableObject, Identifiable {
             var modelArgument: String?
             if resolution.usesAgentBinary {
                 args += safeExtraArgs
-                if let requested = requestedModelId, launchModelFlagApplies(requested), !args.contains("-m"), !args.contains("--model") {
-                    args += ["-m", requested]
-                    modelArgument = requested
+                if let requested = requestedModelId,
+                   let flagModel = launchModelFlagValue(requested),
+                   !args.contains("-m"), !args.contains("--model") {
+                    args += ["-m", flagModel]
+                    modelArgument = flagModel
                 }
             }
             return .success(LaunchPlan(executable: adapterExecutable, arguments: args, usesACP: true, useAGYBridge: false,
@@ -517,20 +524,29 @@ class ACPAgentSession: ObservableObject, Identifiable {
                                    label: "Headless CLI · \(URL(fileURLWithPath: executable).lastPathComponent)", modelArgument: nil))
     }
 
-    /// Flag-based adapters (Gemini CLI, Qwen Code) take the model on their command line.
-    private func launchModelFlagApplies(_ model: String) -> Bool {
+    /// Flag-based adapters (Gemini CLI, Qwen Code) take a sanitized model on their command line.
+    private func launchModelFlagValue(_ model: String?) -> String? {
+        guard let raw = Self.normalizedRequestedModel(model) else { return nil }
         switch config.type {
-        case .geminiCLI: return true
-        case .qwenCode: return model.lowercased().contains("qwen")
-        default: return false
+        case .geminiCLI:
+            return Self.sanitizeGeminiCLIModel(raw)
+        case .qwenCode:
+            let cleaned = raw.lowercased().hasPrefix("qwen/") ? String(raw.dropFirst("qwen/".count)) : raw
+            let lower = cleaned.lowercased()
+            if lower.contains("argon") || lower.contains("5-5") || lower.hasPrefix("claude-") {
+                return nil
+            }
+            return cleaned
+        default:
+            return nil
         }
     }
 
-    /// A flag-based adapter without in-session model control must be relaunched to change model.
+    /// A flag-based adapter without in-session model control must be relaunched to change model (including back to default/auto).
     private func needsRelaunchForModelChange() -> Bool {
         guard modelControl == .none, [.geminiCLI, .qwenCode].contains(config.type) else { return false }
-        guard let requested = requestedModelId, launchModelFlagApplies(requested) else { return false }
-        return requested != launchedWithModelArgument
+        let desired = launchModelFlagValue(requestedModelId)
+        return desired != launchedWithModelArgument
     }
 
     nonisolated static func normalizedRequestedModel(_ raw: String?) -> String? {
@@ -919,11 +935,11 @@ class ACPAgentSession: ObservableObject, Identifiable {
     /// `session/set_model` (or `session/set_config_option` for a model config option); during a turn, or
     /// before a session exists, it is applied before the next prompt / right after `session/new`.
     func selectModel(_ modelId: String) {
-        guard let requested = Self.normalizedRequestedModel(modelId) else { return }
+        let requested = Self.normalizedRequestedModel(modelId)
         if requested != requestedModelId { lastUnavailableModelReported = nil }
         requestedModelId = requested
         if !isStandardACPProtocol { model = requested }
-        guard isStandardACPProtocol, spawned?.isRunning == true, sessionId != nil,
+        guard requested != nil, isStandardACPProtocol, spawned?.isRunning == true, sessionId != nil,
               activePromptRequestId == nil, promptGateRequestId == nil else { return }
         _ = sendModelChangeIfNeeded()
     }
@@ -950,6 +966,153 @@ class ACPAgentSession: ObservableObject, Identifiable {
         writeJsonRpc(ACPStandardJsonRpcParser.buildSessionSetConfigOptionRequest(id: id, sessionId: sid, configId: configId, value: value))
     }
 
+    /// Select a reasoning effort level for this agent. On a live ACP session with an effort/thought_level
+    /// config option, applies immediately via `session/set_config_option` (or right before the next prompt).
+    func selectEffort(_ effort: AIReasoningEffort) {
+        requestedEffort = effort
+        guard isStandardACPProtocol, spawned?.isRunning == true, sessionId != nil,
+              activePromptRequestId == nil, promptGateRequestId == nil else { return }
+        _ = sendEffortChangeIfNeeded()
+    }
+
+    /// Resolves a user-chosen model ID (e.g. `opus`, `claude-opus-4-6`, `claude-opus-5-5-high`) against the
+    /// live model list advertised by the ACP adapter, allowing Claude family/alias matches so Claude Pro/Max
+    /// users are never locked to Sonnet by an alias vs full-ID mismatch.
+    nonisolated static func resolveOfferedModelId(
+        _ wanted: String,
+        in candidates: [(id: String, name: String)],
+        agentType: ACPAgentType
+    ) -> String? {
+        let trimmed = wanted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !candidates.isEmpty else { return nil }
+
+        // 1. Exact case-insensitive ID match
+        if let exact = candidates.first(where: { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return exact.id
+        }
+        // 2. Exact case-insensitive display name match
+        if let byName = candidates.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return byName.id
+        }
+        // 3. Effort-stripped ID match (e.g. `claude-opus-4-6-high` -> `claude-opus-4-6`, `gpt-5.3-codex/high` -> `gpt-5.3-codex`)
+        let slashBase: String = {
+            let parts = trimmed.split(separator: "/")
+            if parts.count == 2, ["low", "medium", "high", "xhigh", "max", "minimal"].contains(parts[1].lowercased()) {
+                return String(parts[0])
+            }
+            return trimmed
+        }()
+        let stripped = AIModelCapabilities.stripEffortSuffix(from: slashBase)
+        if stripped.caseInsensitiveCompare(trimmed) != .orderedSame,
+           let strippedMatch = candidates.first(where: { $0.id.caseInsensitiveCompare(stripped) == .orderedSame }) {
+            return strippedMatch.id
+        }
+        // 3b. Match candidate whose slash-effort or hyphen-effort base equals `stripped` (preferring active Reasoning Effort)
+        let activeEffortSuffixes: [String] = {
+            switch AIReasoningEffort.current {
+            case .low: return ["-low", "/low"]
+            case .medium: return ["-medium", "/medium"]
+            case .high: return ["-high", "/high"]
+            case .max: return ["-xhigh", "/xhigh", "-max", "/max", "-high", "/high"]
+            }
+        }()
+        let tieredMatches = candidates.filter { cand in
+            let cid = cand.id
+            let cSlashBase: String = {
+                let p = cid.split(separator: "/")
+                if p.count == 2, ["low", "medium", "high", "xhigh", "max", "minimal"].contains(p[1].lowercased()) {
+                    return String(p[0])
+                }
+                return cid
+            }()
+            return AIModelCapabilities.stripEffortSuffix(from: cSlashBase).caseInsensitiveCompare(stripped) == .orderedSame
+        }
+        if !tieredMatches.isEmpty {
+            for suf in activeEffortSuffixes {
+                if let effHit = tieredMatches.first(where: { $0.id.lowercased().hasSuffix(suf) }) {
+                    return effHit.id
+                }
+            }
+            return tieredMatches.first?.id
+        }
+        // 3c. Provider-prefix & dot/hyphen minor-version normalization (`openai/gpt-5` <-> `gpt-5`, `models/gemini-2.5-pro` <-> `gemini-2.5-pro`, `4.5` <-> `4-5`)
+        func bareModelKey(_ s: String) -> String {
+            let tail = s.split(separator: "/").last.map(String.init) ?? s
+            return AIModelCapabilities.stripEffortSuffix(from: tail)
+                .lowercased()
+                .replacingOccurrences(of: ".", with: "-")
+        }
+        let wantedBare = bareModelKey(stripped)
+        if !wantedBare.isEmpty,
+           let normalizedMatch = candidates.first(where: { bareModelKey($0.id) == wantedBare }) {
+            return normalizedMatch.id
+        }
+        // 4. Claude family / alias matching (`opus` <-> `claude-opus-*`, `sonnet` <-> `claude-sonnet-*`, `haiku` <-> `claude-haiku-*`)
+        if agentType == .claudeCode || stripped.lowercased().contains("claude"),
+           let family = AIModelCapabilities.claudeFamilyAlias(for: stripped) {
+            if let exactAlias = candidates.first(where: { $0.id.caseInsensitiveCompare(family) == .orderedSame }) {
+                return exactAlias.id
+            }
+            let familyMatches = candidates.filter {
+                $0.id.lowercased().contains(family) || $0.name.lowercased().contains(family)
+            }
+            if let best = familyMatches.max(by: { a, b in
+                AIModelCatalog.claudeModelSortScore(a.id) < AIModelCatalog.claudeModelSortScore(b.id)
+            }) {
+                return best.id
+            }
+        }
+        return nil
+    }
+
+    /// Resolves `AIReasoningEffort` to the closest matching choice in an ACP effort/thought_level config option.
+    nonisolated static func resolveOfferedEffortValue(
+        _ effort: AIReasoningEffort,
+        in choices: [ACPConfigOptionChoice]
+    ) -> String? {
+        guard !choices.isEmpty else { return nil }
+        let preferences: [String]
+        switch effort {
+        case .low: preferences = ["low", "minimal", "fast"]
+        case .medium: preferences = ["medium", "med", "default", "normal", "balanced"]
+        case .high: preferences = ["high", "deep"]
+        case .max: preferences = ["max", "xhigh", "extra_high", "extra-high", "extra", "ultra", "high"]
+        }
+        for token in preferences {
+            if let exact = choices.first(where: {
+                $0.value.caseInsensitiveCompare(token) == .orderedSame
+                || $0.name.caseInsensitiveCompare(token) == .orderedSame
+            }) {
+                return exact.value
+            }
+        }
+        for token in preferences {
+            if let partial = choices.first(where: {
+                $0.value.lowercased().contains(token) || $0.name.lowercased().contains(token)
+            }) {
+                return partial.value
+            }
+        }
+        return nil
+    }
+
+    /// Sends `session/set_config_option` for the agent's advertised effort/thought_level option when needed.
+    private func sendEffortChangeIfNeeded() -> Int? {
+        guard let sid = sessionId, let wanted = requestedEffort else { return nil }
+        guard let option = ACPSessionSetup.effortOption(in: configOptions) else { return nil }
+        // Skip Haiku models where Claude rejects effort configuration
+        if let activeModel = (requestedModelId ?? currentModelId ?? model)?.lowercased(),
+           activeModel.contains("haiku") {
+            return nil
+        }
+        guard let targetValue = Self.resolveOfferedEffortValue(wanted, in: option.options) else { return nil }
+        if option.currentValue?.caseInsensitiveCompare(targetValue) == .orderedSame { return nil }
+        let id = nextRequestId()
+        track(id, method: "session/set_config_option", payload: "\(option.id)\u{1F}\(targetValue)", timeout: 15)
+        writeJsonRpc(ACPStandardJsonRpcParser.buildSessionSetConfigOptionRequest(id: id, sessionId: sid, configId: option.id, value: targetValue))
+        return id
+    }
+
     /// Sends the request that switches the live session to `requestedModelId`; returns its id, or nil when
     /// nothing has to change (already current, agent has no model control, or the model is not offered).
     private func sendModelChangeIfNeeded() -> Int? {
@@ -959,24 +1122,26 @@ class ACPAgentSession: ObservableObject, Identifiable {
             return nil
         case .configOption(let configId):
             guard let option = configOptions.first(where: { $0.id == configId }) else { return nil }
-            if option.currentValue?.caseInsensitiveCompare(wanted) == .orderedSame { return nil }
-            guard let choice = option.options.first(where: { $0.value.caseInsensitiveCompare(wanted) == .orderedSame }) else {
+            let candidates = option.options.map { (id: $0.value, name: $0.name) }
+            guard let resolvedValue = Self.resolveOfferedModelId(wanted, in: candidates, agentType: config.type) else {
                 reportUnavailableModel(wanted)
                 return nil
             }
+            if option.currentValue?.caseInsensitiveCompare(resolvedValue) == .orderedSame { return nil }
             let id = nextRequestId()
-            track(id, method: "session/set_config_option", payload: "\(configId)\u{1F}\(choice.value)", timeout: 15)
-            writeJsonRpc(ACPStandardJsonRpcParser.buildSessionSetConfigOptionRequest(id: id, sessionId: sid, configId: configId, value: choice.value))
+            track(id, method: "session/set_config_option", payload: "\(configId)\u{1F}\(resolvedValue)", timeout: 15)
+            writeJsonRpc(ACPStandardJsonRpcParser.buildSessionSetConfigOptionRequest(id: id, sessionId: sid, configId: configId, value: resolvedValue))
             return id
         case .setModel:
-            if let current = currentModelId, current.caseInsensitiveCompare(wanted) == .orderedSame { return nil }
-            guard let match = availableModels.first(where: { $0.id.caseInsensitiveCompare(wanted) == .orderedSame }) else {
+            let candidates = availableModels.map { (id: $0.id, name: $0.name) }
+            guard let resolvedId = Self.resolveOfferedModelId(wanted, in: candidates, agentType: config.type) else {
                 reportUnavailableModel(wanted)
                 return nil
             }
+            if let current = currentModelId, current.caseInsensitiveCompare(resolvedId) == .orderedSame { return nil }
             let id = nextRequestId()
-            track(id, method: "session/set_model", payload: match.id, timeout: 15)
-            writeJsonRpc(ACPStandardJsonRpcParser.buildSessionSetModelRequest(id: id, sessionId: sid, modelId: match.id))
+            track(id, method: "session/set_model", payload: resolvedId, timeout: 15)
+            writeJsonRpc(ACPStandardJsonRpcParser.buildSessionSetModelRequest(id: id, sessionId: sid, modelId: resolvedId))
             return id
         }
     }
@@ -993,7 +1158,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
         ACPHostService.shared.sessionModelStateDidChange(self)
     }
 
-    /// Sends a prompt on the live session, first switching model when the user picked a different one.
+    /// Sends a prompt on the live session, first switching model and/or reasoning effort when needed.
     private func dispatchPrompt(_ text: String) {
         guard let sid = sessionId else {
             pendingAcpPromptText = text
@@ -1001,6 +1166,11 @@ class ACPAgentSession: ObservableObject, Identifiable {
         }
         if let gateId = sendModelChangeIfNeeded() {
             promptGateRequestId = gateId
+            gatedPromptText = text
+            return
+        }
+        if let effortGateId = sendEffortChangeIfNeeded() {
+            promptGateRequestId = effortGateId
             gatedPromptText = text
             return
         }
@@ -1018,9 +1188,9 @@ class ACPAgentSession: ObservableObject, Identifiable {
     private func releasePromptGate(_ id: Int) {
         guard promptGateRequestId == id else { return }
         promptGateRequestId = nil
-        if let text = gatedPromptText, let sid = sessionId {
+        if let text = gatedPromptText, sessionId != nil {
             gatedPromptText = nil
-            sendPromptNow(text, sessionId: sid)
+            dispatchPrompt(text)
         }
     }
 
@@ -1085,6 +1255,11 @@ class ACPAgentSession: ObservableObject, Identifiable {
             models: availableModels.map { AIModelDefinition(id: $0.id, name: $0.name, provider: engineId, badge: "ACP LIVE") },
             currentModelId: currentModelId
         )
+        if engineId == "claude_code" {
+            SubscriptionAuthManager.shared.syncClaudeCodeModelsFromACP(
+                availableModels.map { (id: $0.id, name: $0.name) }
+            )
+        }
         ACPHostService.shared.sessionModelStateDidChange(self)
     }
 
@@ -1196,19 +1371,27 @@ class ACPAgentSession: ObservableObject, Identifiable {
         let fm = FileManager.default
         let homePath = fm.homeDirectoryForCurrentUser.path
         let effectiveType: ACPAgentType = activeTurnUsesAGYBridge ? .agy : config.type
-        let hasClaudeOAuth = fm.fileExists(atPath: "\(homePath)/.claude/.credentials.json")
-            || fm.fileExists(atPath: "\(homePath)/.claude.json")
+        // Resolve BYOK keys via `AIModelCatalog.resolveKey` so Keychain & companion-suite keys are honored too.
+        let geminiKey = AIModelCatalog.resolveKey("gemini")
+        let openaiKey = AIModelCatalog.resolveKey("openai")
+        let anthropicKey = AIModelCatalog.resolveKey("anthropic")
+        let deepseekKey = AIModelCatalog.resolveKey("deepseek")
+        let qwenKey = AIModelCatalog.resolveKey("qwen")
+
+        // Check genuine OAuth credentials (NEVER bare `~/.claude.json` or `~/.gemini/antigravity` directory existence,
+        // which would falsely block BYOK API keys for Claude Code or Gemini CLI `IneligibleTierError` recovery!).
+        let hasClaudeOAuth = AIClient.hasLocalClaudeCodeOAuth()
         let hasCodexOAuth = fm.fileExists(atPath: "\(homePath)/.codex/auth.json")
-        let hasGeminiOAuth = fm.fileExists(atPath: "\(homePath)/.gemini/oauth_creds.json")
-            || fm.fileExists(atPath: "\(homePath)/.gemini/google_accounts.json")
-        let hasAGYOAuth = fm.fileExists(atPath: "\(homePath)/.gemini/antigravity")
+        let hasGeminiOAuthFile = fm.fileExists(atPath: "\(homePath)/.gemini/oauth_creds.json")
+        let hasAGYOAuth = fm.fileExists(atPath: "\(homePath)/.gemini/jetski-standalone-oauth-token")
+            || SubscriptionAuthManager.shared.token(for: .gemini) == "agy_cli_bridge:active"
 
         // Never leak MicroCode BYOK API keys into OAuth-authenticated CLIs (which would unexpectedly bill
-        // API credits or override the user's OAuth subscription). Strip conflicting inherited API key env vars
-        // when local OAuth credentials exist, unless explicitly overridden in `config.environment`.
+        // API credits or override the user's OAuth subscription), EXCEPT when the user explicitly configured a
+        // BYOK Gemini key (`gemini_api_key`) to recover from `IneligibleTierError` on personal OAuth.
         let claudeUsesOAuth = (effectiveType == .claudeCode && hasClaudeOAuth && config.environment["ANTHROPIC_API_KEY"] == nil)
         let codexUsesOAuth = (effectiveType == .codexEngine && hasCodexOAuth && config.environment["OPENAI_API_KEY"] == nil)
-        let geminiUsesOAuth = (effectiveType == .geminiCLI && hasGeminiOAuth
+        let geminiUsesOAuth = (effectiveType == .geminiCLI && hasGeminiOAuthFile && geminiKey.isEmpty
             && config.environment["GEMINI_API_KEY"] == nil && config.environment["GOOGLE_API_KEY"] == nil)
         let agyUsesOAuth = (effectiveType == .agy && hasAGYOAuth
             && config.environment["GEMINI_API_KEY"] == nil && config.environment["GOOGLE_API_KEY"] == nil)
@@ -1230,11 +1413,6 @@ class ACPAgentSession: ObservableObject, Identifiable {
         }
 
         // Forward configured BYOK API keys from MicroCode settings ONLY when the target CLI does not rely on local OAuth
-        let geminiKey = UserDefaults.standard.string(forKey: "gemini_api_key") ?? ""
-        let openaiKey = UserDefaults.standard.string(forKey: "openai_api_key") ?? ""
-        let anthropicKey = UserDefaults.standard.string(forKey: "anthropic_api_key") ?? ""
-        let deepseekKey = UserDefaults.standard.string(forKey: "deepseek_api_key") ?? ""
-
         if !geminiKey.isEmpty && !geminiUsesOAuth && !agyUsesOAuth {
             if env["GEMINI_API_KEY"] == nil { env["GEMINI_API_KEY"] = geminiKey }
             if env["GOOGLE_API_KEY"] == nil { env["GOOGLE_API_KEY"] = geminiKey }
@@ -1250,6 +1428,10 @@ class ACPAgentSession: ObservableObject, Identifiable {
         }
         if !deepseekKey.isEmpty && !claudeUsesOAuth && !codexUsesOAuth && !geminiUsesOAuth && !agyUsesOAuth && env["DEEPSEEK_API_KEY"] == nil {
             env["DEEPSEEK_API_KEY"] = deepseekKey
+        }
+        if !qwenKey.isEmpty && effectiveType == .qwenCode {
+            if env["DASHSCOPE_API_KEY"] == nil { env["DASHSCOPE_API_KEY"] = qwenKey }
+            if env["QWEN_API_KEY"] == nil { env["QWEN_API_KEY"] = qwenKey }
         }
         
         env["MICROCODE_WORKSPACE"] = workspacePath
@@ -1277,6 +1459,17 @@ class ACPAgentSession: ObservableObject, Identifiable {
         // If continuing an ongoing AGY session within MicroCode, inject our dedicated conversation ID
         if effectiveType == .agy, let sid = self.sessionId {
             env["ANTIGRAVITY_CONVERSATION_ID"] = sid
+        }
+
+        // Propagate live MicroCode Reasoning Effort to Claude Code CLI / claude-code-acp via CLAUDE_CODE_EFFORT_LEVEL
+        if effectiveType == .claudeCode, config.environment["CLAUDE_CODE_EFFORT_LEVEL"] == nil {
+            let activeModelStr = (requestedModelId ?? currentModelId ?? model ?? "").lowercased()
+            if !activeModelStr.contains("haiku") {
+                let effectiveEffort = (requestedEffort ?? AIReasoningEffort.current).claudeCLIEffort
+                if !effectiveEffort.isEmpty {
+                    env["CLAUDE_CODE_EFFORT_LEVEL"] = effectiveEffort
+                }
+            }
         }
         
         for (key, value) in config.environment {
@@ -1319,11 +1512,13 @@ class ACPAgentSession: ObservableObject, Identifiable {
         case .codexEngine:
             // `codex exec ... -` (and `codex exec resume ... <id> -`) reads prompt from stdin for large prompts,
             // while keeping argv for small prompts for compatibility with short-command callers and fixtures.
+            let codexEffort = (requestedEffort ?? AIReasoningEffort.current).openAIReasoningEffort(for: self.model ?? "codex")
             let args = CodexProcessArguments.build(
                 task: task, model: self.model, sessionID: sessionId,
                 permissionMode: allowsBypass ? .fullAuto : config.permissionMode,
                 extra: safeExtraArgs,
                 workspacePath: workspacePath,
+                reasoningEffort: codexEffort,
                 readFromStdin: isLargePrompt
             )
             return HeadlessInvocation(arguments: args, stdinPayload: isLargePrompt ? task : nil)
@@ -1338,14 +1533,14 @@ class ACPAgentSession: ObservableObject, Identifiable {
             return HeadlessInvocation(arguments: args, stdinPayload: task)
         case .qwenCode:
             var args = ["-p", "", "--output-format", "stream-json"] + (allowsBypass ? ["--yolo"] : [])
-            if let model = self.model, !model.isEmpty, model.lowercased().contains("qwen") {
-                args += ["-m", model]
+            if let qwenModel = launchModelFlagValue(self.model) {
+                args += ["-m", qwenModel]
             }
             args += safeExtraArgs
             return HeadlessInvocation(arguments: args, stdinPayload: task)
         case .cursorAgent:
             var args = ["-p", task, "--output-format", "stream-json"] + (allowsBypass ? ["--force"] : [])
-            if let model = self.model, !model.isEmpty,
+            if let model = Self.normalizedRequestedModel(self.model),
                !model.contains("/"), !model.lowercased().contains("argon"), !model.lowercased().contains("5-5") {
                 args += ["--model", model]
             }
@@ -1360,23 +1555,35 @@ class ACPAgentSession: ObservableObject, Identifiable {
             if allowsBypass {
                 args.append("--allow-all-tools")
             }
-            if let model = self.model, !model.isEmpty,
-               !model.contains("/"), !model.lowercased().contains("argon"), !model.lowercased().contains("5-5") {
-                args += ["--model", model]
+            if let rawModel = Self.normalizedRequestedModel(self.model) {
+                let tail = rawModel.split(separator: "/").last.map(String.init) ?? rawModel
+                let lowerTail = tail.lowercased()
+                if !lowerTail.contains("argon") && lowerTail != "copilot" {
+                    let copilotModel = lowerTail.hasPrefix("claude-")
+                        ? tail.replacingOccurrences(of: "-4-6", with: "-4.6")
+                              .replacingOccurrences(of: "-4-5", with: "-4.5")
+                              .replacingOccurrences(of: "-5-5", with: "-5.5")
+                        : tail
+                    args += ["--model", copilotModel]
+                }
             }
             args += safeExtraArgs
             return HeadlessInvocation(arguments: args, stdinPayload: nil)
         case .goose:
             return HeadlessInvocation(arguments: ["acp"] + safeExtraArgs, stdinPayload: nil)
         case .cline:
-            var args = [task]
+            var args: [String] = []
             if allowsBypass {
                 args.append("--auto-approve")
             }
+            if let model = Self.normalizedRequestedModel(self.model) {
+                args += ["--model", model]
+            }
             args += safeExtraArgs
+            args.append(task)
             return HeadlessInvocation(arguments: args, stdinPayload: nil)
         case .aider:
-            return HeadlessInvocation(arguments: buildAiderArgs(task: task, extraArgs: safeExtraArgs), stdinPayload: nil)
+            return HeadlessInvocation(arguments: buildAiderArgs(task: task, model: self.model, extraArgs: safeExtraArgs), stdinPayload: nil)
         case .custom:
             return HeadlessInvocation(arguments: safeExtraArgs + [task], stdinPayload: nil)
         case .zedEngine:
@@ -1407,14 +1614,18 @@ class ACPAgentSession: ObservableObject, Identifiable {
             args += ["--mcp-config", bridgePath]
         }
         
-        // The user's chosen model id is passed through unchanged (Claude Code accepts full model names and
-        // its own aliases); only "auto" / "default" mean "let the CLI decide" and omit the flag.
+        // The user's chosen model id is passed through (stripping `anthropic/` prefix and AGY effort-tier suffix);
+        // only "auto" / "default" mean "let the CLI decide" and omit the flag.
         var resolvedModelAlias: String? = nil
         if let rawModel = model?.trimmingCharacters(in: .whitespacesAndNewlines), !rawModel.isEmpty {
-            let lower = rawModel.lowercased()
-            if lower != "auto" && lower != "default" {
-                resolvedModelAlias = rawModel
-                args += ["--model", rawModel]
+            let withoutPrefix = rawModel.lowercased().hasPrefix("anthropic/")
+                ? String(rawModel.dropFirst("anthropic/".count))
+                : rawModel
+            let cleanModel = AIModelCapabilities.stripEffortSuffix(from: withoutPrefix)
+            let lower = cleanModel.lowercased()
+            if lower != "auto" && lower != "default" && lower != "agent default" {
+                resolvedModelAlias = cleanModel
+                args += ["--model", cleanModel]
             }
         }
         
@@ -1431,11 +1642,13 @@ class ACPAgentSession: ObservableObject, Identifiable {
             args += ["--resume", sid]
         }
         
-        // Haiku models do not support `--effort` in Claude Code CLI
-        if let m = resolvedModelAlias?.lowercased(), m.contains("haiku") {
-            args += ACPAgentConfig.stripEffortArguments(config.arguments)
-        } else {
-            args += config.arguments
+        // Haiku models do not support `--effort` in Claude Code CLI; for all other models, always pass
+        // MicroCode's live Reasoning Effort (`Low | Medium | High | Max`), stripping any stale baked `--effort`.
+        let nonEffortConfigArgs = ACPAgentConfig.stripEffortArguments(config.arguments)
+        args += nonEffortConfigArgs
+        if !(resolvedModelAlias?.lowercased().contains("haiku") ?? false) {
+            let effectiveEffort = (requestedEffort ?? AIReasoningEffort.current).claudeCLIEffort
+            args += ["--effort", effectiveEffort]
         }
         
         return args
@@ -1487,7 +1700,11 @@ class ACPAgentSession: ObservableObject, Identifiable {
 
     /// Resolves any requested model ID (including retired or effort-suffixed slugs like `gemini-4-argon-medium`)
     /// to a guaranteed-valid live model ID from `agy models`. Never returns an unrecognized slug when `liveModels` is non-empty.
-    nonisolated static func resolveLiveAGYModel(_ rawModel: String?, liveModels: [String]) -> String? {
+    nonisolated static func resolveLiveAGYModel(
+        _ rawModel: String?,
+        liveModels: [String],
+        preferredEffort: AIReasoningEffort? = nil
+    ) -> String? {
         guard !liveModels.isEmpty else { return nil }
         let nonOrchestrator = liveModels.filter { !$0.lowercased().contains("orchestrator") }
         let primaryPool = nonOrchestrator.isEmpty ? liveModels : nonOrchestrator
@@ -1498,25 +1715,50 @@ class ACPAgentSession: ObservableObject, Identifiable {
             return primaryPool.first
         }
 
-        // 1. Exact case-insensitive match against the live list
-        if let exact = liveModels.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
+        // 1. Exact case-insensitive match against the live list (when caller didn't ask to override effort on a base slug)
+        if preferredEffort == nil,
+           let exact = liveModels.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
             return exact
         }
 
         let lower = raw.lowercased()
-        let requestedEffort: String? = {
+        let explicitEffortSuffix: String? = {
             if lower.hasSuffix("-xhigh") || lower.hasSuffix("-extra") { return "-xhigh" }
             if lower.hasSuffix("-high") { return "-high" }
             if lower.hasSuffix("-medium") { return "-medium" }
             if lower.hasSuffix("-low") { return "-low" }
             return nil
         }()
+        if explicitEffortSuffix != nil,
+           let exact = liveModels.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
+            return exact
+        }
+        let effortSuffixPreferences: [String] = {
+            if let explicit = explicitEffortSuffix { return [explicit] }
+            guard let eff = preferredEffort else { return [] }
+            switch eff {
+            case .low: return ["-low"]
+            case .medium: return ["-medium"]
+            case .high: return ["-high"]
+            case .max: return ["-xhigh", "-high"]
+            }
+        }()
+
+        if explicitEffortSuffix == nil && preferredEffort == nil,
+           let exact = liveModels.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
+            return exact
+        }
 
         func pick(in pool: [String], containing token: String) -> String? {
             let matches = pool.filter { $0.lowercased().contains(token) }
             guard !matches.isEmpty else { return nil }
-            if let eff = requestedEffort, let effMatch = matches.first(where: { $0.lowercased().hasSuffix(eff) }) {
-                return effMatch
+            for eff in effortSuffixPreferences {
+                if let effMatch = matches.first(where: { $0.lowercased().hasSuffix(eff) }) {
+                    return effMatch
+                }
+            }
+            if let exact = matches.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
+                return exact
             }
             if let med = matches.first(where: { $0.lowercased().hasSuffix("-medium") }) {
                 return med
@@ -1547,9 +1789,34 @@ class ACPAgentSession: ObservableObject, Identifiable {
             if let m = pick(in: primaryPool, containing: "gemini") { return m }
         }
 
+        // 4b. Preserve arbitrary non-hardcoded live AGY model families (e.g. `gpt-oss-120b-*`) on effort switches
+        let strippedBase = AIModelCapabilities.stripEffortSuffix(from: raw).lowercased()
+        if !strippedBase.isEmpty {
+            let sameFamily = primaryPool.filter {
+                AIModelCapabilities.stripEffortSuffix(from: $0).lowercased() == strippedBase
+            }
+            if !sameFamily.isEmpty {
+                for eff in effortSuffixPreferences {
+                    if let effMatch = sameFamily.first(where: { $0.lowercased().hasSuffix(eff) }) {
+                        return effMatch
+                    }
+                }
+                if let exact = sameFamily.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
+                    return exact
+                }
+                if let first = sameFamily.first { return first }
+            }
+        }
+
+        if let exact = liveModels.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
+            return exact
+        }
+
         // 5. Effort-matched fallback in primary live pool
-        if let eff = requestedEffort, let effMatch = primaryPool.first(where: { $0.lowercased().hasSuffix(eff) }) {
-            return effMatch
+        for eff in effortSuffixPreferences {
+            if let effMatch = primaryPool.first(where: { $0.lowercased().hasSuffix(eff) }) {
+                return effMatch
+            }
         }
         return primaryPool.first
     }
@@ -1558,7 +1825,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
     /// never fails with `not recognized as a known model` or `plan model not specified`.
     nonisolated static func normalizeAGYModel(_ rawModel: String?) -> String {
         let live = ACPLiveModelRegistry.ids(for: "agy")
-        if let resolved = resolveLiveAGYModel(rawModel, liveModels: live) {
+        if let resolved = resolveLiveAGYModel(rawModel, liveModels: live, preferredEffort: AIReasoningEffort.current) {
             return resolved
         }
         guard let raw = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1569,14 +1836,24 @@ class ACPAgentSession: ObservableObject, Identifiable {
         return raw
     }
     
-    /// Model id for `gemini -m`. Gemini CLI accepts any model id and its own aliases, so the chosen id is
-    /// passed through; only empty / "auto" / "default" mean "let the CLI decide" (nil = omit `-m`).
+    /// Model id for `gemini -m`. Strips `google/` or `models/` prefixes and rejects foreign provider slugs
+    /// (such as `claude-*`, `gpt-*`, `deepseek-*`) so they never fail Gemini CLI.
     nonisolated static func sanitizeGeminiCLIModel(_ rawModel: String?) -> String? {
-        guard let raw = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        guard var raw = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
+        if raw.lowercased().hasPrefix("google/") {
+            raw = String(raw.dropFirst("google/".count))
+        } else if raw.lowercased().hasPrefix("models/") {
+            raw = String(raw.dropFirst("models/".count))
+        }
         let lower = raw.lowercased()
-        if lower == "auto" || lower == "default" || lower == "agent default" {
+        if lower.isEmpty || lower == "auto" || lower == "default" || lower == "agent default" {
+            return nil
+        }
+        let foreignPrefixes = ["claude", "gpt-", "o1", "o3", "o4", "deepseek", "qwen", "glm", "mistral", "llama", "omni", "codex"]
+        if lower.contains("/") || lower.contains("argon") || lower.contains("5-5")
+            || foreignPrefixes.contains(where: { lower.hasPrefix($0) }) {
             return nil
         }
         return raw
@@ -1712,9 +1989,11 @@ class ACPAgentSession: ObservableObject, Identifiable {
             || modelLower.hasPrefix("claude-")
             || modelLower.hasPrefix("gpt-oss-")
         
-        // Only bridge pre-flight when personal OAuth (deprecated in `@google/gemini-cli`), unconfigured auth, or AGY-exclusive model is active
-        if selectedAuthType == "oauth-personal" || selectedAuthType.isEmpty || isAGYExclusiveModel {
-            return ACPHostService.resolveExecutablePath("agy")
+        // Only pre-flight bridge to `agy` when an AGY-exclusive model is explicitly requested;
+        // for standard Gemini models let `gemini --acp` / headless `gemini` run natively (runtime `IneligibleTierError`
+        // fallback remains active if personal OAuth is actually rejected).
+        if isAGYExclusiveModel {
+            return ACPHostService.resolveAgentBinary(for: .agy)
         }
         return nil
     }
@@ -1761,32 +2040,42 @@ class ACPAgentSession: ObservableObject, Identifiable {
         return validDiscovered.first ?? fallbackOpenCodeFreeModel
     }
     
-    /// Build OpenCode CLI arguments
+    /// Build OpenCode CLI arguments (`opencode run --format json -m <provider/model> [--variant <effort>] [--thinking]`)
     private func buildOpenCodeArgs(task: String?, model: String? = nil, extraArgs: [String]? = nil) -> [String] {
         var args = [
             "run",
             "--format", "json"
         ]
         
-        let resolvedModel = Self.resolveOpenCodeModel(model)
+        let discovered = ACPLiveModelRegistry.ids(for: "opencode")
+        let isAuthed = LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == "opencode" })?.isAuthenticated ?? true
+        let resolvedModel = Self.resolveOpenCodeModel(model, discoveredModels: discovered, isAuthenticated: isAuthed)
         args += ["-m", resolvedModel]
+        
+        let activeEffort = requestedEffort ?? AIReasoningEffort.current
+        let userExtra = extraArgs ?? ACPAgentConfig.stripEffortArguments(config.arguments)
+        if !userExtra.contains("--variant") {
+            args += ["--variant", activeEffort.rawValue]
+        }
+        if activeEffort != .low && !userExtra.contains("--thinking") {
+            args.append("--thinking")
+        }
         
         // If continuing an established MicroCode ACP session, resume it:
         if let sid = sessionId, !sid.isEmpty, sid != "opencode", sid != "completed", sid != "unknown" {
             args += ["-s", sid]
         }
         
-        let userExtra = extraArgs ?? ACPAgentConfig.stripEffortArguments(config.arguments)
+        args += userExtra.filter { $0 != "--auto" }
         if let task {
             args += [task]
         }
-        args += userExtra.filter { $0 != "--auto" }
         
         return args
     }
     
     /// Build Aider CLI arguments
-    private func buildAiderArgs(task: String, extraArgs: [String]? = nil) -> [String] {
+    private func buildAiderArgs(task: String, model: String? = nil, extraArgs: [String]? = nil) -> [String] {
         var args = [
             "--no-auto-commits",
             "--no-git"
@@ -1794,10 +2083,15 @@ class ACPAgentSession: ObservableObject, Identifiable {
         if effectiveAllowsFullAuto {
             args.append("--yes")
         }
-        args += ["--message", task]
-        
-        // Extra user-defined arguments
+        if let validModel = Self.normalizedRequestedModel(model) {
+            args += ["--model", validModel]
+            if AIModelCapabilities.isOpenAIReasoningModel(validModel) || validModel.lowercased().contains("claude") {
+                let eff = (requestedEffort ?? AIReasoningEffort.current).openAIReasoningEffort
+                args += ["--reasoning-effort", eff]
+            }
+        }
         args += (extraArgs ?? ACPAgentConfig.stripEffortArguments(config.arguments))
+        args += ["--message", task]
         
         return args
     }
@@ -1874,6 +2168,8 @@ class ACPAgentSession: ObservableObject, Identifiable {
                         if case .text(let t) = ev, !t.isEmpty { didReceiveClaudeStreamDelta = true }
                         if case .thinking(let th) = ev, !th.isEmpty { didReceiveClaudeStreamDelta = true }
                     }
+                } else if frameType == "assistant" || frameType == "user" {
+                    didReceiveClaudeStreamDelta = false
                 }
             } else if let ev = GeminiCLIStreamParser.parse(json) ?? AGYStreamParser.parse(json) ?? OpenCodeStreamParser.parse(json) {
                 parsedEvents = [ev]
@@ -2033,7 +2329,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
             if let errorMessage {
                 processEvent(.systemInfo(ACPSystemInfo(message: "\(config.name) could not switch model: \(errorMessage)", subtype: "rpc_error")))
                 requestedModelId = nil
-                ACPHostService.shared.sessionModelStateDidChange(self)
+                ACPHostService.shared.sessionModelStateDidChange(self, forceSyncToCurrent: true)
             } else if let modelId = payload {
                 currentModelId = modelId
                 model = modelId
@@ -2046,7 +2342,10 @@ class ACPAgentSession: ObservableObject, Identifiable {
                 processEvent(.systemInfo(ACPSystemInfo(message: "\(config.name) could not change a session option: \(errorMessage)", subtype: "rpc_error")))
                 if case .configOption(let configId) = modelControl, payload?.hasPrefix(configId + "\u{1F}") == true {
                     requestedModelId = nil
-                    ACPHostService.shared.sessionModelStateDidChange(self)
+                    ACPHostService.shared.sessionModelStateDidChange(self, forceSyncToCurrent: true)
+                }
+                if let effortOpt = ACPSessionSetup.effortOption(in: configOptions), payload?.hasPrefix(effortOpt.id + "\u{1F}") == true {
+                    requestedEffort = nil
                 }
             } else if result["configOptions"] != nil {
                 applyConfigOptions(ACPSessionSetup.parseConfigOptions(result["configOptions"]))
@@ -2079,12 +2378,26 @@ class ACPAgentSession: ObservableObject, Identifiable {
         }
     }
 
-    private func handleRequestTimeout(method: String, id: Int, after seconds: TimeInterval) {
+    private func handleRequestTimeout(method: String, id: Int, payload: String?, after seconds: TimeInterval) {
         switch method {
         case "initialize", "session/new", "session/resume", "session/load", "authenticate":
             let hint = transportLabel.map { " (\($0))" } ?? ""
             failHandshake("\(config.name)\(hint) did not answer `\(method)` within \(Int(seconds)) s. Check that the agent is installed, signed in, and starts in a terminal; then try again.")
-        case "session/set_model", "session/set_config_option", "session/set_mode":
+        case "session/set_model":
+            // Clear pending model request BEFORE releasing prompt gate so `dispatchPrompt` never loops infinitely on timeout.
+            requestedModelId = nil
+            processEvent(.systemInfo(ACPSystemInfo(message: "\(config.name) did not confirm `\(method)` within \(Int(seconds)) s.", subtype: "rpc_timeout")))
+            releasePromptGate(id)
+        case "session/set_config_option":
+            if case .configOption(let configId) = modelControl, payload?.hasPrefix(configId + "\u{1F}") == true {
+                requestedModelId = nil
+            }
+            if let effortOpt = ACPSessionSetup.effortOption(in: configOptions), payload?.hasPrefix(effortOpt.id + "\u{1F}") == true {
+                requestedEffort = nil
+            }
+            processEvent(.systemInfo(ACPSystemInfo(message: "\(config.name) did not confirm `\(method)` within \(Int(seconds)) s.", subtype: "rpc_timeout")))
+            releasePromptGate(id)
+        case "session/set_mode":
             processEvent(.systemInfo(ACPSystemInfo(message: "\(config.name) did not confirm `\(method)` within \(Int(seconds)) s.", subtype: "rpc_timeout")))
             releasePromptGate(id)
         default:
@@ -2115,6 +2428,9 @@ class ACPAgentSession: ObservableObject, Identifiable {
 
     private func sessionDidBecomeReady(_ sid: String) {
         self.sessionId = sid
+        if requestedEffort == nil {
+            requestedEffort = AIReasoningEffort.current
+        }
         processEvent(.sessionInit(ACPSessionInit(sessionId: sid, model: currentModelId, tools: [], capabilities: ["acp-v1"])))
         if let prompt = pendingAcpPromptText {
             pendingAcpPromptText = nil
@@ -2122,6 +2438,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
         } else {
             // A user selection made before the session existed is applied now.
             _ = sendModelChangeIfNeeded()
+            _ = sendEffortChangeIfNeeded()
             state = .ready
         }
     }
@@ -2483,6 +2800,7 @@ class ACPHostService: ObservableObject {
     
     private let configKey = "ACPAgentConfigs"
     private var modelSelectionCancellable: AnyCancellable?
+    private var effortSelectionCancellable: AnyCancellable?
     private var adapterRefreshTask: Task<Void, Never>?
     private var loginPathDiscoveryTask: Task<Void, Never>?
     
@@ -2542,17 +2860,30 @@ class ACPHostService: ObservableObject {
 
     // MARK: - Model selection → live ACP session
 
-    /// Mirrors model picker selections (`AppState.aiModel`) onto the active agent's live ACP session.
+    /// Mirrors model picker (`AppState.aiModel`) and reasoning effort (`AppState.aiReasoningEffort`) selections
+    /// onto the active agent's live ACP session.
     private func bindModelSelectionIfNeeded() {
-        guard modelSelectionCancellable == nil, let appState = AppState.shared else { return }
-        modelSelectionCancellable = appState.$aiModel
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] modelId in
-                Task { @MainActor in
-                    self?.applyModelSelection(modelId)
+        guard let appState = AppState.shared else { return }
+        if modelSelectionCancellable == nil {
+            modelSelectionCancellable = appState.$aiModel
+                .removeDuplicates()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] modelId in
+                    Task { @MainActor in
+                        self?.applyModelSelection(modelId)
+                    }
                 }
-            }
+        }
+        if effortSelectionCancellable == nil {
+            effortSelectionCancellable = appState.$aiReasoningEffort
+                .removeDuplicates()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] effort in
+                    Task { @MainActor in
+                        self?.applyEffortSelection(effort)
+                    }
+                }
+        }
     }
 
     private func applyModelSelection(_ modelId: String) {
@@ -2564,17 +2895,44 @@ class ACPHostService: ObservableObject {
         session.selectModel(modelId)
     }
 
-    /// Called when a session learns the agent's models (or a requested model is not offered): keep the
+    private func applyEffortSelection(_ effort: AIReasoningEffort) {
+        guard let appState = AppState.shared,
+              let agentId = activeAgentId,
+              let config = registeredConfigs.first(where: { $0.id == agentId }),
+              config.type.engineId == appState.aiProvider else { return }
+        if config.type == .agy {
+            let liveAGY = ACPLiveModelRegistry.ids(for: "agy")
+            let base = AIModelCapabilities.stripEffortSuffix(from: appState.aiModel)
+            if !liveAGY.isEmpty,
+               let resolved = ACPAgentSession.resolveLiveAGYModel(base, liveModels: liveAGY, preferredEffort: effort),
+               resolved != appState.aiModel {
+                appState.aiModel = resolved
+                appState.saveSettings()
+            }
+        }
+        if let session = sessions[agentId] {
+            session.selectEffort(effort)
+        }
+    }
+
+    /// Called when a session learns the agent's models (or a requested model is not offered / rejected): keep the
     /// active agent's picker selection on a model the agent actually has.
-    func sessionModelStateDidChange(_ session: ACPAgentSession) {
+    func sessionModelStateDidChange(_ session: ACPAgentSession, forceSyncToCurrent: Bool = false) {
         guard let appState = AppState.shared,
               activeAgentId == session.id, sessions[session.id] === session,
               session.config.type.engineId == appState.aiProvider,
               let current = session.currentModelId, !current.isEmpty,
               !session.availableModels.isEmpty else { return }
         let selected = appState.aiModel
-        let offered = session.availableModels.contains { $0.id.caseInsensitiveCompare(selected) == .orderedSame }
-        if !offered && selected != current {
+        if forceSyncToCurrent {
+            if selected != current {
+                appState.aiModel = current
+            }
+            return
+        }
+        let candidates = session.availableModels.map { (id: $0.id, name: $0.name) }
+        let resolvedSelected = ACPAgentSession.resolveOfferedModelId(selected, in: candidates, agentType: session.config.type)
+        if resolvedSelected == nil && selected != current {
             appState.aiModel = current
         }
     }
@@ -2814,31 +3172,32 @@ class ACPHostService: ObservableObject {
     }
     
     private func quickConnect(_ type: ACPAgentType, path: String, effort: String? = nil) -> ACPAgentConfig {
+        // Sync explicit wizard effort into AppState instead of baking `--effort` into `config.arguments`
+        // (which previously locked out live composer Reasoning Effort changes).
+        if let effort = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           effort != "agent default",
+           let mapped = AIReasoningEffort(rawValue: effort) {
+            AppState.shared?.aiReasoningEffort = mapped
+        }
         // Check if already registered
         if let existing = registeredConfigs.first(where: { $0.type == type }) {
             var updated = existing
             if !FileManager.default.isExecutableFile(atPath: updated.command) {
                 updated.command = path
             }
-            var args = ACPAgentConfig.stripEffortArguments(updated.arguments)
-            if type.supportsEffortFlag,
-               let effort = effort, !effort.isEmpty, effort.lowercased() != "agent default" {
-                args += ["--effort", effort.lowercased()]
-            }
-            updated.arguments = args
+            updated.arguments = ACPAgentConfig.stripEffortArguments(updated.arguments)
             registerAgent(updated)
             activeAgentId = updated.id
+            bindModelSelectionIfNeeded()
             return updated
         }
         
-        // Create new config
+        // Create new config (always free of baked `--effort` so composer Reasoning Effort stays live)
         var config = ACPAgentConfig.defaultConfig(for: type, command: path)
-        if type.supportsEffortFlag,
-           let effort = effort, !effort.isEmpty, effort.lowercased() != "agent default" {
-            config.arguments += ["--effort", effort.lowercased()]
-        }
+        config.arguments = ACPAgentConfig.stripEffortArguments(config.arguments)
         registerAgent(config)
         activeAgentId = config.id
+        bindModelSelectionIfNeeded()
         return config
     }
     

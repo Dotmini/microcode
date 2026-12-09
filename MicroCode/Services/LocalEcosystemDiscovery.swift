@@ -168,11 +168,11 @@ final class LocalEcosystemDiscovery: ObservableObject {
         return Date().timeIntervalSince(last) > liveQueryTTL
     }
 
-    /// Live-queries one engine's model list (`agy models`, `opencode models`) — call when that agent's model
-    /// picker opens. Results younger than `liveQueryTTL` are reused; concurrent calls share one query.
-    /// Engines that cannot list models (or get them from the agent over ACP) return immediately.
+    /// Live-queries one engine's model list (`agy models`, `opencode models`, or disk/subscription-backed engines)
+    /// — call when that agent's model picker opens. Results younger than `liveQueryTTL` are reused; concurrent calls share one query.
     func refreshLiveModels(for engineId: String, force: Bool = false) async {
-        guard engineId == "agy" || engineId == "opencode" else { return }
+        let supported: Set<String> = ["agy", "opencode", "codex", "claude_code", "gemini_cli", "copilot", "qwen", "goose", "aider", "zed"]
+        guard supported.contains(engineId) else { return }
         if !force, let last = lastLiveQuery[engineId], Date().timeIntervalSince(last) < liveQueryTTL { return }
         if let running = liveRefreshTasks[engineId] {
             await running.value
@@ -181,20 +181,29 @@ final class LocalEcosystemDiscovery: ObservableObject {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             let refreshed: EcosystemEngineInfo
-            if engineId == "agy" {
-                refreshed = await self.discoverAGY(force: true)
-            } else {
-                refreshed = await self.discoverOpenCode(force: true)
+            switch engineId {
+            case "agy": refreshed = await self.discoverAGY(force: true)
+            case "opencode": refreshed = await self.discoverOpenCode(force: true)
+            case "codex": refreshed = self.discoverCodex()
+            case "claude_code": refreshed = await self.discoverClaude()
+            case "gemini_cli": refreshed = self.discoverGeminiCLI()
+            case "copilot": refreshed = self.discoverCopilot()
+            case "qwen": refreshed = self.discoverQwenCode()
+            case "goose": refreshed = self.discoverGoose()
+            case "aider": refreshed = self.discoverAider()
+            case "zed": refreshed = self.discoverZed()
+            default: return
             }
+            self.lastLiveQuery[engineId] = Date()
             var updated = self.engines
             if let idx = updated.firstIndex(where: { $0.id == engineId }) {
                 updated[idx] = refreshed
             } else {
                 updated.append(refreshed)
             }
+            self.saveCachedEngines(updated)
             let merged = self.applyingAgentReportedModels(to: updated)
             self.engines = merged
-            self.saveCachedEngines(merged)
             if let engine = merged.first(where: { $0.id == engineId }), !engine.models.isEmpty {
                 ACPLiveModelRegistry.set(engine.models.map(\.id), for: engineId)
             }
@@ -223,7 +232,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
     /// Replaces an engine's discovered list with the agent's own ACP list, unless that agent is known to
     /// run headless now (its ACP adapter was removed), in which case the discovery list applies.
     private func applyingAgentReportedModels(to list: [EcosystemEngineInfo]) -> [EcosystemEngineInfo] {
-        guard !agentReportedModels.isEmpty else { return list }
+        guard ACPAdapterResolver.prefersAdapters, !agentReportedModels.isEmpty else { return list }
         return list.map { engine in
             guard let reported = agentReportedModels[engine.id], !reported.models.isEmpty, engine.isInstalled else { return engine }
             if let type = ACPAgentType.allCases.first(where: { $0.engineId == engine.id }),
@@ -256,11 +265,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
         let isInstalled = path != nil
         var models: [AIModelDefinition] = []
         let cachedModels = (engines.first(where: { $0.id == "agy" })?.models ?? []).filter {
-            let lower = $0.id.lowercased()
-            return !$0.badge.contains("FALLBACK")
-                && !$0.badge.contains("OFFLINE")
-                && !lower.contains("4-6")
-                && !lower.hasSuffix("-thinking")
+            !$0.badge.contains("FALLBACK") && !$0.badge.contains("OFFLINE")
         }
 
         var source = "live"
@@ -292,7 +297,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
             activeModel: active,
             models: models,
             details: models.isEmpty
-                ? (isInstalled ? "Run `agy models` or `agy auth login` to fetch live models" : "Antigravity CLI (`agy`) not installed")
+                ? (isInstalled ? "Run `agy models` or `agy acp --login` to fetch live models" : "Antigravity CLI (`agy`) not installed")
                 : (source == "live"
                     ? "Live models fetched via `agy models` (\(models.count) models)"
                     : (source == "cached"
@@ -391,13 +396,30 @@ final class LocalEcosystemDiscovery: ObservableObject {
         let path = resolveBinaryFast("opencode") ?? resolveBinary("opencode")
         let isInstalled = path != nil
         
-        let authPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".local/share/opencode/auth.json")
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let authPath = home.appendingPathComponent(".local/share/opencode/auth.json")
+        let configPath = home.appendingPathComponent(".config/opencode/opencode.json")
         var isAuthenticated = false
         if let authData = try? Data(contentsOf: authPath),
            let json = try? JSONSerialization.jsonObject(with: authData) as? [String: Any],
            !json.isEmpty {
             isAuthenticated = true
+        }
+        if !isAuthenticated,
+           let cfgData = try? Data(contentsOf: configPath),
+           let cfgJson = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any],
+           let providersObj = cfgJson["provider"] as? [String: Any],
+           !providersObj.isEmpty {
+            isAuthenticated = true
+        }
+        if !isAuthenticated {
+            // MicroCode forwards configured BYOK keys / 9Router into OpenCode's environment
+            let hasForwardedKey = !AIModelCatalog.resolveKey("openai").isEmpty
+                || !AIModelCatalog.resolveKey("anthropic").isEmpty
+                || !AIModelCatalog.resolveKey("gemini").isEmpty
+                || !AIModelCatalog.resolveKey("deepseek").isEmpty
+                || UserDefaults.standard.bool(forKey: "use9RouterForHarnesses")
+            isAuthenticated = hasForwardedKey
         }
         
         var models: [AIModelDefinition] = []
@@ -489,17 +511,24 @@ final class LocalEcosystemDiscovery: ObservableObject {
         let authFile = codexDir.appendingPathComponent("auth.json")
         
         let binaryPath = resolveBinary("codex") ?? resolveBinaryFast("codex")
-        let isInstalled = binaryPath != nil || FileManager.default.fileExists(atPath: cacheFile.path)
+        let isInstalled = binaryPath != nil
         let isAuthenticated = FileManager.default.fileExists(atPath: authFile.path)
+            || SubscriptionAuthManager.shared.isConnected(.chatgpt)
+            || !AIModelCatalog.resolveKey("openai").isEmpty
         
         var activeModel: String? = nil
         if let configData = try? String(contentsOf: configFile, encoding: .utf8) {
-            for line in configData.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
+            for rawLine in configData.components(separatedBy: .newlines) {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                // Stop at first TOML [section] so profile overrides don't overwrite the top-level default model
+                if trimmed.hasPrefix("[") { break }
                 if trimmed.hasPrefix("model =") || trimmed.hasPrefix("model=") {
                     let parts = trimmed.split(separator: "=", maxSplits: 1)
                     if parts.count > 1 {
-                        activeModel = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+                        let withoutComment = parts[1].split(separator: "#", maxSplits: 1).first.map(String.init) ?? String(parts[1])
+                        let parsed = withoutComment.trimmingCharacters(in: CharacterSet(charactersIn: " \"'\t\r"))
+                        if !parsed.isEmpty { activeModel = parsed }
                     }
                 }
             }
@@ -538,8 +567,15 @@ final class LocalEcosystemDiscovery: ObservableObject {
             }
         }
         
-        if models.isEmpty, let cached = engines.first(where: { $0.id == "codex" })?.models, !cached.isEmpty {
-            models = cached
+        if models.isEmpty {
+            let subModels = SubscriptionProviderType.chatgpt.modelInfos
+            if !subModels.isEmpty {
+                models = subModels.map {
+                    AIModelDefinition(id: $0.modelID, name: $0.name, provider: "codex", badge: $0.badge)
+                }
+            } else if let cached = engines.first(where: { $0.id == "codex" })?.models, !cached.isEmpty {
+                models = cached
+            }
         }
         
         return EcosystemEngineInfo(
@@ -596,6 +632,26 @@ final class LocalEcosystemDiscovery: ObservableObject {
                 }
             }
         }
+        // 1b. Include live Claude models fetched via Claude Code OAuth Subscription if BYOK Anthropic catalog isn't live
+        if models.isEmpty {
+            for m in SubscriptionProviderType.claude.modelInfos {
+                let lower = m.modelID.lowercased()
+                guard !lower.contains("5-5"),
+                      !lower.hasSuffix("-thinking"),
+                      !lower.hasSuffix("-high"),
+                      !lower.hasSuffix("-medium"),
+                      !lower.hasSuffix("-low") else { continue }
+                if !seen.contains(m.modelID) {
+                    seen.insert(m.modelID)
+                    models.append(AIModelDefinition(
+                        id: m.modelID,
+                        name: m.name,
+                        provider: "claude_code",
+                        badge: m.modelID == activeModel ? "ACTIVE • \(m.badge)" : m.badge
+                    ))
+                }
+            }
+        }
         let hasLiveAnthropicModels = !models.isEmpty
         
         models.sort { a, b in
@@ -632,19 +688,25 @@ final class LocalEcosystemDiscovery: ObservableObject {
             ))
         }
         
+        let isClaudeAuthed = isInstalled && (
+            AIClient.hasLocalClaudeCodeOAuth()
+            || SubscriptionAuthManager.shared.isConnected(.claude)
+            || !AIModelCatalog.resolveKey("anthropic").isEmpty
+            || !(ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] ?? "").isEmpty
+        )
         return EcosystemEngineInfo(
             id: "claude_code",
             name: "Anthropic Claude Code",
             icon: "command.square.fill",
             binaryPath: path,
             isInstalled: isInstalled,
-            isAuthenticated: isInstalled,
-            activeModel: models.first?.id ?? activeModel,
+            isAuthenticated: isClaudeAuthed,
+            activeModel: activeModel ?? models.first?.id,
             models: models,
             details: isInstalled
                 ? (hasLiveAnthropicModels
-                    ? "Claude Code CLI with \(models.count) models from the Anthropic API (active: '\(models.first?.id ?? activeModel ?? "default")')"
-                    : "Claude Code CLI — built-in fallback list and CLI aliases (connect over ACP for the agent's own list)")
+                    ? "Claude Code CLI with \(models.count) live models (active: '\(activeModel ?? models.first?.id ?? "default")')"
+                    : "Claude Code CLI aliases (opus, sonnet, haiku) — connect over ACP for live account list")
                 : "Claude Code CLI not installed"
         )
     }
@@ -731,24 +793,51 @@ final class LocalEcosystemDiscovery: ObservableObject {
         let isInstalled = path != nil
         var activeModel: String? = nil
         if let data = try? Data(contentsOf: settingsFile),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let m = json["model"] as? String, !m.isEmpty {
-            activeModel = m
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let m = json["model"] as? String, !m.isEmpty {
+                activeModel = m
+            } else if let mObj = json["model"] as? [String: Any],
+                      let name = mObj["name"] as? String, !name.isEmpty {
+                activeModel = name
+            }
         }
         var models: [AIModelDefinition] = []
+        var seen = Set<String>()
         if isInstalled, AIModelCatalog.shared.status(for: "gemini").isLive,
            let geminiProv = AIModelCatalog.shared.provider("gemini") {
-            models = geminiProv.models
-                .filter { !$0.badge.contains("OFFLINE") && !$0.badge.contains("FALLBACK") }
-                .map { AIModelDefinition(id: $0.id, name: $0.name, provider: "gemini_cli", badge: $0.badge) }
+            for m in geminiProv.models where !m.badge.contains("OFFLINE") && !m.badge.contains("FALLBACK") {
+                if seen.insert(m.id).inserted {
+                    models.append(AIModelDefinition(id: m.id, name: m.name, provider: "gemini_cli", badge: m.badge))
+                }
+            }
         }
+        // Populate from live Gemini Code Assist / Subscription models when BYOK Gemini key isn't active
+        if isInstalled && models.isEmpty {
+            for m in SubscriptionProviderType.gemini.modelInfos {
+                let lower = m.modelID.lowercased()
+                guard !lower.contains("argon") && !lower.contains("orchestrator") else { continue }
+                if seen.insert(m.modelID).inserted {
+                    models.append(AIModelDefinition(id: m.modelID, name: m.name, provider: "gemini_cli", badge: m.badge))
+                }
+            }
+        }
+        if isInstalled, let active = activeModel, !active.isEmpty, seen.insert(active).inserted {
+            models.insert(AIModelDefinition(id: active, name: AIModelCatalog.formatModelName(active), provider: "gemini_cli", badge: "ACTIVE"), at: 0)
+        }
+        let isGeminiAuthed = isInstalled && (
+            FileManager.default.fileExists(atPath: home.appendingPathComponent(".gemini/oauth_creds.json").path)
+            || SubscriptionAuthManager.shared.isConnected(.gemini)
+            || !AIModelCatalog.resolveKey("gemini").isEmpty
+            || !(ProcessInfo.processInfo.environment["GEMINI_API_KEY"] ?? "").isEmpty
+            || !(ProcessInfo.processInfo.environment["GOOGLE_API_KEY"] ?? "").isEmpty
+        )
         return EcosystemEngineInfo(
             id: "gemini_cli",
             name: "Google Gemini CLI",
             icon: "sparkles",
             binaryPath: path,
             isInstalled: isInstalled,
-            isAuthenticated: isInstalled,
+            isAuthenticated: isGeminiAuthed,
             activeModel: activeModel ?? models.first?.id,
             models: models,
             details: isInstalled
@@ -773,7 +862,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
             activeModel: nil,
             models: models,
             details: isInstalled
-                ? "Cursor Agent CLI (`cursor-agent`) ready — models reported live by agent"
+                ? "Cursor Agent CLI (`cursor-agent`) ready — uses active account default or Custom ID"
                 : "Cursor Agent CLI (`cursor-agent`) not installed"
         )
     }
@@ -782,6 +871,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
         let path = ACPHostService.resolveAgentBinary(for: .githubCopilot)
         let isInstalled = path != nil
         let hasGH = (resolveBinaryFast("gh") ?? resolveBinary("gh")) != nil
+        let home = FileManager.default.homeDirectoryForCurrentUser
         var models: [AIModelDefinition] = []
         if isInstalled {
             let liveCopilot = SubscriptionProviderType.copilot.modelInfos
@@ -791,13 +881,20 @@ final class LocalEcosystemDiscovery: ObservableObject {
                 }
             }
         }
+        let isCopilotAuthed = isInstalled && (
+            SubscriptionAuthManager.shared.isConnected(.copilot)
+            || FileManager.default.fileExists(atPath: home.appendingPathComponent(".config/github-copilot/hosts.json").path)
+            || FileManager.default.fileExists(atPath: home.appendingPathComponent(".config/github-copilot/apps.json").path)
+            || FileManager.default.fileExists(atPath: home.appendingPathComponent(".config/gh/hosts.yml").path)
+            || !(ProcessInfo.processInfo.environment["COPILOT_TOKEN"] ?? "").isEmpty
+        )
         return EcosystemEngineInfo(
             id: "copilot",
             name: "GitHub Copilot CLI",
             icon: "chevron.left.forwardslash.chevron.right",
             binaryPath: path,
             isInstalled: isInstalled,
-            isAuthenticated: isInstalled,
+            isAuthenticated: isCopilotAuthed,
             activeModel: models.first?.id,
             models: models,
             details: isInstalled
@@ -811,15 +908,35 @@ final class LocalEcosystemDiscovery: ObservableObject {
     private func discoverGoose() -> EcosystemEngineInfo {
         let path = resolveBinary("goose") ?? resolveBinaryFast("goose")
         let isInstalled = path != nil
-        let models: [AIModelDefinition] = []
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let configURL = home.appendingPathComponent(".config/goose/config.yaml")
+        var models: [AIModelDefinition] = []
+        var activeModel: String? = nil
+        if let content = try? String(contentsOf: configURL, encoding: .utf8) {
+            for line in content.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("GOOSE_MODEL:") {
+                    let val = String(trimmed.dropFirst("GOOSE_MODEL:".count)).trimmingCharacters(in: CharacterSet(charactersIn: " \"'\t\r"))
+                    if !val.isEmpty {
+                        activeModel = val
+                        models.append(AIModelDefinition(id: val, name: AIModelCatalog.formatModelName(val), provider: "goose", badge: "ACTIVE"))
+                    }
+                }
+            }
+        }
+        let isGooseAuthed = isInstalled && (
+            FileManager.default.fileExists(atPath: configURL.path)
+            || !AIModelCatalog.resolveKey("openai").isEmpty
+            || !AIModelCatalog.resolveKey("anthropic").isEmpty
+        )
         return EcosystemEngineInfo(
             id: "goose",
             name: "Block Goose (ACP)",
             icon: "bird.fill",
             binaryPath: path,
             isInstalled: isInstalled,
-            isAuthenticated: isInstalled,
-            activeModel: nil,
+            isAuthenticated: isGooseAuthed,
+            activeModel: activeModel,
             models: models,
             details: isInstalled
                 ? "Block Goose CLI (`goose acp`) native ACP v1 agent — models reported live over ACP"
@@ -841,7 +958,7 @@ final class LocalEcosystemDiscovery: ObservableObject {
             activeModel: nil,
             models: models,
             details: isInstalled
-                ? "Cline CLI (`cline`) autonomous coding harness — models reported live by agent"
+                ? "Cline CLI (`cline`) autonomous coding harness — uses active account default or Custom ID"
                 : "Install via `npm install -g cline`"
         )
     }
@@ -849,15 +966,44 @@ final class LocalEcosystemDiscovery: ObservableObject {
     private func discoverQwenCode() -> EcosystemEngineInfo {
         let path = resolveBinary("qwen") ?? resolveBinaryFast("qwen")
         let isInstalled = path != nil
-        let models: [AIModelDefinition] = []
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var models: [AIModelDefinition] = []
+        var seen = Set<String>()
+        var activeModel: String? = nil
+        let settingsURL = home.appendingPathComponent(".qwen/settings.json")
+        if let data = try? Data(contentsOf: settingsURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let m = json["model"] as? String, !m.isEmpty {
+                activeModel = m
+            } else if let mObj = json["model"] as? [String: Any], let name = mObj["name"] as? String, !name.isEmpty {
+                activeModel = name
+            }
+        }
+        if let active = activeModel, seen.insert(active).inserted {
+            models.append(AIModelDefinition(id: active, name: AIModelCatalog.formatModelName(active), provider: "qwen", badge: "ACTIVE"))
+        }
+        if isInstalled, AIModelCatalog.shared.status(for: "qwen").isLive,
+           let qwenProv = AIModelCatalog.shared.provider("qwen") {
+            for m in qwenProv.models where !m.badge.contains("OFFLINE") && !m.badge.contains("FALLBACK") {
+                if seen.insert(m.id).inserted {
+                    models.append(AIModelDefinition(id: m.id, name: m.name, provider: "qwen", badge: m.badge))
+                }
+            }
+        }
+        let isQwenAuthed = isInstalled && (
+            FileManager.default.fileExists(atPath: home.appendingPathComponent(".qwen/oauth_creds.json").path)
+            || FileManager.default.fileExists(atPath: settingsURL.path)
+            || !AIModelCatalog.resolveKey("qwen").isEmpty
+            || !(ProcessInfo.processInfo.environment["DASHSCOPE_API_KEY"] ?? "").isEmpty
+        )
         return EcosystemEngineInfo(
             id: "qwen",
             name: "Alibaba Qwen Code",
             icon: "cpu.fill",
             binaryPath: path,
             isInstalled: isInstalled,
-            isAuthenticated: isInstalled,
-            activeModel: nil,
+            isAuthenticated: isQwenAuthed,
+            activeModel: activeModel ?? models.first?.id,
             models: models,
             details: isInstalled
                 ? "Qwen Code CLI (`@qwen-code/qwen-code`) detected — models reported live over ACP"
@@ -868,18 +1014,40 @@ final class LocalEcosystemDiscovery: ObservableObject {
     private func discoverAider() -> EcosystemEngineInfo {
         let path = resolveBinary("aider") ?? resolveBinaryFast("aider")
         let isInstalled = path != nil
-        let models: [AIModelDefinition] = []
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var models: [AIModelDefinition] = []
+        var activeModel: String? = nil
+        let confURL = home.appendingPathComponent(".aider.conf.yml")
+        if let content = try? String(contentsOf: confURL, encoding: .utf8) {
+            for line in content.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("model:") {
+                    let val = String(trimmed.dropFirst("model:".count)).trimmingCharacters(in: CharacterSet(charactersIn: " \"'\t\r"))
+                    if !val.isEmpty {
+                        activeModel = val
+                        models.append(AIModelDefinition(id: val, name: AIModelCatalog.formatModelName(val), provider: "aider", badge: "ACTIVE"))
+                    }
+                }
+            }
+        }
+        let isAiderAuthed = isInstalled && (
+            FileManager.default.fileExists(atPath: confURL.path)
+            || !AIModelCatalog.resolveKey("openai").isEmpty
+            || !AIModelCatalog.resolveKey("anthropic").isEmpty
+            || !AIModelCatalog.resolveKey("deepseek").isEmpty
+            || !AIModelCatalog.resolveKey("gemini").isEmpty
+        )
         return EcosystemEngineInfo(
             id: "aider",
             name: "Aider Architect",
             icon: "hammer.fill",
             binaryPath: path,
             isInstalled: isInstalled,
-            isAuthenticated: isInstalled,
-            activeModel: nil,
+            isAuthenticated: isAiderAuthed,
+            activeModel: activeModel,
             models: models,
             details: isInstalled
-                ? "Aider AI Pair Programmer (`aider`) ready — uses configured live model"
+                ? "Aider AI Pair Programmer (`aider`) ready — uses configured live model or Custom ID"
                 : "Install via `pipx install aider-chat` or `brew install aider`"
         )
     }
@@ -906,39 +1074,71 @@ final class LocalEcosystemDiscovery: ObservableObject {
         return result.stdout
     }
     
+    /// Quote-aware JSONC comment stripper: strips `//` and `/* ... */` comments without corrupting URLs like `"https://..."`.
     private func stripJSONCComments(_ input: String) -> String {
-        var output = ""
-        let lines = input.components(separatedBy: .newlines)
-        var insideBlockComment = false
-        
-        for line in lines {
-            var curr = line
-            if insideBlockComment {
-                if let endRange = curr.range(of: "*/") {
-                    curr = String(curr[endRange.upperBound...])
-                    insideBlockComment = false
+        var result = ""
+        result.reserveCapacity(input.count)
+        let chars = Array(input)
+        let count = chars.count
+        var i = 0
+        var inString = false
+        var escaped = false
+        var inLineComment = false
+        var inBlockComment = false
+
+        while i < count {
+            let c = chars[i]
+            if inLineComment {
+                if c == "\n" {
+                    inLineComment = false
+                    result.append(c)
+                }
+                i += 1
+                continue
+            }
+            if inBlockComment {
+                if c == "*", i + 1 < count, chars[i + 1] == "/" {
+                    inBlockComment = false
+                    i += 2
                 } else {
+                    if c == "\n" { result.append(c) }
+                    i += 1
+                }
+                continue
+            }
+            if inString {
+                result.append(c)
+                if escaped {
+                    escaped = false
+                } else if c == "\\" {
+                    escaped = true
+                } else if c == "\"" {
+                    inString = false
+                }
+                i += 1
+                continue
+            }
+            if c == "\"" {
+                inString = true
+                result.append(c)
+                i += 1
+                continue
+            }
+            if c == "/", i + 1 < count {
+                if chars[i + 1] == "/" {
+                    inLineComment = true
+                    i += 2
+                    continue
+                } else if chars[i + 1] == "*" {
+                    inBlockComment = true
+                    i += 2
                     continue
                 }
             }
-            
-            while let startRange = curr.range(of: "/*") {
-                if let endRange = curr.range(of: "*/", range: startRange.upperBound..<curr.endIndex) {
-                    curr.removeSubrange(startRange.lowerBound..<endRange.upperBound)
-                } else {
-                    curr = String(curr[..<startRange.lowerBound])
-                    insideBlockComment = true
-                    break
-                }
-            }
-            
-            if let singleLineRange = curr.range(of: "//") {
-                curr = String(curr[..<singleLineRange.lowerBound])
-            }
-            
-            output += curr + "\n"
+            result.append(c)
+            i += 1
         }
-        return output
+        return result
     }
     
     private func resolveBinaryFast(_ name: String) -> String? {

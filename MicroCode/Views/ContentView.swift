@@ -1475,7 +1475,7 @@ private struct WorkspaceUnifiedHeaderBar: View {
                             appState.switchToMode(.aiAgent)
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: "sparkles")
+                                Image(systemName: "terminal")
                                     .font(.system(size: 10))
                                 if !isUltraTightHeader {
                                     Text("Agent")
@@ -3145,7 +3145,7 @@ struct AgenticWorkspaceSidebar: View {
                 }
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: "sparkles")
+                    Image(systemName: "terminal")
                         .font(.system(size: 10, weight: .medium))
                     Text("Agent")
                         .font(.system(size: 11.5, weight: !isFilesExpanded ? .semibold : .regular))

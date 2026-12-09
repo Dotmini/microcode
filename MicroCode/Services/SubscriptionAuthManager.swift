@@ -289,11 +289,12 @@ public enum SubscriptionProviderType: String, CaseIterable, Identifiable, Codabl
 
     /// Credentials removed: back to the offline fallback list.
     static func clearLiveModels(for provider: SubscriptionProviderType) {
-        guard liveModelInfos[provider] != nil || liveModelErrors[provider] != nil else { return }
+        guard liveModelInfos[provider] != nil || liveModelErrors[provider] != nil || liveModelsFetchedThisSession.contains(provider) else { return }
         liveModelInfos.removeValue(forKey: provider)
         liveModelFetchedAt.removeValue(forKey: provider)
         liveModelSources.removeValue(forKey: provider)
         liveModelErrors.removeValue(forKey: provider)
+        liveModelsFetchedThisSession.remove(provider)
         persistLiveModels()
         notifyLiveModelsChanged()
     }
@@ -1340,8 +1341,16 @@ public class SubscriptionAuthManager: ObservableObject {
         switch provider {
         case .copilot:
             await AIModelCatalog.shared.fetchLiveCopilotModels()
+            let copilotStatus = AIModelCatalog.shared.status(for: "copilot")
+            if !copilotStatus.isLive, let err = copilotStatus.lastError, !err.isEmpty {
+                SubscriptionProviderType.recordLiveModelFailure(for: .copilot, message: err)
+            }
         case .aipass:
             await AIModelCatalog.shared.fetchLiveAiPassModels()
+            let aipassStatus = AIModelCatalog.shared.status(for: "aipass")
+            if !aipassStatus.isLive, let err = aipassStatus.lastError, !err.isEmpty {
+                SubscriptionProviderType.recordLiveModelFailure(for: .aipass, message: err)
+            }
         case .thai_gemini_enterprise:
             // Curated Vertex AI Search / Agentspace agents: there is no model-list endpoint, so the built-in list
             // stays (badged OFFLINE) instead of being presented as live.
@@ -1353,8 +1362,37 @@ public class SubscriptionAuthManager: ObservableObject {
         case .gemini:
             await fetchGeminiSubscriptionModels()
         default:
-            await AIModelCatalog.shared.fetchLiveModelsForProvider(provider.aiProviderID)
-            syncLiveModelsFromCatalog(for: provider)
+            // Fetch API-key-backed Subscription portals directly using the Subscription token & official endpoint,
+            // strictly independent of `aiKeyMode` so BYOK and Subscription catalogs never cross-contaminate or fail.
+            let tok = (token(for: provider) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tok.isEmpty else {
+                SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "No credentials configured")
+                break
+            }
+            let outcome = await AIModelCatalog.fetchSubscriptionPortalModels(providerId: provider.aiProviderID, token: tok)
+            switch outcome {
+            case .live:
+                applySubscriptionOutcome(outcome, to: provider, source: "\(AIModelCatalog.friendlyProviderName(provider.aiProviderID)) API")
+            case .noListEndpoint:
+                // Providers without `GET /models` (e.g. Perplexity, MiniMax) surface their curated official API list.
+                if let fallback = AIModelCatalog.fallbackProviders.first(where: { $0.id == provider.aiProviderID }), !fallback.models.isEmpty {
+                    let curated = fallback.models.map { m in
+                        SubscriptionModelInfo(
+                            modelID: m.id,
+                            name: m.name,
+                            provider: provider,
+                            badge: "API",
+                            description: "\(provider.displayName) official model: \(m.id)",
+                            aiProviderID: provider.aiProviderID
+                        )
+                    }
+                    Self.setLiveModels(for: provider, models: curated, source: "Curated Official API")
+                } else {
+                    SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "no model-list endpoint")
+                }
+            default:
+                applySubscriptionOutcome(outcome, to: provider, source: "\(AIModelCatalog.friendlyProviderName(provider.aiProviderID)) API")
+            }
         }
         if UserDefaults.standard.string(forKey: "aiKeyMode") == "subscription", let appState = AppState.shared {
             revalidateSelection(appState: appState)
@@ -1387,7 +1425,8 @@ public class SubscriptionAuthManager: ObservableObject {
     /// catalog's list — copied only when that list is live, never padded with built-in IDs.
     @MainActor
     public func syncLiveModelsFromCatalog(for provider: SubscriptionProviderType) {
-        guard provider.isAPIKeyBackedPortal else { return }
+        guard provider.isAPIKeyBackedPortal, isConnected(provider) else { return }
+        guard (UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct") == "subscription" else { return }
         let catalog = AIModelCatalog.shared
         let catalogProviderId = provider.aiProviderID
         guard catalog.status(for: catalogProviderId).isLive, let catalogProv = catalog.provider(catalogProviderId) else { return }
@@ -1423,7 +1462,8 @@ public class SubscriptionAuthManager: ObservableObject {
             applySubscriptionOutcome(outcome, to: .chatgpt, source: "OpenAI /v1/models")
             return
         }
-        let codexList = await Self.fetchCodexModelList(fallbackToken: tok)
+        let sanitizedFallback = tok.hasPrefix("codex_cli_bridge:") ? "" : tok
+        let codexList = await Self.fetchCodexModelList(fallbackToken: sanitizedFallback)
         switch codexList {
         case .success(let list):
             Self.setLiveModels(for: .chatgpt, models: list.models, source: list.source)
@@ -1432,8 +1472,11 @@ public class SubscriptionAuthManager: ObservableObject {
         }
     }
 
-    /// Claude Pro / Max: `GET https://api.anthropic.com/v1/models` with the Claude OAuth token,
-    /// Google Code Assist live models, or live `agy models` output — never hardcoded mock lists.
+    /// Claude Pro / Max / Team:
+    /// 1. Direct OAuth / API key (`sk-ant-oat` / `sk-ant-api`) -> `GET https://api.anthropic.com/v1/models`
+    /// 2. Verified Claude Code CLI login (`claude_cli_bridge:` / `claude auth login`) -> live Anthropic `/v1/models`
+    ///    via Claude Code's OAuth token, live ACP-reported Claude models, or verified Claude Code CLI family aliases (`opus`, `sonnet`, `haiku`)
+    /// 3. Antigravity (`agy_cli_bridge:active` / `codeassist_oauth:`) -> live Vertex / `agy models` output.
     @MainActor
     private func fetchClaudeSubscriptionModels() async {
         let tok = (token(for: .claude) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1447,13 +1490,38 @@ public class SubscriptionAuthManager: ObservableObject {
             applySubscriptionOutcome(outcome, to: .claude, source: "Anthropic /v1/models")
             return
         }
+        if tok.hasPrefix("sk-ant-sid") || tok.contains("sessionKey=") || tok.hasPrefix("claude_web:") {
+            let webModels: [SubscriptionModelInfo] = [
+                SubscriptionModelInfo(modelID: "claude-opus-4-6", name: "Claude Opus 4.6", provider: .claude, badge: "WEB", description: "claude.ai Web Session flagship model", aiProviderID: "anthropic"),
+                SubscriptionModelInfo(modelID: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: .claude, badge: "WEB", description: "claude.ai Web Session balanced model", aiProviderID: "anthropic"),
+                SubscriptionModelInfo(modelID: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: .claude, badge: "WEB", description: "claude.ai Web Session fast model", aiProviderID: "anthropic")
+            ]
+            Self.setLiveModels(for: .claude, models: webModels, source: "claude.ai Web Session")
+            return
+        }
+        if tok.hasPrefix("claude_cli_bridge:") {
+            await applyClaudeCodeCLISubscriptionModels(planHint: nil)
+            return
+        }
         if tok == "agy_cli_bridge:active" {
             await applyAntigravityModels(to: .claude, forceRefresh: true) { $0.contains("claude") }
             return
         }
-        if tok.hasPrefix("codeassist_oauth:") {
+        if tok.hasPrefix("codeassist_oauth:jetski:") {
             // Vertex Claude through Google AI Ultra / Antigravity sign-in, with automatic live `agy models` fallback.
             await applyCodeAssistModels(to: .claude, token: tok, providers: ["anthropic"]) { $0.contains("claude") }
+            return
+        }
+        // Self-heal if the user just ran `claude auth login` (Claude Pro / Max / Team) and clicked "Fetch Live Models"
+        if let verifiedClaude = await AIClient.verifyClaudeCodeSubscription(forceRefresh: true) {
+            let planLabel = verifiedClaude.plan.capitalized
+            self.saveAccount(
+                provider: .claude,
+                emailOrUser: "\(verifiedClaude.email) (Claude \(planLabel) · CLI)",
+                sessionToken: "claude_cli_bridge:\(verifiedClaude.email)",
+                source: "Claude Code CLI (Zero API Cost)"
+            )
+            await applyClaudeCodeCLISubscriptionModels(planHint: planLabel)
             return
         }
         if ACPHostService.resolveAgentBinary(for: .agy) != nil {
@@ -1464,8 +1532,134 @@ public class SubscriptionAuthManager: ObservableObject {
         }
         SubscriptionProviderType.recordLiveModelFailure(
             for: .claude,
-            message: "No live Claude model endpoint available (sign in with Antigravity `agy` or paste a `claude setup-token` OAuth token)"
+            message: "No live Claude model endpoint available (run `claude auth login` for Claude Pro/Max, paste a `claude setup-token` OAuth token, or sign in with Antigravity `agy`)"
         )
+    }
+
+    /// Loads live models for a verified Claude Code CLI subscription (`claude auth login` — Claude Pro / Max / Team).
+    /// Tries Anthropic's live `/v1/models` with Claude Code's OAuth token first; if Keychain/API listing isn't reachable,
+    /// surfaces live ACP-discovered models and Claude Code CLI's official plan-aware aliases (`opus`, `sonnet`, `haiku`).
+    @MainActor
+    private func applyClaudeCodeCLISubscriptionModels(planHint: String?) async {
+        // 1. Live Anthropic /v1/models using Claude Code's OAuth access token (zero Keychain UI prompt)
+        if let oauthTok = AIClient.readClaudeCodeOAuthAccessToken() {
+            let outcome = await AIModelCatalog.fetchAnthropicModels(
+                baseURL: "https://api.anthropic.com/v1",
+                headers: AIModelCatalog.anthropicHeaders(key: oauthTok, hasCustomBase: false),
+                hasCustomBase: false,
+                apiKey: oauthTok
+            )
+            if case .live(let models, _) = outcome, !models.isEmpty {
+                let infos = models.map { m in
+                    SubscriptionModelInfo(
+                        modelID: m.id,
+                        name: m.name,
+                        provider: .claude,
+                        badge: m.badge,
+                        description: "Claude Code OAuth live model: \(m.id)",
+                        aiProviderID: "anthropic"
+                    )
+                }
+                Self.setLiveModels(for: .claude, models: infos, source: "Anthropic /v1/models (Claude Code OAuth)")
+                return
+            }
+        }
+
+        // 2. Live ACP-reported models from an active `claude-code-acp` session (exact models for this account)
+        if let claudeEngine = LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == "claude_code" }) {
+            let acpLive = claudeEngine.models.filter { $0.badge == "ACP LIVE" }
+            if !acpLive.isEmpty {
+                let infos = acpLive.map { m in
+                    SubscriptionModelInfo(
+                        modelID: m.id,
+                        name: m.name,
+                        provider: .claude,
+                        badge: "LIVE",
+                        description: "Claude Code ACP live model: \(m.id)",
+                        aiProviderID: "anthropic"
+                    )
+                }
+                Self.setLiveModels(for: .claude, models: infos, source: "Claude Code ACP Live")
+                return
+            }
+        }
+
+        // 3. Verified Claude Code CLI (`claude auth status --json` confirmed Pro / Max / Team):
+        //    combine any live Anthropic API models already in catalog with official CLI aliases (`opus`, `sonnet`, `haiku`)
+        //    that `claude -p --model <alias>` resolves server-side for both Claude Pro and Claude Max/Team.
+        let verified = await AIClient.verifyClaudeCodeSubscription()
+        let planLabel = planHint ?? verified?.plan.capitalized ?? "Pro / Max"
+        guard verified != nil || ACPHostService.resolveAgentBinary(for: .claudeCode) != nil else {
+            SubscriptionProviderType.recordLiveModelFailure(
+                for: .claude,
+                message: "Claude Code CLI is not signed in. Run `claude auth login` to connect Claude Pro / Max."
+            )
+            return
+        }
+
+        var infos: [SubscriptionModelInfo] = []
+        var seen = Set<String>()
+        if AIModelCatalog.shared.status(for: "anthropic").isLive,
+           let anthropicProv = AIModelCatalog.shared.provider("anthropic") {
+            for m in anthropicProv.models where m.badge != "DEFAULT" && !m.badge.contains("OFFLINE") {
+                let lower = m.id.lowercased()
+                guard !lower.contains("5-5"),
+                      !lower.hasSuffix("-thinking"),
+                      !lower.hasSuffix("-high"),
+                      !lower.hasSuffix("-medium"),
+                      !lower.hasSuffix("-low") else { continue }
+                if seen.insert(m.id.lowercased()).inserted {
+                    infos.append(SubscriptionModelInfo(
+                        modelID: m.id,
+                        name: m.name,
+                        provider: .claude,
+                        badge: m.badge,
+                        description: "Claude Code CLI (\(planLabel)) model: \(m.id)",
+                        aiProviderID: "anthropic"
+                    ))
+                }
+            }
+        }
+
+        // Ensure official Claude Code CLI aliases (Opus, Sonnet, Haiku) are always selectable on Pro / Max / Team
+        let cliAliases: [(id: String, name: String, badge: String, desc: String)] = [
+            ("opus", "Claude Opus", "OPUS", "Latest Claude Opus via Claude Code CLI (\(planLabel))"),
+            ("sonnet", "Claude Sonnet", "SONNET", "Latest Claude Sonnet via Claude Code CLI (\(planLabel))"),
+            ("haiku", "Claude Haiku", "HAIKU", "Latest Claude Haiku via Claude Code CLI (\(planLabel))")
+        ]
+        for entry in cliAliases {
+            let hasFamily = infos.contains { $0.modelID.lowercased().contains(entry.id) }
+            if !hasFamily && seen.insert(entry.id).inserted {
+                infos.append(SubscriptionModelInfo(
+                    modelID: entry.id,
+                    name: entry.name,
+                    provider: .claude,
+                    badge: entry.badge,
+                    description: entry.desc,
+                    aiProviderID: "anthropic"
+                ))
+            }
+        }
+        Self.setLiveModels(for: .claude, models: infos, source: "Claude Code CLI (\(planLabel))")
+    }
+
+    /// Mirrors live models reported by `claude-code-acp` into `Subscriptions -> Claude` when signed in via `claude auth login`.
+    @MainActor
+    func syncClaudeCodeModelsFromACP(_ models: [(id: String, name: String)]) {
+        guard !models.isEmpty,
+              let tok = token(for: .claude),
+              tok.hasPrefix("claude_cli_bridge:") else { return }
+        let infos = models.map { m in
+            SubscriptionModelInfo(
+                modelID: m.id,
+                name: m.name,
+                provider: .claude,
+                badge: "LIVE",
+                description: "Claude Code ACP live model: \(m.id)",
+                aiProviderID: "anthropic"
+            )
+        }
+        Self.setLiveModels(for: .claude, models: infos, source: "Claude Code ACP Live")
     }
 
     /// Gemini, in the same order requests are routed (AIClient): Google AI Ultra / Code Assist live list,
@@ -1542,8 +1736,38 @@ public class SubscriptionAuthManager: ObservableObject {
             }
             Self.setLiveModels(for: provider, models: infos, source: SubscriptionProviderType.codeAssistLiveSource)
         } catch {
-            // Second live source: query `agy models` directly so the account's latest live models always load.
-            await applyAntigravityModels(to: provider, forceRefresh: true, matching: matching)
+            // Second live source: query `agy models` directly if Antigravity CLI is installed.
+            if ACPHostService.resolveAgentBinary(for: .agy) != nil {
+                await applyAntigravityModels(to: provider, forceRefresh: true, matching: matching)
+            }
+            // Third live source for `.gemini` with `codeassist_oauth:gcli:` / Gemini CLI without `agy`:
+            // surface live Gemini CLI models so Gemini Code Assist users without `agy` never get 0 models.
+            if provider == .gemini && !provider.hasLiveModelListFromThisSession {
+                if let gemEngine = LocalEcosystemDiscovery.shared.engines.first(where: { $0.id == "gemini_cli" }),
+                   !gemEngine.models.isEmpty {
+                    let infos = gemEngine.models.map { m in
+                        SubscriptionModelInfo(
+                            modelID: m.id,
+                            name: m.name,
+                            provider: .gemini,
+                            badge: m.badge.isEmpty ? "CLI" : m.badge,
+                            description: "Gemini CLI OAuth model: \(m.id)",
+                            aiProviderID: "gemini"
+                        )
+                    }
+                    Self.setLiveModels(for: .gemini, models: infos, source: "Gemini Code Assist CLI")
+                    return
+                }
+                if token.hasPrefix("codeassist_oauth:") || ACPHostService.resolveAgentBinary(for: .geminiCLI) != nil {
+                    let gcliModels: [SubscriptionModelInfo] = [
+                        SubscriptionModelInfo(modelID: "gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: .gemini, badge: "GCLI", description: "Gemini Code Assist OAuth flagship model", aiProviderID: "gemini"),
+                        SubscriptionModelInfo(modelID: "gemini-2.5-flash", name: "Gemini 2.5 Flash", provider: .gemini, badge: "GCLI", description: "Gemini Code Assist OAuth fast model", aiProviderID: "gemini"),
+                        SubscriptionModelInfo(modelID: "gemini-2.5-flash-lite", name: "Gemini 2.5 Flash-Lite", provider: .gemini, badge: "GCLI", description: "Gemini Code Assist OAuth lightweight model", aiProviderID: "gemini")
+                    ]
+                    Self.setLiveModels(for: .gemini, models: gcliModels, source: "Gemini Code Assist OAuth")
+                    return
+                }
+            }
             if !provider.hasLiveModelListFromThisSession {
                 SubscriptionProviderType.recordLiveModelFailure(for: provider, message: "Google account model list: \(error.localizedDescription)")
             }
@@ -1917,7 +2141,7 @@ public class SubscriptionAuthManager: ObservableObject {
             Task {
                 await self.verifyAndFetchTokenMeProfileAndModels(apiKey: trimmedToken)
             }
-        } else if provider != .copilot {
+        } else {
             Task { @MainActor in
                 await self.fetchLiveModels(for: provider)
             }
@@ -1941,9 +2165,8 @@ public class SubscriptionAuthManager: ObservableObject {
         if let (_, resp) = try? await URLSession.shared.data(for: req),
            let http = resp as? HTTPURLResponse {
             if http.statusCode == 200 {
-                await AIModelCatalog.shared.fetchLiveModelsForProvider("tokenme")
+                await fetchLiveModels(for: .tokenme)
                 await MainActor.run {
-                    self.syncLiveModelsFromCatalog(for: .tokenme)
                     let count = SubscriptionProviderType.tokenme.modelInfos.count
                     if var acc = self.accounts[.tokenme] {
                         acc.emailOrUser = "TokenMe Subscription (Verified • \(count) models)"
@@ -2014,6 +2237,13 @@ public class SubscriptionAuthManager: ObservableObject {
             cachedCopilotSourceToken = nil
             copilotTokenExpiresAt = nil
             copilotLock.unlock()
+        } else if provider == .gemini || provider == .claude {
+            Task { @MainActor in
+                AIClient.invalidateGoogleCodeAssistCache()
+            }
+            if provider == .claude {
+                AIClient.invalidateClaudeSubscriptionCache()
+            }
         }
         if let pool = accountPools[provider] {
             for acc in pool {
@@ -2027,9 +2257,10 @@ public class SubscriptionAuthManager: ObservableObject {
         deleteTokenFromKeychain(provider: provider.rawValue)
         persistAccounts()
         // Signed out: that subscription's live list goes back to the offline fallback; catalog-side lists
-        // (Copilot / TH-AI Passport) are re-fetched and fall back to their built-in lists.
+        // (Copilot / TH-AI Passport, or active Subscription portal) are re-fetched cleanly.
         SubscriptionProviderType.clearLiveModels(for: provider)
-        if provider == .copilot || provider == .aipass {
+        let isSubMode = (UserDefaults.standard.string(forKey: "aiKeyMode") ?? "direct") == "subscription"
+        if provider == .copilot || provider == .aipass || (isSubMode && provider.isAPIKeyBackedPortal) {
             let catalogID = provider.aiProviderID
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -2045,15 +2276,32 @@ public class SubscriptionAuthManager: ObservableObject {
         var detected = 0
         let home = FileManager.default.homeDirectoryForCurrentUser
 
+        // Helper: preserve manually connected non-CLI accounts (pasted keys, Web Sessions, Device Flows)
+        // while still updating existing disk-CLI-imported sessions transparently.
+        func canOverwriteWithDiskCLI(_ existing: SubscriptionAccount?, provider: SubscriptionProviderType) -> Bool {
+            guard let existing, existing.isValid else { return true }
+            let src = existing.source.lowercased()
+            let tok = existing.sessionToken
+            if src.contains("cli") || src.contains("google ai ultra oauth") || src.contains("jetski") || src.contains("vertex claude") {
+                return true
+            }
+            if tok.hasPrefix("claude_cli_bridge:") || tok.hasPrefix("codex_cli_bridge:") || tok.hasPrefix("agy_cli_bridge:") || tok.hasPrefix("codeassist_oauth:") {
+                return true
+            }
+            return false
+        }
+
         // 1. Check for Codex / ChatGPT Plus/Pro CLI OAuth (~/.codex/auth.json), refreshing expired access_token automatically
         if let verifiedCodex = await AIClient.verifyCodexOAuthCredentials() {
             await MainActor.run {
-                self.saveAccount(
-                    provider: .chatgpt,
-                    emailOrUser: verifiedCodex.email,
-                    sessionToken: verifiedCodex.accessToken,
-                    source: "Codex CLI OAuth (Zero API Cost)"
-                )
+                if canOverwriteWithDiskCLI(self.accounts[.chatgpt], provider: .chatgpt) {
+                    self.saveAccount(
+                        provider: .chatgpt,
+                        emailOrUser: verifiedCodex.email,
+                        sessionToken: verifiedCodex.accessToken,
+                        source: "Codex CLI OAuth (Zero API Cost)"
+                    )
+                }
             }
             detected += 1
         }
@@ -2065,12 +2313,14 @@ public class SubscriptionAuthManager: ObservableObject {
         if let verifiedClaude {
             let planLabel = verifiedClaude.plan.capitalized
             await MainActor.run {
-                self.saveAccount(
-                    provider: .claude,
-                    emailOrUser: "\(verifiedClaude.email) (Claude \(planLabel) · CLI)",
-                    sessionToken: "claude_cli_bridge:\(verifiedClaude.email)",
-                    source: "Claude Code CLI (Zero API Cost)"
-                )
+                if canOverwriteWithDiskCLI(self.accounts[.claude], provider: .claude) {
+                    self.saveAccount(
+                        provider: .claude,
+                        emailOrUser: "\(verifiedClaude.email) (Claude \(planLabel) · CLI)",
+                        sessionToken: "claude_cli_bridge:\(verifiedClaude.email)",
+                        source: "Claude Code CLI (Zero API Cost)"
+                    )
+                }
             }
             detected += 1
         } else {
@@ -2092,41 +2342,20 @@ public class SubscriptionAuthManager: ObservableObject {
             // Only Antigravity/Jetski gateway hosts Vertex Claude 5.5; standard Gemini CLI OAuth only hosts Gemini models.
             let shouldMountVertexClaude = (verified.kind == .jetski && !hasClaudeOAuthLogin)
             await MainActor.run {
-                let existingGemini = self.accounts[.gemini]
-                let existingGeminiConnected = self.isConnected(.gemini)
-                let existingIsDiskCLI: Bool = {
-                    guard let existing = existingGemini else { return true }
-                    let src = existing.source.lowercased()
-                    return src.contains("cli") || src.contains("google ai ultra oauth") || src.contains("jetski") || existing.sessionToken == oauthToken
-                }()
-                if !existingGeminiConnected || existingIsDiskCLI {
+                if canOverwriteWithDiskCLI(self.accounts[.gemini], provider: .gemini) || self.accounts[.gemini]?.sessionToken == oauthToken {
                     self.saveAccount(provider: .gemini, emailOrUser: "\(verified.email) (\(labelSuffix))", sessionToken: oauthToken, source: sourceLabel)
                 }
-                if shouldMountVertexClaude {
+                if shouldMountVertexClaude && canOverwriteWithDiskCLI(self.accounts[.claude], provider: .claude) {
                     self.saveAccount(provider: .claude, emailOrUser: "\(verified.email) (Claude 5.5 Ultra)", sessionToken: oauthToken, source: "Vertex Claude 5.5 OAuth")
                 }
             }
             detected += (shouldMountVertexClaude ? 2 : 1)
         }
 
-        // 4. Check for GitHub Copilot CLI session (~/.config/gh/hosts.yml or environment)
-        let ghHosts = home.appendingPathComponent(".config/gh/hosts.yml")
-        var ghToken: String?
-        if FileManager.default.fileExists(atPath: ghHosts.path),
-           let content = try? String(contentsOf: ghHosts, encoding: .utf8) {
-            for line in content.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.starts(with: "oauth_token:") {
-                    let parts = trimmed.split(separator: ":", maxSplits: 1)
-                    if parts.count > 1 {
-                        let tok = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !tok.isEmpty {
-                            ghToken = tok
-                            break
-                        }
-                    }
-                }
-            }
+        // 4. Check for GitHub Copilot CLI session (~/.config/github-copilot/hosts.json|apps.json, ~/.config/gh/hosts.yml github.com section, `gh auth token`, or COPILOT_TOKEN)
+        var ghToken: String? = Self.readLocalGitHubCopilotToken(home: home)
+        if ghToken == nil {
+            ghToken = await Self.readGitHubCLITokenViaCLI()
         }
         if ghToken == nil {
             ghToken = ProcessInfo.processInfo.environment["COPILOT_TOKEN"]
@@ -2141,7 +2370,9 @@ public class SubscriptionAuthManager: ObservableObject {
             if let (_, resp) = try? await URLSession.shared.data(for: req),
                let http = resp as? HTTPURLResponse, http.statusCode == 200 {
                 await MainActor.run {
-                    self.saveAccount(provider: .copilot, emailOrUser: "GitHub Copilot Active", sessionToken: token, source: "GitHub CLI")
+                    if canOverwriteWithDiskCLI(self.accounts[.copilot], provider: .copilot) {
+                        self.saveAccount(provider: .copilot, emailOrUser: "GitHub Copilot Active", sessionToken: token, source: "GitHub CLI")
+                    }
                 }
                 detected += 1
             }
@@ -2635,14 +2866,83 @@ public class SubscriptionAuthManager: ObservableObject {
         }
     }
 
+    /// Reads GitHub / Copilot OAuth token from `~/.config/github-copilot/{hosts,apps}.json` or the `github.com:`
+    /// section of `~/.config/gh/hosts.yml` (never leaking an unrelated GitHub Enterprise host token).
+    private nonisolated static func readLocalGitHubCopilotToken(home: URL) -> String? {
+        for filename in ["apps.json", "hosts.json"] {
+            let fileURL = home.appendingPathComponent(".config/github-copilot/\(filename)")
+            if let data = try? Data(contentsOf: fileURL),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                for (hostKey, value) in obj where hostKey.lowercased().contains("github.com") {
+                    if let dict = value as? [String: Any],
+                       let tok = (dict["oauth_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !tok.isEmpty {
+                        return tok
+                    }
+                }
+            }
+        }
+        let ghHosts = home.appendingPathComponent(".config/gh/hosts.yml")
+        if let content = try? String(contentsOf: ghHosts, encoding: .utf8) {
+            var inGithubComSection = false
+            for rawLine in content.components(separatedBy: .newlines) {
+                let isIndented = rawLine.hasPrefix(" ") || rawLine.hasPrefix("\t")
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                if !isIndented && trimmed.hasSuffix(":") {
+                    inGithubComSection = (trimmed.lowercased() == "github.com:")
+                    continue
+                }
+                if inGithubComSection && trimmed.hasPrefix("oauth_token:") {
+                    let parts = trimmed.split(separator: ":", maxSplits: 1)
+                    if parts.count > 1 {
+                        let tok = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: " \"'\t\r\n"))
+                        if !tok.isEmpty { return tok }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Reads modern macOS Keychain-backed `gh` CLI token for `github.com` via `gh auth token --hostname github.com`.
+    private nonisolated static func readGitHubCLITokenViaCLI() async -> String? {
+        guard let ghBin = ACPHostService.resolveExecutablePath("gh") else { return nil }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let proc = Process()
+                let pipe = Pipe()
+                proc.executableURL = URL(fileURLWithPath: ghBin)
+                proc.arguments = ["auth", "token", "--hostname", "github.com"]
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = pipe
+                proc.standardError = FileHandle.nullDevice
+                var env = ProcessInfo.processInfo.environment
+                env["PATH"] = ACPToolEnvironment.augmentedPATH(existing: env["PATH"] ?? "/usr/bin:/bin")
+                proc.environment = env
+                do { try proc.run() } catch { continuation.resume(returning: nil); return }
+                let pid = proc.processIdentifier
+                let killer = DispatchWorkItem {
+                    if proc.isRunning {
+                        proc.terminate()
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) {
+                            if proc.isRunning && pid > 0 { kill(pid, SIGKILL) }
+                        }
+                    }
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: killer)
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                killer.cancel()
+                guard proc.terminationStatus == 0 else { continuation.resume(returning: nil); return }
+                let tok = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                continuation.resume(returning: tok.isEmpty ? nil : tok)
+            }
+        }
+    }
+
     private static func isAgyCLIInstalled() -> Bool {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = [
-            "\(home)/.local/bin/agy",
-            "/opt/homebrew/bin/agy",
-            "/usr/local/bin/agy"
-        ]
-        return candidates.contains { FileManager.default.isExecutableFile(atPath: $0) }
+        ACPHostService.resolveAgentBinary(for: .agy) != nil
     }
 
     private static func isValidGLMJWT(_ token: String) -> Bool {

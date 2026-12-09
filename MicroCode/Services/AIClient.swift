@@ -19,6 +19,7 @@ import ImageIO
 import PDFKit
 import AVFoundation
 import CoreGraphics
+import Security
 import MicroCodeAgentKit
 
 // MARK: - AI Provider
@@ -285,6 +286,16 @@ enum StreamableAIProvider: String, CaseIterable {
         if lowerURL.contains("together.xyz") { return .together }
         if lowerURL.contains("fireworks.ai") { return .fireworks }
         if lowerURL.contains("cerebras.ai") { return .cerebras }
+        if lowerURL.contains("api.openai.com") { return .openai }
+        if lowerURL.contains("api.deepseek.com") { return .deepseek }
+        if lowerURL.contains("api.x.ai") { return .grok }
+        if lowerURL.contains("dashscope.aliyuncs.com") { return .qwen }
+        if lowerURL.contains("api.z.ai") || lowerURL.contains("open.bigmodel.cn") { return .glm }
+        if lowerURL.contains("api.mistral.ai") { return .mistral }
+        if lowerURL.contains("api.moonshot.ai") { return .kimi }
+        if lowerURL.contains("api.perplexity.ai") { return .perplexity }
+        if lowerURL.contains("api.minimax.io") { return .minimax }
+        if lowerURL.contains("integrate.api.nvidia.com") { return .nvidia }
         if lowerURL.contains("127.0.0.1:20128") { return .ninerouter }
         if isLocalEndpoint(lowerURL) { return .local }
         return detect(from: model)
@@ -1235,8 +1246,15 @@ final class AIClient: ObservableObject {
             }
             return trimmed
         }
-        if !baseURL.contains("cloudcode-pa.googleapis.com") && !trimmed.lowercased().hasPrefix("mistral-") {
-            for suffix in ["-high", "-medium", "-low"] {
+        let lowerTrimmed = trimmed.lowercased()
+        let preserveTierSuffix = baseURL.contains("cloudcode-pa.googleapis.com")
+            || baseURL.hasPrefix("cli://")
+            || lowerTrimmed.contains("mistral")
+            || lowerTrimmed.contains("devstral")
+            || lowerTrimmed.contains("magistral")
+            || lowerTrimmed.contains("gpt-oss")
+        if !preserveTierSuffix {
+            for suffix in ["-xhigh", "-high", "-medium", "-low"] {
                 if trimmed.lowercased().hasSuffix(suffix) {
                     trimmed = String(trimmed.dropLast(suffix.count))
                     break
@@ -1298,6 +1316,18 @@ final class AIClient: ObservableObject {
             }
             if lower.hasPrefix("claude-opus-4-8") || lower.hasPrefix("claude-opus-4.8") {
                 return "claude-opus-4.8"
+            }
+            if lower.hasPrefix("claude-opus-4-6") || lower.hasPrefix("claude-opus-4.6") {
+                return "claude-opus-4.6"
+            }
+            if lower.hasPrefix("claude-opus-4-5") || lower.hasPrefix("claude-opus-4.5") {
+                return "claude-opus-4.5"
+            }
+            if lower.hasPrefix("claude-sonnet-4-6") || lower.hasPrefix("claude-sonnet-4.6") {
+                return "claude-sonnet-4.6"
+            }
+            if lower.hasPrefix("claude-sonnet-4-5") || lower.hasPrefix("claude-sonnet-4.5") {
+                return "claude-sonnet-4.5"
             }
         }
         
@@ -1391,41 +1421,133 @@ final class AIClient: ObservableObject {
     private final class ClaudeSubscriptionCache: @unchecked Sendable {
         private let lock = NSLock()
         private var checkedAt: Date?
-        private var verified = true
+        private var verified = false
+        private var account: (email: String, plan: String)?
         func read() -> Bool? {
             lock.lock(); defer { lock.unlock() }
             guard let checkedAt, Date().timeIntervalSince(checkedAt) < 600 else { return nil }
             return verified
         }
-        func write(_ ok: Bool) {
+        func readAccount() -> (email: String, plan: String)? {
+            lock.lock(); defer { lock.unlock() }
+            guard let checkedAt, Date().timeIntervalSince(checkedAt) < 600, verified else { return nil }
+            return account
+        }
+        func write(_ ok: Bool, account: (email: String, plan: String)? = nil) {
             lock.lock(); defer { lock.unlock() }
             checkedAt = Date()
             verified = ok
+            self.account = ok ? account : nil
+        }
+        func invalidate() {
+            lock.lock(); defer { lock.unlock() }
+            checkedAt = nil
+            verified = false
+            account = nil
         }
     }
     private nonisolated static let claudeSubscriptionCache = ClaudeSubscriptionCache()
+
+    nonisolated static func invalidateClaudeSubscriptionCache() {
+        claudeSubscriptionCache.invalidate()
+    }
+
+    /// Reads Claude Code's local OAuth access token (`sk-ant-oat...`) without ever prompting macOS Keychain UI.
+    /// Checks `~/.claude/.credentials.json` first, then macOS Keychain item `"Claude Code-credentials"` with `kSecUseAuthenticationUISkip`.
+    nonisolated static func readClaudeCodeOAuthAccessToken() -> String? {
+        func extractToken(from data: Data) -> String? {
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            let oauth = (obj["claudeAiOauth"] as? [String: Any]) ?? obj
+            guard let raw = (oauth["accessToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  raw.hasPrefix("sk-ant-oat") else {
+                return nil
+            }
+            if let expiresAtMs = (oauth["expiresAt"] as? NSNumber)?.doubleValue, expiresAtMs > 1_000_000_000_000 {
+                let nowMs = Date().timeIntervalSince1970 * 1000.0
+                if expiresAtMs <= nowMs + 15_000 {
+                    return nil
+                }
+            }
+            return raw
+        }
+
+        let credsURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".claude/.credentials.json")
+        if let fileData = try? Data(contentsOf: credsURL),
+           let token = extractToken(from: fileData) {
+            return token
+        }
+
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "Claude Code-credentials",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUISkip
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess, let data = result as? Data, let token = extractToken(from: data) {
+            return token
+        }
+        // Some Claude Code versions suffix the Keychain service name with a workspace/profile hash.
+        query.removeValue(forKey: kSecAttrService as String)
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        query[kSecReturnAttributes as String] = true
+        var allResult: CFTypeRef?
+        if SecItemCopyMatching(query as CFDictionary, &allResult) == errSecSuccess,
+           let items = allResult as? [[String: Any]] {
+            for item in items {
+                guard let service = item[kSecAttrService as String] as? String,
+                      service.hasPrefix("Claude Code-credentials"),
+                      let data = item[kSecValueData as String] as? Data,
+                      let token = extractToken(from: data) else { continue }
+                return token
+            }
+        }
+        return nil
+    }
 
     /// True only for a Claude **Pro / Max / Team** login (zero per-token cost).
     /// A `claude` CLI signed in to a prepaid Anthropic Console org (`billingType == "prepaid"`, `subscriptionType == null`)
     /// bills API credits and fails with "Credit balance is too low", so it must never be treated as a Subscription.
     nonisolated static func hasLocalClaudeCodeOAuth() -> Bool {
-        let claudeHomeJson = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude.json")
-        guard let data = try? Data(contentsOf: claudeHomeJson),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let oauthAccount = json["oauthAccount"] as? [String: Any] else {
-            return false
+        if let cached = claudeSubscriptionCache.read() {
+            return cached
         }
-        let billingType = (oauthAccount["billingType"] as? String)?.lowercased() ?? ""
-        if billingType == "prepaid" || billingType == "api" || billingType == "invoice" {
-            return false
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let claudeHomeJson = home.appendingPathComponent(".claude.json")
+        if let data = try? Data(contentsOf: claudeHomeJson),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let oauthAccount = json["oauthAccount"] as? [String: Any] {
+            let billingType = (oauthAccount["billingType"] as? String)?.lowercased() ?? ""
+            if billingType == "prepaid" || billingType == "api" || billingType == "invoice" {
+                return false
+            }
+            return true
         }
-        return claudeSubscriptionCache.read() ?? true
+        let credsURL = home.appendingPathComponent(".claude/.credentials.json")
+        if let data = try? Data(contentsOf: credsURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let oauth = json["claudeAiOauth"] as? [String: Any],
+           let tok = oauth["accessToken"] as? String, !tok.isEmpty {
+            let subType = (oauth["subscriptionType"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return !subType.isEmpty
+        }
+        // Modern Claude Code on macOS stores OAuth credentials in macOS Keychain ("Claude Code-credentials")
+        // without necessarily creating `~/.claude/.credentials.json`.
+        if readClaudeCodeOAuthAccessToken() != nil {
+            return true
+        }
+        return false
     }
 
     /// Authoritative check via `claude auth status --json` (`subscriptionType` must be non-empty). Result is cached for 10 minutes.
-    nonisolated static func verifyClaudeCodeSubscription() async -> (email: String, plan: String)? {
-        guard hasLocalClaudeCodeOAuthHeuristic(),
-              let bin = ACPHostService.resolveAgentBinary(for: .claudeCode) else {
+    nonisolated static func verifyClaudeCodeSubscription(forceRefresh: Bool = false) async -> (email: String, plan: String)? {
+        if !forceRefresh, let cached = claudeSubscriptionCache.readAccount() {
+            return cached
+        }
+        guard let bin = ACPHostService.resolveAgentBinary(for: .claudeCode) else {
             claudeSubscriptionCache.write(false)
             return nil
         }
@@ -1439,6 +1561,10 @@ final class AIClient: ObservableObject {
                 proc.standardOutput = pipe
                 proc.standardError = FileHandle.nullDevice
                 var env = ProcessInfo.processInfo.environment
+                env["PATH"] = ACPToolEnvironment.augmentedPATH(
+                    existing: env["PATH"] ?? "/usr/bin:/bin",
+                    extraLeading: [URL(fileURLWithPath: bin).deletingLastPathComponent().path]
+                )
                 env.removeValue(forKey: "ANTHROPIC_API_KEY")
                 env.removeValue(forKey: "CLAUDE_API_KEY")
                 env["CI"] = "1"
@@ -1468,16 +1594,9 @@ final class AIClient: ObservableObject {
             claudeSubscriptionCache.write(false)
             return nil
         }
-        claudeSubscriptionCache.write(true)
-        return ((obj["email"] as? String) ?? "Claude Pro / Max", plan)
-    }
-
-    private nonisolated static func hasLocalClaudeCodeOAuthHeuristic() -> Bool {
-        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude.json")
-        guard let data = try? Data(contentsOf: url),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              json["oauthAccount"] != nil else { return false }
-        return true
+        let account = ((obj["email"] as? String) ?? "Claude Pro / Max", plan)
+        claudeSubscriptionCache.write(true, account: account)
+        return account
     }
 
     /// Resolves the execution target strictly within Web Subscription mode — ZERO reads from BYOK API key storage.
@@ -1607,7 +1726,7 @@ final class AIClient: ObservableObject {
                 }
                 let rawRefresh = String(subToken.dropFirst("codeassist_oauth:jetski:".count))
                 if !rawRefresh.isEmpty {
-                    return (.anthropic, "https://daily-cloudcode-pa.googleapis.com/v1internal", rawRefresh)
+                    return (.anthropic, "https://daily-cloudcode-pa.googleapis.com/v1internal", subToken)
                 }
             }
             if Self.isValidDirectAPIKey(subToken, for: .anthropic) {
@@ -1640,8 +1759,12 @@ final class AIClient: ObservableObject {
             return nil
         }
 
-        // 5. Google Gemini (Google AI Ultra / Gemini Code Assist OAuth / AGY CLI)
+        // 5. Google Gemini (Direct AIzaSy key / Google AI Ultra / Gemini Code Assist OAuth / AGY CLI / Gemini CLI)
         if explicitOverride == .gemini || provider == .gemini {
+            // An explicit pasted Gemini API key (`AIzaSy...`) in Subscription mode must never be hijacked by `agy`
+            if Self.isValidDirectAPIKey(subToken, for: .gemini) {
+                return (.gemini, Self.subscriptionBaseURL(for: .gemini), subToken)
+            }
             if (subToken == "agy_cli_bridge:active" || Self.shouldPreferAGYOverCodeAssist()),
                let agyBin = ACPHostService.resolveAgentBinary(for: .agy) {
                 return (.gemini, "cli://agy:\(agyBin)", "cli_bridge")
@@ -1659,13 +1782,17 @@ final class AIClient: ObservableObject {
                 }
             }
             if let codeAssistCreds = Self.loadGoogleCodeAssistCredentials(fallbackToken: subToken) {
-                return (.gemini, "https://daily-cloudcode-pa.googleapis.com/v1internal", codeAssistCreds.refreshToken)
+                // Preserve `:gcli:` / `:jetski:` tag from `subToken` so `collectGoogleCodeAssistCandidates` uses the right OAuth client first.
+                let taggedCred = subToken.hasPrefix("codeassist_oauth:")
+                    ? subToken
+                    : codeAssistCreds.refreshToken
+                return (.gemini, "https://daily-cloudcode-pa.googleapis.com/v1internal", taggedCred)
             }
             if let agyBin = ACPHostService.resolveAgentBinary(for: .agy) {
                 return (.gemini, "cli://agy:\(agyBin)", "cli_bridge")
             }
-            if Self.isValidDirectAPIKey(subToken, for: .gemini) {
-                return (.gemini, Self.subscriptionBaseURL(for: .gemini), subToken)
+            if let geminiBin = ACPHostService.resolveAgentBinary(for: .geminiCLI) {
+                return (.gemini, "cli://gemini:\(geminiBin)", "cli_bridge")
             }
             if allowCrossProviderFallback,
                SubscriptionAuthManager.shared.isConnected(.thai_gemini_enterprise) || SubscriptionAuthManager.shared.isConnected(.aipass) {
@@ -2363,9 +2490,10 @@ final class AIClient: ObservableObject {
                                 try await streamAiPass(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, sessionCookie: requestKey, tools: tools, onToken: onToken, onToolCall: onToolCall)
                             case .gemini:
                                 let lower = activeModel.lowercased()
-                                if !lower.contains("gemini") && !lower.contains("gemma") {
+                                let isNativeGoogleModel = lower.contains("gemini") || lower.contains("gemma") || lower.contains("learnlm")
+                                if !isNativeGoogleModel && StreamableAIProvider.isDotminiCloudProxy(activeBaseURL) {
                                     let fallback = StreamableAIProvider.detect(from: activeModel)
-                                    if fallback != .gemini {
+                                    if fallback != .gemini && fallback != .omni {
                                         try await streamOpenAI(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, apiKey: requestKey, baseURL: fallback.directBaseURL, tools: tools, onToken: onToken, onToolCall: onToolCall)
                                     } else {
                                         try await streamGemini(prompt: safePrompt, attachments: resolvedAttachments, systemPrompt: systemPrompt, conversationHistory: trimmedHistory, model: activeModel, apiKey: requestKey, baseURL: activeBaseURL, tools: tools, onToken: onToken, onToolCall: onToolCall)
@@ -2534,7 +2662,13 @@ final class AIClient: ObservableObject {
     private nonisolated static func isUsableCodexFallbackToken(_ raw: String) -> Bool {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return false }
-        if s.hasPrefix("sk-") || s.hasPrefix("cli-oauth:") || s.hasPrefix("cli://") || s.hasPrefix("codeassist_oauth:") {
+        if s.hasPrefix("sk-") || s.hasPrefix("cli-oauth:") || s.hasPrefix("cli://")
+            || s.hasPrefix("codeassist_oauth:")
+            || s.hasPrefix("codex_cli_bridge:")
+            || s.hasPrefix("agy_cli_bridge:")
+            || s.hasPrefix("claude_cli_bridge:")
+            || s.hasPrefix("claude_web:")
+            || s.hasPrefix("gh_cli:") {
             return false
         }
         // Strictly reject browser cookie strings (never send `Bearer __Secure-...` or `key=value`)
@@ -2828,6 +2962,7 @@ final class AIClient: ObservableObject {
         tools: [[String: Any]]?,
         didRetryAuth: Bool = false,
         omitReasoning: Bool = false,
+        effortOverride: String? = nil,
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
     ) async throws {
@@ -3000,9 +3135,10 @@ final class AIClient: ObservableObject {
             "stream": true,
             "store": false
         ]
+        let resolvedCodexEffort = effortOverride ?? AIReasoningEffort.current.openAIReasoningEffort(for: model)
         if !omitReasoning {
             body["reasoning"] = [
-                "effort": AIReasoningEffort.current.openAIReasoningEffort,
+                "effort": resolvedCodexEffort,
                 "summary": "auto"
             ]
         }
@@ -3066,6 +3202,26 @@ final class AIClient: ObservableObject {
             }
             if (http.statusCode == 400 || http.statusCode == 403) && !omitReasoning &&
                (lowerErrBody.contains("reasoning") || lowerErrBody.contains("summary") || lowerErrBody.contains("effort") || lowerErrBody.contains("organization")) {
+                if resolvedCodexEffort == "xhigh" && effortOverride == nil {
+                    NSLog("⚠️ [executeCodexResponsesStream] HTTP %d reasoning effort 'xhigh' rejected on %@ — stepping down to 'high'", http.statusCode, model)
+                    try await executeCodexResponsesStream(
+                        prompt: prompt,
+                        attachments: attachments,
+                        systemPrompt: systemPrompt,
+                        conversationHistory: conversationHistory,
+                        model: model,
+                        fallbackModel: fallbackModel,
+                        token: token,
+                        accountId: accountId,
+                        tools: tools,
+                        didRetryAuth: didRetryAuth,
+                        omitReasoning: false,
+                        effortOverride: "high",
+                        onToken: onToken,
+                        onToolCall: onToolCall
+                    )
+                    return
+                }
                 NSLog("⚠️ [executeCodexResponsesStream] HTTP %d reasoning parameter rejected on %@ — retrying without reasoning", http.statusCode, model)
                 try await executeCodexResponsesStream(
                     prompt: prompt,
@@ -3079,6 +3235,7 @@ final class AIClient: ObservableObject {
                     tools: tools,
                     didRetryAuth: didRetryAuth,
                     omitReasoning: true,
+                    effortOverride: effortOverride,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
@@ -3090,6 +3247,7 @@ final class AIClient: ObservableObject {
                 try await streamHeadlessCLISubscription(
                     cliURI: "cli://codex:\(codexBin)",
                     prompt: prompt,
+                    attachments: attachments,
                     systemPrompt: systemPrompt,
                     conversationHistory: conversationHistory,
                     model: model,
@@ -3281,7 +3439,7 @@ final class AIClient: ObservableObject {
         } else if keyMode == "direct" {
             // ━━━ BYOK (DIRECT) MODE ━━━
             let specificKey = AIModelCatalog.resolveKey(provider.rawValue)
-            let legacyKey = UserDefaults.standard.string(forKey: "apiKey") ?? ""
+            let legacyKey = (provider == .openai) ? (UserDefaults.standard.string(forKey: "apiKey") ?? "") : ""
             let passedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasCustomURL = (provider == .custom) || StreamableAIProvider.hasCustomByokBaseURL(for: provider.rawValue)
             
@@ -3455,9 +3613,10 @@ final class AIClient: ObservableObject {
                 switch provider {
                 case .gemini:
                     let lower = resolvedModel.lowercased()
-                    if !lower.contains("gemini") && !lower.contains("gemma") {
+                    let isNativeGoogleModel = lower.contains("gemini") || lower.contains("gemma") || lower.contains("learnlm")
+                    if !isNativeGoogleModel && StreamableAIProvider.isDotminiCloudProxy(baseURL) {
                         let fallback = StreamableAIProvider.detect(from: resolvedModel)
-                        if fallback != .gemini {
+                        if fallback != .gemini && fallback != .omni {
                             return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: resolvedModel, apiKey: actualKey, baseURL: fallback.directBaseURL, tools: tools)
                         }
                     }
@@ -3610,9 +3769,6 @@ final class AIClient: ObservableObject {
         } else if isVertexEnterprise {
             if let authHeader = try await EnterpriseAIAuthService.shared.resolveVertexAuthorizationHeader() {
                 request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-            }
-            if !EnterpriseAIAuthService.shared.vertexProjectId.isEmpty {
-                request.setValue(EnterpriseAIAuthService.shared.vertexProjectId, forHTTPHeaderField: "x-goog-user-project")
             }
         } else if StreamableAIProvider.isDotminiCloudProxy(resolvedBaseURL) {
             request.setValue("macos", forHTTPHeaderField: "X-MicroCode-Client")
@@ -5229,6 +5385,7 @@ final class AIClient: ObservableObject {
         var maxTokensOverride: Int? = nil
         var omitToolChoice: Bool = false
         var omitReasoningEffort: Bool = false
+        var reasoningEffortOverride: String? = nil
         var useLegacyMaxTokens: Bool = false
         var forceDisableVision: Bool = false
         var forceXMLToolBridge: Bool = false
@@ -5570,10 +5727,12 @@ final class AIClient: ObservableObject {
         // TokenMe enforces a tiny ~512-token default cap (shared with `reasoning`) when `max_tokens` is omitted,
         // and supports up to 32,768 output tokens across all chat models. Always send an explicit budget.
         let requestedMaxTokens = maxTokensOverride ?? (isTokenMe ? 32768 : (isLocalTarget ? 4096 : maxOutputTokens(for: effectiveModel)))
+        let activeEffort = AIReasoningEffort.current
+        let resolvedOpenAIEffort = options.reasoningEffortOverride ?? activeEffort.openAIReasoningEffort(for: effectiveModel)
         if isOpenAIReasoning && !useLegacyMaxTokens {
             body["max_completion_tokens"] = requestedMaxTokens
-            if !omitReasoningEffort && !isLocalTarget {
-                body["reasoning_effort"] = AIReasoningEffort.current.openAIReasoningEffort
+            if !omitReasoningEffort && !isLocalTarget && AIModelCapabilities.supportsOpenAIReasoningEffort(effectiveModel) {
+                body["reasoning_effort"] = resolvedOpenAIEffort
             }
         } else if isReasoningNoTemp || (isOpenAIReasoning && useLegacyMaxTokens) {
             body["max_tokens"] = requestedMaxTokens
@@ -5582,6 +5741,18 @@ final class AIClient: ObservableObject {
                 ? AIModelCapabilities.defaultLocalCodingTemperature
                 : AIModelCapabilities.defaultCodingTemperature
             body["max_tokens"] = requestedMaxTokens
+            if !omitReasoningEffort && !isLocalTarget {
+                let lowerURL = baseURL.lowercased()
+                if lowerURL.contains("openrouter.ai") {
+                    body["reasoning"] = ["effort": activeEffort.openAIReasoningEffort]
+                } else if lowerURL.contains("api.x.ai") && lowerEffective.contains("grok-3-mini") {
+                    body["reasoning_effort"] = (activeEffort == .low) ? "low" : "high"
+                } else if lowerURL.contains("groq.com") && (lowerEffective.contains("gpt-oss") || lowerEffective.contains("qwen3")) {
+                    body["reasoning_effort"] = activeEffort.openAIReasoningEffort
+                } else if lowerURL.contains("perplexity.ai") && lowerEffective.contains("deep-research") {
+                    body["reasoning_effort"] = activeEffort.openAIReasoningEffort
+                }
+            }
         }
         
         if !useXMLToolBridge, let tools = tools, !tools.isEmpty, !baseURL.contains("perplexity.ai") {
@@ -5617,26 +5788,6 @@ final class AIClient: ObservableObject {
         let (bytes, response) = try await (customSession ?? URLSession.shared).bytes(for: request)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            // Same-provider Copilot compatibility fallback (`gpt-4.1`) on HTTP 400/404 works regardless of cross-provider `autoFailoverEnabled`.
-            if isCopilot && effectiveModel != "gpt-4.1" &&
-                (code == 400 || code == 404 || (code == 403 && AgentService.shared.autoFailoverEnabled)) {
-                NSLog("⚠️ [streamOpenAI] GitHub Copilot HTTP %d on %@ — same-provider fallback to Copilot gpt-4.1", code, effectiveModel)
-                AIStreamContext.recordFailoverNotice("Copilot `\(effectiveModel)` unavailable (HTTP \(code)) → `gpt-4.1`")
-                try await streamOpenAIWithOptions(
-                    prompt: prompt,
-                    attachments: attachments,
-                    systemPrompt: systemPrompt,
-                    conversationHistory: conversationHistory,
-                    model: "gpt-4.1",
-                    apiKey: apiKey,
-                    baseURL: baseURL,
-                    tools: tools,
-                    options: options,
-                    onToken: onToken,
-                    onToolCall: onToolCall
-                )
-                return
-            }
             if code == 401, customEndpointURL == nil, baseURL.contains("api.z.ai"),
                let altBase = Self.glmAlternateRegionBase(baseURL) {
                 NSLog("⚠️ [streamOpenAI] GLM HTTP 401 on Z.AI international — retrying BigModel (China) region")
@@ -5819,21 +5970,53 @@ final class AIClient: ObservableObject {
                 )
                 return
             }
-            // Fallback from `max_completion_tokens` + `reasoning_effort` to legacy `max_tokens` when an endpoint
-            // rejects modern reasoning parameters (must run BEFORE `requestedMaxTokens / 2` halving!).
+            // 1. Handle `reasoning_effort` / `reasoning` rejection FIRST without corrupting `max_completion_tokens`.
+            //    If `"xhigh"` was rejected, step down to `"high"` once before omitting `reasoning_effort` completely.
+            let mentionsReasoningParam = lowerErrText.contains("reasoning_effort")
+                || lowerErrText.contains("reasoning effort")
+                || lowerErrText.contains("\"reasoning\"")
+                || (lowerErrText.contains("reasoning") && lowerErrText.contains("effort"))
+            let mentionsMaxCompletion = lowerErrText.contains("max_completion_tokens")
+            if (code == 400 || code == 422),
+               !omitReasoningEffort,
+               mentionsReasoningParam,
+               !mentionsMaxCompletion {
+                var nextOptions = options
+                if resolvedOpenAIEffort == "xhigh" && options.reasoningEffortOverride == nil {
+                    nextOptions.reasoningEffortOverride = "high"
+                    NSLog("⚠️ [streamOpenAI] HTTP %d reasoning_effort 'xhigh' rejected on %@ (%@) — stepping down to 'high'", code, effectiveModel, baseURL)
+                } else {
+                    nextOptions.omitReasoningEffort = true
+                    NSLog("⚠️ [streamOpenAI] HTTP %d reasoning_effort rejected on %@ (%@) — retrying same model without reasoning_effort (preserving max_completion_tokens)", code, effectiveModel, baseURL)
+                }
+                try await streamOpenAIWithOptions(
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: model,
+                    apiKey: apiKey,
+                    baseURL: baseURL,
+                    tools: tools,
+                    options: nextOptions,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
+            }
+            // 2. Fallback from `max_completion_tokens` to legacy `max_tokens` only when `max_completion_tokens` itself is rejected
+            //    (must run BEFORE `requestedMaxTokens / 2` halving!).
             if (code == 400 || code == 422),
                isOpenAIReasoning,
                !useLegacyMaxTokens,
-               (lowerErrText.contains("max_completion_tokens") ||
-                lowerErrText.contains("reasoning_effort") ||
-                lowerErrText.contains("reasoning effort") ||
-                lowerErrText.contains("unsupported parameter") ||
-                lowerErrText.contains("unrecognized request argument") ||
-                lowerErrText.contains("extra inputs are not permitted")) {
+               (mentionsMaxCompletion ||
+                (omitReasoningEffort && (lowerErrText.contains("unsupported parameter") ||
+                                         lowerErrText.contains("unrecognized request argument") ||
+                                         lowerErrText.contains("extra inputs are not permitted")))) {
                 var nextOptions = options
                 nextOptions.useLegacyMaxTokens = true
                 nextOptions.omitReasoningEffort = true
-                NSLog("⚠️ [streamOpenAI] HTTP %d max_completion_tokens/reasoning_effort rejected on %@ (%@) — retrying with legacy max_tokens", code, effectiveModel, baseURL)
+                NSLog("⚠️ [streamOpenAI] HTTP %d max_completion_tokens rejected on %@ (%@) — retrying with legacy max_tokens", code, effectiveModel, baseURL)
                 try await streamOpenAIWithOptions(
                     prompt: prompt,
                     attachments: attachments,
@@ -5934,10 +6117,10 @@ final class AIClient: ObservableObject {
             }
             if (code == 400 || code == 422),
                !omitReasoningEffort,
-               (lowerErrText.contains("reasoning_effort") || lowerErrText.contains("reasoning effort")) {
+               (lowerErrText.contains("reasoning_effort") || lowerErrText.contains("reasoning effort") || lowerErrText.contains("reasoning")) {
                 var nextOptions = options
                 nextOptions.omitReasoningEffort = true
-                NSLog("⚠️ [streamOpenAI] HTTP %d reasoning_effort rejected on %@ (%@) — retrying same model without reasoning_effort", code, effectiveModel, baseURL)
+                NSLog("⚠️ [streamOpenAI] HTTP %d reasoning parameter rejected on %@ (%@) — retrying same model without reasoning", code, effectiveModel, baseURL)
                 try await streamOpenAIWithOptions(
                     prompt: prompt,
                     attachments: attachments,
@@ -5948,6 +6131,29 @@ final class AIClient: ObservableObject {
                     baseURL: baseURL,
                     tools: tools,
                     options: nextOptions,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
+            }
+            // Same-provider GitHub Copilot model-unavailability fallback (`gpt-4.1`) runs AFTER all parameter retries
+            // so a model-specific parameter rejection never silently downgrades the user's chosen model.
+            let copilotModelUnavailable = code == 404
+                || (code == 400 && (lowerErrText.contains("model") || lowerErrText.contains("not supported") || lowerErrText.contains("not available") || lowerErrText.contains("not found")))
+                || (code == 403 && AgentService.shared.autoFailoverEnabled)
+            if isCopilot && effectiveModel != "gpt-4.1" && copilotModelUnavailable {
+                NSLog("⚠️ [streamOpenAI] GitHub Copilot HTTP %d on %@ — same-provider fallback to Copilot gpt-4.1", code, effectiveModel)
+                AIStreamContext.recordFailoverNotice("Copilot `\(effectiveModel)` unavailable (HTTP \(code)) → `gpt-4.1`")
+                try await streamOpenAIWithOptions(
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: "gpt-4.1",
+                    apiKey: apiKey,
+                    baseURL: baseURL,
+                    tools: tools,
+                    options: options,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
@@ -6120,6 +6326,7 @@ final class AIClient: ObservableObject {
         customSession: URLSession? = nil,
         vertexAnthropicMode: Bool = false,
         omitThinking: Bool = false,
+        omitOutputConfig: Bool = false,
         customHeadersHook: ((inout URLRequest) -> Void)? = nil,
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
@@ -6403,14 +6610,19 @@ final class AIClient: ObservableObject {
         } else {
             body["model"] = effectiveModel
         }
+        let isDirectAnthropicAPI = !vertexAnthropicMode && customEndpointURL == nil && resolvedBaseURL.contains("api.anthropic.com")
         if enableThinking {
-            let budgetTokens = AIReasoningEffort.current.anthropicBudgetTokens(maxTokens: maxTokens)
+            let activeEffort = AIReasoningEffort.current
+            let budgetTokens = activeEffort.anthropicBudgetTokens(maxTokens: maxTokens)
             body["thinking"] = [
                 "type": "enabled",
                 "budget_tokens": budgetTokens
             ]
+            if isDirectAnthropicAPI && !omitOutputConfig,
+               let outputEffort = activeEffort.anthropicOutputEffort(for: effectiveModel) {
+                body["output_config"] = ["effort": outputEffort]
+            }
             // Enable interleaved thinking between tool calls on direct Anthropic Claude 4/5 models only.
-            let isDirectAnthropicAPI = !vertexAnthropicMode && customEndpointURL == nil && resolvedBaseURL.contains("api.anthropic.com")
             if isDirectAnthropicAPI && AIModelCapabilities.supportsAnthropicInterleavedThinking(effectiveModel) {
                 let existingBeta = request.value(forHTTPHeaderField: "anthropic-beta") ?? ""
                 let betaToken = "interleaved-thinking-2025-05-14"
@@ -6460,9 +6672,32 @@ final class AIClient: ObservableObject {
                 if errBody.count > 600 { break }
             }
             let lowerErr = errBody.lowercased()
-            if code == 400 && enableThinking &&
-                (lowerErr.contains("thinking") || lowerErr.contains("budget_tokens") || lowerErr.contains("interleaved") || lowerErr.contains("beta")) {
-                NSLog("⚠️ [streamAnthropic] HTTP 400 thinking/beta parameter rejected on %@ — retrying same model without thinking or interleaved beta header", effectiveModel)
+            let mentionsOutputConfig = lowerErr.contains("output_config") || lowerErr.contains("effort")
+            let mentionsThinking = lowerErr.contains("thinking") || lowerErr.contains("budget_tokens") || lowerErr.contains("interleaved") || lowerErr.contains("beta")
+            if code == 400 && enableThinking && !omitOutputConfig && mentionsOutputConfig && !mentionsThinking {
+                NSLog("⚠️ [streamAnthropic] HTTP 400 output_config/effort rejected on %@ — retrying same model with thinking preserved and output_config omitted", effectiveModel)
+                try await streamAnthropic(
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: model,
+                    apiKey: apiKey,
+                    baseURL: baseURL,
+                    tools: tools,
+                    customEndpointURL: customEndpointURL,
+                    customSession: customSession,
+                    vertexAnthropicMode: vertexAnthropicMode,
+                    omitThinking: false,
+                    omitOutputConfig: true,
+                    customHeadersHook: customHeadersHook,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
+            }
+            if code == 400 && enableThinking && (mentionsThinking || mentionsOutputConfig) {
+                NSLog("⚠️ [streamAnthropic] HTTP 400 thinking/effort/beta parameter rejected on %@ — retrying same model without thinking, output_config, or interleaved beta header", effectiveModel)
                 try await streamAnthropic(
                     prompt: prompt,
                     attachments: attachments,
@@ -6476,13 +6711,17 @@ final class AIClient: ObservableObject {
                     customSession: customSession,
                     vertexAnthropicMode: vertexAnthropicMode,
                     omitThinking: true,
+                    omitOutputConfig: true,
                     customHeadersHook: customHeadersHook,
                     onToken: onToken,
                     onToolCall: onToolCall
                 )
                 return
             }
-            if (code == 404 || code == 405 || code == 400) && !resolvedBaseURL.contains("api.anthropic.com") {
+            if (code == 404 || code == 405 || code == 400)
+                && !vertexAnthropicMode
+                && customEndpointURL == nil
+                && !resolvedBaseURL.contains("api.anthropic.com") {
                 NSLog("⚠️ [streamAnthropic] Custom Anthropic Base URL (%@) returned HTTP %d on /messages — retrying with OpenAI-compatible /chat/completions", resolvedBaseURL, code)
                 try await streamOpenAI(
                     prompt: prompt,
@@ -6708,9 +6947,6 @@ final class AIClient: ObservableObject {
             if let authHeader = try await EnterpriseAIAuthService.shared.resolveVertexAuthorizationHeader() {
                 request.setValue(authHeader, forHTTPHeaderField: "Authorization")
             }
-            if !EnterpriseAIAuthService.shared.vertexProjectId.isEmpty {
-                request.setValue(EnterpriseAIAuthService.shared.vertexProjectId, forHTTPHeaderField: "x-goog-user-project")
-            }
         }
         EnterpriseAIAuthService.shared.applyEnterpriseHeaders(to: &request)
         
@@ -6924,8 +7160,11 @@ final class AIClient: ObservableObject {
         }
         
         let effectiveModel = normalizeModelName(model, provider: StreamableAIProvider.detect(from: model, baseURL: baseURL), baseURL: baseURL)
+        let lowerEffective = effectiveModel.lowercased()
         let isReasoning = AIModelCapabilities.isOpenAIReasoningModel(effectiveModel)
+        let isReasoningNoTemp = lowerEffective.contains("reasoner") || lowerEffective.contains("deepseek-r1") || lowerEffective.hasPrefix("qwq")
         let isTokenMe = baseURL.contains("tokenme.limited")
+        let isLocalTarget = StreamableAIProvider.isLocalEndpoint(baseURL)
         let requestedMaxTokens = maxTokensOverride ?? (isTokenMe ? 32768 : maxOutputTokens(for: effectiveModel))
         var body: [String: Any] = [
             "model": effectiveModel,
@@ -6933,10 +7172,10 @@ final class AIClient: ObservableObject {
         ]
         if isReasoning && !useLegacyMaxTokens {
             body["max_completion_tokens"] = requestedMaxTokens
-            if !omitReasoningEffort && !StreamableAIProvider.isLocalEndpoint(baseURL) {
-                body["reasoning_effort"] = AIReasoningEffort.current.openAIReasoningEffort
+            if !omitReasoningEffort && !isLocalTarget && AIModelCapabilities.supportsOpenAIReasoningEffort(effectiveModel) {
+                body["reasoning_effort"] = AIReasoningEffort.current.openAIReasoningEffort(for: effectiveModel)
             }
-        } else if isReasoning && useLegacyMaxTokens {
+        } else if isReasoningNoTemp || (isReasoning && useLegacyMaxTokens) {
             body["max_tokens"] = requestedMaxTokens
         } else {
             body["temperature"] = AIModelCapabilities.defaultCodingTemperature
@@ -6972,13 +7211,19 @@ final class AIClient: ObservableObject {
         guard httpResponse.statusCode == 200 else {
             let raw = String(data: data, encoding: .utf8) ?? ""
             let lowerRaw = raw.lowercased()
+            let mentionsReasoningParam = lowerRaw.contains("reasoning_effort") || lowerRaw.contains("reasoning effort")
+            let mentionsMaxCompletion = lowerRaw.contains("max_completion_tokens")
+            if (httpResponse.statusCode == 400 || httpResponse.statusCode == 422),
+               !omitReasoningEffort,
+               mentionsReasoningParam,
+               !mentionsMaxCompletion {
+                return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: baseURL, tools: tools, maxTokensOverride: maxTokensOverride, omitReasoningEffort: true, useLegacyMaxTokens: useLegacyMaxTokens)
+            }
             if (httpResponse.statusCode == 400 || httpResponse.statusCode == 422),
                isReasoning,
                !useLegacyMaxTokens,
-               (lowerRaw.contains("max_completion_tokens") ||
-                lowerRaw.contains("reasoning_effort") ||
-                lowerRaw.contains("unsupported parameter") ||
-                lowerRaw.contains("unrecognized request argument")) {
+               (mentionsMaxCompletion ||
+                (omitReasoningEffort && (lowerRaw.contains("unsupported parameter") || lowerRaw.contains("unrecognized request argument")))) {
                 return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: baseURL, tools: tools, maxTokensOverride: maxTokensOverride, omitReasoningEffort: true, useLegacyMaxTokens: true)
             }
             if (httpResponse.statusCode == 400 || httpResponse.statusCode == 422),
@@ -7070,7 +7315,9 @@ final class AIClient: ObservableObject {
         model: String,
         apiKey: String,
         baseURL: String? = nil,
-        tools: [[String: Any]]?
+        tools: [[String: Any]]?,
+        omitThinking: Bool = false,
+        omitOutputConfig: Bool = false
     ) async throws -> (text: String, toolCalls: [AIToolCall]) {
         let resolvedBaseURL: String = {
             if let explicit = baseURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/")), !explicit.isEmpty {
@@ -7131,12 +7378,27 @@ final class AIClient: ObservableObject {
         }
         
         let effectiveModel = normalizeModelName(model, provider: .anthropic, baseURL: resolvedBaseURL)
+        let maxTokens = maxOutputTokens(for: effectiveModel)
+        let enableThinking = !omitThinking && AIModelCapabilities.canEnableAnthropicThinking(model: effectiveModel, maxTokens: maxTokens)
+        let isDirectAnthropicAPI = resolvedBaseURL.contains("api.anthropic.com")
         var body: [String: Any] = [
             "model": effectiveModel,
-            "max_tokens": maxOutputTokens(for: effectiveModel),
-            "temperature": AIModelCapabilities.defaultCodingTemperature,
+            "max_tokens": maxTokens,
             "messages": apiMessages
         ]
+        if enableThinking {
+            let activeEffort = AIReasoningEffort.current
+            body["thinking"] = [
+                "type": "enabled",
+                "budget_tokens": activeEffort.anthropicBudgetTokens(maxTokens: maxTokens)
+            ]
+            if isDirectAnthropicAPI && !omitOutputConfig,
+               let outputEffort = activeEffort.anthropicOutputEffort(for: effectiveModel) {
+                body["output_config"] = ["effort": outputEffort]
+            }
+        } else {
+            body["temperature"] = AIModelCapabilities.defaultCodingTemperature
+        }
         
         // Anthropic Prompt Caching on the stable system-prompt prefix
         if let sys = systemPrompt, !sys.isEmpty {
@@ -7171,10 +7433,21 @@ final class AIClient: ObservableObject {
         }
         
         guard httpResponse.statusCode == 200 else {
+            let raw = String(data: data, encoding: .utf8) ?? ""
+            let lowerRaw = raw.lowercased()
+            if httpResponse.statusCode == 400 && enableThinking {
+                let mentionsOutputConfig = lowerRaw.contains("output_config") || lowerRaw.contains("effort")
+                let mentionsThinking = lowerRaw.contains("thinking") || lowerRaw.contains("budget_tokens") || lowerRaw.contains("beta")
+                if !omitOutputConfig && mentionsOutputConfig && !mentionsThinking {
+                    return try await syncAnthropic(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: baseURL, tools: tools, omitThinking: false, omitOutputConfig: true)
+                }
+                if mentionsThinking || mentionsOutputConfig {
+                    return try await syncAnthropic(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: apiKey, baseURL: baseURL, tools: tools, omitThinking: true, omitOutputConfig: true)
+                }
+            }
             if (httpResponse.statusCode == 404 || httpResponse.statusCode == 405 || httpResponse.statusCode == 400) && !resolvedBaseURL.contains("api.anthropic.com") {
                 return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: effectiveModel, apiKey: apiKey, baseURL: resolvedBaseURL, tools: tools)
             }
-            let raw = String(data: data, encoding: .utf8) ?? ""
             let errorText = Self.extractOpenAICompatibleErrorMessage(from: raw)
                 ?? (raw.isEmpty ? "HTTP status \(httpResponse.statusCode)" : String(raw.prefix(400)))
             throw NSError(domain: "AIClient", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "API error (\(httpResponse.statusCode)): \(errorText)"])
@@ -8251,9 +8524,9 @@ final class AIClient: ObservableObject {
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)? = nil
     ) async throws {
-        let activeSub = UserDefaults.standard.string(forKey: "subscriptionActiveProvider") ?? ""
-        let isThaiEnterpriseActive = (activeSub == SubscriptionProviderType.thai_gemini_enterprise.rawValue && SubscriptionAuthManager.shared.isConnected(.thai_gemini_enterprise))
-            || SubscriptionAuthManager.isThaiGeminiEnterpriseSession(sessionCookie)
+        // Only route to Thai Gemini Enterprise when the resolved session token itself is a Vertex AI Search session
+        // or the requested model is an exclusive Thai Enterprise agent — never hijack explicit `.aipass` requests via global UserDefaults.
+        let isThaiEnterpriseActive = SubscriptionAuthManager.isThaiGeminiEnterpriseSession(sessionCookie)
             || model.lowercased().hasPrefix("gemini-4-argon-deep-research")
             || model.lowercased().hasPrefix("gemini-4-argon-notebook")
 
@@ -9160,6 +9433,8 @@ final class AIClient: ObservableObject {
         model: String,
         tools: [[String: Any]]?,
         didRetryLiveModelRefresh: Bool = false,
+        claudeEffortOverride: String? = nil,
+        didRetryClaudeFallback: Bool = false,
         onToken: @escaping (String) -> Void,
         onToolCall: ((AIToolCall) -> Void)?
     ) async throws {
@@ -9217,28 +9492,38 @@ final class AIClient: ObservableObject {
         // Its built-in permission bypass is passed only when MicroCode itself runs in YOLO (full-auto) mode.
         // Always pipe `fullPrompt` via stdinPipe instead of argv to prevent `ARG_MAX` / `E2BIG` crashes on large prompts.
         let cliFullAuto = await MainActor.run { ToolApprovalManager.shared.mode == .yolo }
+        let activeEffort = AIReasoningEffort.current
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         var resolvedAGYSlug = ""
+        var resolvedClaudeModelName = ""
+        var resolvedClaudeEffort: String? = nil
         let args: [String]
         switch kind {
         case "claude":
-            let lower = trimmedModel.lowercased()
+            let baseClaudeModel = AIModelCapabilities.stripEffortSuffix(from: trimmedModel)
+            let lower = baseClaudeModel.lowercased()
             let resolvedClaudeModel: String
-            if lower.hasPrefix("claude-"),
-               !lower.contains("@"),
-               !lower.contains(" "),
-               !lower.contains("5-5") {
-                resolvedClaudeModel = trimmedModel
-            } else if lower.contains("fable") {
-                resolvedClaudeModel = "fable"
-            } else if lower.contains("opus") {
-                resolvedClaudeModel = "opus"
-            } else if lower.contains("haiku") {
-                resolvedClaudeModel = "haiku"
+            if lower == "opus" || lower == "sonnet" || lower == "haiku" || lower == "fable" {
+                resolvedClaudeModel = lower
+            } else if lower.hasPrefix("claude-"),
+                      !lower.contains("@"),
+                      !lower.contains(" "),
+                      !lower.contains("5-5") {
+                resolvedClaudeModel = baseClaudeModel
             } else {
-                resolvedClaudeModel = "sonnet"
+                resolvedClaudeModel = AIModelCapabilities.claudeFamilyAlias(for: baseClaudeModel) ?? "sonnet"
             }
-            args = ["-p", "--tools", "", "--output-format", "stream-json", "--include-partial-messages", "--verbose", "--model", resolvedClaudeModel]
+            resolvedClaudeModelName = resolvedClaudeModel
+            if let override = claudeEffortOverride {
+                resolvedClaudeEffort = (override.isEmpty || resolvedClaudeModel.lowercased().contains("haiku")) ? nil : override
+            } else {
+                resolvedClaudeEffort = activeEffort.claudeCLIEffort(for: resolvedClaudeModel)
+            }
+            var cArgs = ["-p", "--tools", "", "--output-format", "stream-json", "--include-partial-messages", "--verbose", "--model", resolvedClaudeModel]
+            if let eff = resolvedClaudeEffort, !eff.isEmpty {
+                cArgs += ["--effort", eff]
+            }
+            args = cArgs
         case "agy":
             // `agy --print` ALWAYS requires a valid live `--model <id>` from `agy models` (omitting `--model`
             // fails with `failed to construct executor: plan model not specified; you must specify a valid model`).
@@ -9249,7 +9534,7 @@ final class AIClient: ObservableObject {
                 await LocalEcosystemDiscovery.shared.refreshLiveModels(for: "agy", force: liveAGY.isEmpty)
                 liveAGY = ACPLiveModelRegistry.ids(for: "agy")
             }
-            let slug = ACPAgentSession.resolveLiveAGYModel(trimmedModel, liveModels: liveAGY)
+            let slug = ACPAgentSession.resolveLiveAGYModel(trimmedModel, liveModels: liveAGY, preferredEffort: activeEffort)
                 ?? ACPAgentSession.normalizeAGYModel(trimmedModel)
             resolvedAGYSlug = slug
             let permissionArgs = cliFullAuto ? ["--dangerously-skip-permissions"] : []
@@ -9277,14 +9562,26 @@ final class AIClient: ObservableObject {
             args = gArgs
         case "codex":
             var cArgs = ["exec", "--json", "--skip-git-repo-check"]
-            let lowerModel = trimmedModel.lowercased()
+            if cliFullAuto {
+                cArgs.append("--full-auto")
+            }
+            let strippedCodexModel: String = {
+                let lower = trimmedModel.lowercased()
+                if lower.hasPrefix("openai/") {
+                    return String(trimmedModel.dropFirst("openai/".count))
+                }
+                return trimmedModel
+            }()
+            let lowerModel = strippedCodexModel.lowercased()
             let isOpenAICodexModel = !lowerModel.isEmpty
                 && !lowerModel.contains("claude")
                 && !lowerModel.contains("gemini")
                 && (lowerModel.hasPrefix("gpt-") || lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4") || lowerModel.contains("codex"))
             if isOpenAICodexModel {
-                cArgs += ["-m", trimmedModel]
+                cArgs += ["-m", strippedCodexModel]
             }
+            let codexEffort = activeEffort.openAIReasoningEffort(for: strippedCodexModel.isEmpty ? "codex" : strippedCodexModel)
+            cArgs += ["-c", "model_reasoning_effort=\"\(codexEffort)\""]
             cArgs.append("-")
             args = cArgs
         default:
@@ -9342,6 +9639,13 @@ final class AIClient: ObservableObject {
                 env.removeValue(forKey: "OPENAI_API_KEY")
                 env.removeValue(forKey: "GEMINI_API_KEY")
                 env.removeValue(forKey: "GOOGLE_API_KEY")
+                if kind == "claude" {
+                    if let eff = resolvedClaudeEffort, !eff.isEmpty {
+                        env["CLAUDE_CODE_EFFORT_LEVEL"] = eff
+                    } else {
+                        env.removeValue(forKey: "CLAUDE_CODE_EFFORT_LEVEL")
+                    }
+                }
                 proc.environment = env
 
                 let outQueue = DispatchQueue(label: "com.dotmini.microcode.clibridge.stdout")
@@ -9555,7 +9859,7 @@ final class AIClient: ObservableObject {
                 // Force-refresh live `agy models` and retry with a guaranteed valid live model slug (NEVER omit `--model`)
                 await LocalEcosystemDiscovery.shared.refreshLiveModels(for: "agy", force: true)
                 let freshLive = ACPLiveModelRegistry.ids(for: "agy")
-                let retrySlug = ACPAgentSession.resolveLiveAGYModel(trimmedModel, liveModels: freshLive)
+                let retrySlug = ACPAgentSession.resolveLiveAGYModel(trimmedModel, liveModels: freshLive, preferredEffort: activeEffort)
                     ?? freshLive.first(where: { !$0.lowercased().contains("orchestrator") })
                     ?? freshLive.first
                 if let retrySlug, !retrySlug.isEmpty, retrySlug != resolvedAGYSlug {
@@ -9574,6 +9878,57 @@ final class AIClient: ObservableObject {
                     )
                     return
                 }
+            }
+        }
+
+        if kind == "claude", !didRetryClaudeFallback, collected.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let combinedErr = ((collected.cliError ?? "") + "\n" + collected.stderr).lowercased()
+            let effortError = combinedErr.contains("effort")
+                || combinedErr.contains("unknown option")
+                || combinedErr.contains("unrecognized option")
+            let modelError = combinedErr.contains("model")
+                && (combinedErr.contains("not found") || combinedErr.contains("not available")
+                    || combinedErr.contains("does not exist") || combinedErr.contains("invalid")
+                    || combinedErr.contains("unsupported") || combinedErr.contains("access"))
+
+            if effortError, let currentEff = resolvedClaudeEffort {
+                let nextEffort = (currentEff == "max" && !combinedErr.contains("unknown option") && !combinedErr.contains("unrecognized option"))
+                    ? "high"
+                    : ""
+                NSLog("⚠️ [streamHeadlessCLISubscription] claude rejected --effort '%@' on '%@' — retrying with effort='%@'", currentEff, resolvedClaudeModelName, nextEffort.isEmpty ? "default" : nextEffort)
+                try await streamHeadlessCLISubscription(
+                    cliURI: cliURI,
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: resolvedClaudeModelName,
+                    tools: tools,
+                    didRetryLiveModelRefresh: didRetryLiveModelRefresh,
+                    claudeEffortOverride: nextEffort,
+                    didRetryClaudeFallback: true,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
+            } else if modelError, resolvedClaudeModelName.lowercased().hasPrefix("claude-") {
+                let alias = AIModelCapabilities.claudeFamilyAlias(for: resolvedClaudeModelName) ?? "sonnet"
+                NSLog("⚠️ [streamHeadlessCLISubscription] claude rejected model '%@' — retrying with CLI alias '%@'", resolvedClaudeModelName, alias)
+                try await streamHeadlessCLISubscription(
+                    cliURI: cliURI,
+                    prompt: prompt,
+                    attachments: attachments,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: conversationHistory,
+                    model: alias,
+                    tools: tools,
+                    didRetryLiveModelRefresh: didRetryLiveModelRefresh,
+                    claudeEffortOverride: claudeEffortOverride,
+                    didRetryClaudeFallback: true,
+                    onToken: onToken,
+                    onToolCall: onToolCall
+                )
+                return
             }
         }
 

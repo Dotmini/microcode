@@ -2659,6 +2659,18 @@ struct MicroCodeModelPickerPopover: View {
         return false
     }
 
+    private var acpDetailSupportsEffort: Bool {
+        guard case .acp(let engineID) = selectedSource else { return false }
+        if ["claude_code", "agy", "codex", "gemini_cli", "opencode", "aider"].contains(engineID) {
+            return true
+        }
+        // Dynamically enable Effort controls for ANY ACP agent advertising a live `thought_level`/`effort` configOption
+        return acpHost.sessions.values.contains { session in
+            session.config.type.engineId == engineID
+                && ACPSessionSetup.effortOption(in: session.configOptions) != nil
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             topSearchBar
@@ -2695,6 +2707,9 @@ struct MicroCodeModelPickerPopover: View {
             Task {
                 await LocalEcosystemDiscovery.shared.refreshLiveModels(for: "agy", force: false)
                 await LocalEcosystemDiscovery.shared.refreshLiveModels(for: "opencode", force: false)
+                if isACPActive && !appState.aiProvider.isEmpty {
+                    await LocalEcosystemDiscovery.shared.refreshLiveModels(for: appState.aiProvider, force: false)
+                }
             }
         }
     }
@@ -2774,7 +2789,9 @@ struct MicroCodeModelPickerPopover: View {
                                 brandKey: engine.id,
                                 systemIcon: nil,
                                 title: engine.name,
-                                statusDot: Color(red: 0.22, green: 0.78, blue: 0.56),
+                                statusDot: engine.isAuthenticated
+                                    ? Color(red: 0.22, green: 0.78, blue: 0.56)
+                                    : Color.orange.opacity(0.85),
                                 isActiveNow: isACPActive && appState.aiProvider == engine.id
                             )
                         }
@@ -2797,13 +2814,18 @@ struct MicroCodeModelPickerPopover: View {
                             )
                         }
                         ForEach(onlineLocalServers, id: \.endpoint) { srv in
+                            let isThisLocalActive = currentKeyMode == "local" && (
+                                onlineLocalServers.count == 1
+                                || LocalLLMService.cachedEndpoint == srv.endpoint
+                                || appState.aiModel.hasPrefix("\(srv.endpoint)||")
+                            )
                             railRow(
                                 source: .local(srv.endpoint),
                                 brandKey: srv.type.brandKey,
                                 systemIcon: nil,
                                 title: srv.displayName,
                                 statusDot: Color(red: 0.22, green: 0.78, blue: 0.56),
-                                isActiveNow: currentKeyMode == "local"
+                                isActiveNow: isThisLocalActive
                             )
                         }
                         ForEach(enterprise.profiles, id: \.id) { prof in
@@ -3148,7 +3170,11 @@ struct MicroCodeModelPickerPopover: View {
             detailHeader(
                 brandKey: engineID,
                 title: engine?.name ?? engineID,
-                subtitle: models.isEmpty ? "ACP CLI" : "\(models.count) models"
+                subtitle: models.isEmpty ? "ACP CLI" : "\(models.count) models",
+                customAction: {
+                    isPresented = false
+                    onPromptCustomModel(engineID, false)
+                }
             )
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
@@ -3261,7 +3287,10 @@ struct MicroCodeModelPickerPopover: View {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(models, id: \.id) { m in
                         let pinnedId = "\(endpoint)||\(m.id)"
-                        let isSelected = currentKeyMode == "local" && (appState.aiModel == pinnedId || appState.aiModel == m.id)
+                        let endpointMatches = (onlineLocalServers.count == 1)
+                            || (LocalLLMService.cachedEndpoint == endpoint)
+                            || appState.aiModel.hasPrefix("\(endpoint)||")
+                        let isSelected = currentKeyMode == "local" && (appState.aiModel == pinnedId || (endpointMatches && appState.aiModel == m.id))
                         modelRow(
                             rowID: "local-\(endpoint)-\(m.id)",
                             brandKey: srv?.type.brandKey ?? "local",
@@ -3420,18 +3449,27 @@ struct MicroCodeModelPickerPopover: View {
                 matchesQuery($0.baseName, ModelPickerLabelFormatter.shortProviderTag(for: prov), $0.defaultModel.modelID)
             }
         }
-        let acpMatches: [(engine: EcosystemEngineInfo, model: AIModelDefinition)] = installedACPEngines.flatMap { eng in
-            eng.models.filter { matchesQuery($0.name, eng.name, $0.id, "acp") }.map { (eng, $0) }
+        let acpMatches: [(id: String, engine: EcosystemEngineInfo, model: AIModelDefinition)] = installedACPEngines.flatMap { eng in
+            eng.models.filter { matchesQuery($0.name, eng.name, $0.id, "acp") }.map { ("\(eng.id)|\($0.id)", eng, $0) }
         }
-        let byokMatches: [(prov: AIProviderDefinition, model: AIModelDefinition)] = configuredBYOKProviders.flatMap { prov in
-            catalog.models(for: prov.id).filter { matchesQuery($0.name, prov.name, $0.id) }.map { (prov, $0) }
+        let byokMatches: [(id: String, prov: AIProviderDefinition, model: AIModelDefinition)] = configuredBYOKProviders.flatMap { prov in
+            catalog.models(for: prov.id).filter { matchesQuery($0.name, prov.name, $0.id) }.map { ("\(prov.id)|\($0.id)", prov, $0) }
         }
+        let localMatches: [(id: String, server: DetectedLLMServer, model: LocalLLMModel)] = onlineLocalServers.flatMap { srv in
+            srv.models.filter { matchesQuery($0.displayName, $0.id, srv.displayName, "local") }.map { ("\(srv.endpoint)|\($0.id)", srv, $0) }
+        }
+        let enterpriseMatches: [(id: String, profile: EnterpriseAPIProfile, modelID: String)] = enterprise.profiles.flatMap { prof in
+            prof.availableModels.filter { matchesQuery($0, prof.name, prof.dialect.shortTitle, "enterprise") }.map { ("\(prof.id)|\($0)", prof, $0) }
+        }
+        let cloudMatches: [AIModelDefinition] = (SupabaseAuthService.shared.session != nil)
+            ? catalog.dotminiCloudModels.filter { matchesQuery($0.name, $0.id, "cloud", "dotmini") }
+            : []
 
         return VStack(alignment: .leading, spacing: 0) {
             detailHeader(brandKey: nil, title: "Search Results", subtitle: "\"\(searchText)\"")
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    if subMatches.isEmpty && acpMatches.isEmpty && byokMatches.isEmpty {
+                    if subMatches.isEmpty && acpMatches.isEmpty && byokMatches.isEmpty && localMatches.isEmpty && enterpriseMatches.isEmpty && cloudMatches.isEmpty {
                         Text("No matching connected models")
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
@@ -3453,10 +3491,10 @@ struct MicroCodeModelPickerPopover: View {
                                 isPresented = false
                             }
                         }
-                        ForEach(acpMatches, id: \.model.id) { item in
+                        ForEach(acpMatches, id: \.id) { item in
                             let isSelected = isACPActive && appState.aiProvider == item.engine.id && appState.aiModel == item.model.id
                             modelRow(
-                                rowID: "s-acp-\(item.engine.id)-\(item.model.id)",
+                                rowID: "s-acp-\(item.id)",
                                 brandKey: item.engine.id,
                                 title: ModelPickerLabelFormatter.cleanModelName(item.model.name, stripProviderPrefix: true, stripEffort: false),
                                 trailingTag: "\(item.engine.name) · ACP",
@@ -3466,16 +3504,56 @@ struct MicroCodeModelPickerPopover: View {
                                 isPresented = false
                             }
                         }
-                        ForEach(byokMatches, id: \.model.id) { item in
+                        ForEach(byokMatches, id: \.id) { item in
                             let isSelected = currentKeyMode == "direct" && appState.aiProvider == item.prov.id && appState.aiModel == item.model.id
                             modelRow(
-                                rowID: "s-byok-\(item.prov.id)-\(item.model.id)",
+                                rowID: "s-byok-\(item.id)",
                                 brandKey: item.prov.id,
                                 title: ModelPickerLabelFormatter.cleanModelName(item.model.name, stripProviderPrefix: true, stripEffort: false),
                                 trailingTag: ModelPickerLabelFormatter.cleanProviderName(item.prov.name),
                                 isSelected: isSelected
                             ) {
                                 onSelectBYOK(item.prov.id, item.model.id)
+                                isPresented = false
+                            }
+                        }
+                        ForEach(localMatches, id: \.id) { item in
+                            let pinnedId = "\(item.server.endpoint)||\(item.model.id)"
+                            let isSelected = currentKeyMode == "local" && (appState.aiModel == pinnedId || appState.aiModel == item.model.id)
+                            modelRow(
+                                rowID: "s-local-\(item.id)",
+                                brandKey: item.server.type.brandKey,
+                                title: item.model.displayName,
+                                trailingTag: item.server.displayName,
+                                isSelected: isSelected
+                            ) {
+                                onSelectLocal(item.model.id, item.server.endpoint, onlineLocalServers.count > 1)
+                                isPresented = false
+                            }
+                        }
+                        ForEach(enterpriseMatches, id: \.id) { item in
+                            let isSelected = currentKeyMode == "enterprise" && enterprise.activeProfileID == item.profile.id && appState.aiModel == item.modelID
+                            modelRow(
+                                rowID: "s-ent-\(item.id)",
+                                brandKey: item.profile.dialect.brandIconKey,
+                                title: ModelPickerLabelFormatter.cleanModelName(item.modelID, stripProviderPrefix: true, stripEffort: false),
+                                trailingTag: item.profile.name,
+                                isSelected: isSelected
+                            ) {
+                                onSelectEnterprise(item.profile.id, item.modelID)
+                                isPresented = false
+                            }
+                        }
+                        ForEach(cloudMatches, id: \.id) { m in
+                            let isSelected = currentKeyMode == "cloud" && appState.aiModel == m.id
+                            modelRow(
+                                rowID: "s-cloud-\(m.id)",
+                                brandKey: m.provider,
+                                title: ModelPickerLabelFormatter.cleanModelName(m.name, stripProviderPrefix: true, stripEffort: false),
+                                trailingTag: "Cloud",
+                                isSelected: isSelected
+                            ) {
+                                onSelectCloud(m.provider, m.id)
                                 isPresented = false
                             }
                         }
@@ -3491,7 +3569,7 @@ struct MicroCodeModelPickerPopover: View {
 
     private var rightBottomBar: some View {
         HStack(spacing: 8) {
-            if !isShowingACPDetail {
+            if !isShowingACPDetail || acpDetailSupportsEffort {
                 Text("Effort")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
@@ -3631,8 +3709,13 @@ struct MicroCodeModelPickerPopover: View {
         if currentKeyMode == "direct", configuredBYOKProviders.contains(where: { $0.id == appState.aiProvider }) {
             return .byok(appState.aiProvider)
         }
-        if currentKeyMode == "local", let firstSrv = onlineLocalServers.first {
-            return .local(firstSrv.endpoint)
+        if currentKeyMode == "local" {
+            if let activeSrv = onlineLocalServers.first(where: { $0.endpoint == LocalLLMService.cachedEndpoint }) {
+                return .local(activeSrv.endpoint)
+            }
+            if let firstSrv = onlineLocalServers.first {
+                return .local(firstSrv.endpoint)
+            }
         }
         if currentKeyMode == "enterprise", !enterprise.activeProfileID.isEmpty {
             return .enterprise(enterprise.activeProfileID)
@@ -3662,14 +3745,28 @@ struct MicroCodeModelPickerPopover: View {
     }
 
     private func syncTieredModelForEffort(_ effort: AIReasoningEffort) {
-        guard currentKeyMode == "subscription" else { return }
-        let prov = subscriptionAuth.activeProvider
-        let dedup = ModelPickerLabelFormatter.deduplicate(prov.modelInfos)
-        if let activeEntry = dedup.first(where: { $0.allModelIDs.contains(appState.aiModel) }) {
-            let matched = activeEntry.resolvedModel(for: effort)
-            if matched.modelID != appState.aiModel {
-                onSelectSubscription(matched)
+        if currentKeyMode == "subscription" {
+            let prov = subscriptionAuth.activeProvider
+            let dedup = ModelPickerLabelFormatter.deduplicate(prov.modelInfos)
+            if let activeEntry = dedup.first(where: { $0.allModelIDs.contains(appState.aiModel) }) {
+                let matched = activeEntry.resolvedModel(for: effort)
+                if matched.modelID != appState.aiModel {
+                    onSelectSubscription(matched)
+                }
             }
+            return
+        }
+        if isACPActive {
+            if appState.aiProvider == "agy" {
+                let liveAGY = ACPLiveModelRegistry.ids(for: "agy")
+                let base = AIModelCapabilities.stripEffortSuffix(from: appState.aiModel)
+                if !liveAGY.isEmpty,
+                   let resolved = ACPAgentSession.resolveLiveAGYModel(base, liveModels: liveAGY, preferredEffort: effort),
+                   resolved != appState.aiModel {
+                    onSelectACP("agy", resolved)
+                }
+            }
+            acpHost.activeSession?.selectEffort(effort)
         }
     }
 

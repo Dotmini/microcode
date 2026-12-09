@@ -22,8 +22,8 @@
 
 <p align="center">
   <a href="https://microcode.dotmini.net"><strong>🌐 Official Website</strong></a> ·
-  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.48)</strong></a> ·
-  <a href="#whats-new-in-v2548"><strong>What's New in v2.5.48</strong></a> ·
+  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.49)</strong></a> ·
+  <a href="#whats-new-in-v2549"><strong>What's New in v2.5.49</strong></a> ·
   <a href="#performance-memory--resource-architecture"><strong>Performance &amp; Benchmarks</strong></a> ·
   <a href="#operational-modes--competitive-advantages"><strong>Operational Modes</strong></a> ·
   <a href="#built-in-mcp-server-tool-surface"><strong>MCP Tool Reference</strong></a> ·
@@ -41,7 +41,7 @@ Every modern IDE is built on Electron — a web browser pretending to be a nativ
 
 We built a **fully native macOS IDE from scratch** using SwiftUI, AppKit, Objective-C++, Rust, and Metal (alongside a native WPF Windows edition in `Windows/MicroCodeNative`). The result is an autonomous AI workstation that launches in under a second, runs at a fraction of Electron's memory footprint, exposes **35+ native IDE tools over MCP**, and feels like a first-class macOS application.
 
-| Metric | MicroCode (`v2.5.48` Measured on macOS) | Typical Electron IDEs |
+| Metric | MicroCode (`v2.5.49` Measured on macOS) | Typical Electron IDEs |
 |:---|:---|:---|
 | **Cold startup time** | `< 1s` | `3–8s` |
 | **Active Agent Chat footprint** | **`120.9 MB`** physical footprint (`148.6 MB` peak) | `400–1,200 MB+` |
@@ -54,9 +54,21 @@ We built a **fully native macOS IDE from scratch** using SwiftUI, AppKit, Object
 
 ---
 
-## What's New in v2.5.48
+## What's New in v2.5.49
 
-### 1. Deep Performance, Memory & Crash Hardening (`-79.9%` Idle Combined RAM)
+### 1. Full Multi-Provider Subscriptions, Claude Pro/Max/Team & All 13 ACP CLI Agents Hardening
+- **Claude Pro / Max / Team (`claude auth login`) First-Class Support**:
+  - `SubscriptionAuthManager` now resolves `claude_cli_bridge:` and Claude Web Sessions directly via Anthropic `/v1/models` (non-interactive macOS Keychain / `~/.claude/.credentials.json` OAuth), live `claude-code-acp` models, or verified CLI aliases (`opus`, `sonnet`, `haiku`) — eliminating `"No live Claude model endpoint available"` on machines without `agy`.
+  - Smart ACP model alias/family resolution (`opus` ↔ `claude-opus-*`, `provider/model`, `model/effort`, `4.5 ↔ 4-5`) prevents Claude Pro and ACP sessions from getting locked onto a single fallback model.
+- **End-to-End Reasoning Effort (`Low | Med | High | Max`) Propagation**:
+  - Wired across Claude Code CLI (`--effort` + `CLAUDE_CODE_EFFORT_LEVEL` with auto `max → high` fallback), Anthropic Messages API (`output_config.effort` on Claude 4.5–5.x, split retry preserving `thinking`), OpenAI & ChatGPT Codex (`"xhigh"` for `.max` on Codex / GPT-5.2+ / GPT-5.6 / GPT-6 + `-c model_reasoning_effort=...`), OpenCode (`--variant` + `--thinking`), AWS Bedrock Converse (`additionalModelRequestFields.thinking`), Gemini 3.1 Pro+, OpenRouter, Grok, Groq, Perplexity, and ACP `session/set_config_option` (`thought_level` / `effort`) with dynamic Effort controls right inside the Model Picker and composer pill.
+  - Fixed OpenAI / Copilot HTTP 400 retry traps so `reasoning_effort` rejections never corrupt `max_completion_tokens` or prematurely downgrade GitHub Copilot to `gpt-4.1`.
+- **17 Subscription Portals & All 13 External ACP Harnesses Audited & Fixed**:
+  - Isolated all 17 API-key-backed Subscription portals from `aiKeyMode` / BYOK catalogs, retained curated official models for Perplexity & MiniMax (`.noListEndpoint`), fixed GLM Coding Plan + region routing, GitHub Copilot Keychain/headers, Gemini BYOK custom base URL, Zed quote-aware JSONC parsing, ACP 15s timeout loop prevention, and full model forwarding for Cline, Aider, Qwen Code, Copilot, Codex, Gemini CLI, and OpenCode (`agy acp --login`).
+- **Cleaner Native macOS Agent Interface**:
+  - Replaced generic `sparkles` star icons across the `[ Agent | Work | Editor ]` surface switcher, `[ Agent | Files ]` sidebar toggle, and Agent workflows with crisp native macOS monochrome iconography (`terminal`, `doc.plaintext`, `list.bullet.rectangle`, `slider.horizontal.3`).
+
+### 2. Deep Performance, Memory & Crash Hardening (`-79.9%` Idle Combined RAM — carried forward from `v2.5.48`)
 Live macOS profiling (`footprint`, `vmmap`, `heap`, `sample`) and a full Swift/Python/Rust audit drove major runtime efficiency improvements across both the macOS app and embedded Rust backend:
 
 | Runtime Metric (Verified Live on macOS) | Before (`v2.5.47`) | After (`v2.5.48`) | Delta |
@@ -610,14 +622,14 @@ MicroCode ships with a built-in **Model Context Protocol (MCP)** server (`mcp-se
 
 ### Install from Release
 
-Download directly from our official portal at [**microcode.dotmini.net**](https://microcode.dotmini.net) or from [**GitHub Releases (v2.5.48)**](https://github.com/Dotmini/microcode/releases/tag/v2.5.48):
+Download directly from our official portal at [**microcode.dotmini.net**](https://microcode.dotmini.net) or from [**GitHub Releases (v2.5.49)**](https://github.com/Dotmini/microcode/releases/tag/v2.5.49):
 
 | Package | Architecture | Direct Download Link |
 |:---|:---:|:---|
-| 💿 **macOS Disk Image (DMG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.48 DMG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.48) |
-| 📦 **Component Installer (PKG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.48 PKG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.48) |
-| 🪟 **Windows Native Installer** | Windows x64 (WPF Native) | [**Download MicroCode v2.5.48 Windows**](https://github.com/Dotmini/microcode/releases/tag/v2.5.48) |
-| 📄 **Cryptographic Checksums** | All (`SHA256SUMS.txt`) | [**View v2.5.48 Release Checksums**](https://github.com/Dotmini/microcode/releases/tag/v2.5.48) |
+| 💿 **macOS Disk Image (DMG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.49 DMG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.49) |
+| 📦 **Component Installer (PKG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.49 PKG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.49) |
+| 🪟 **Windows Native Installer** | Windows x64 (WPF Native) | [**Download MicroCode v2.5.49 Windows**](https://github.com/Dotmini/microcode/releases/tag/v2.5.49) |
+| 📄 **Cryptographic Checksums** | All (`SHA256SUMS.txt`) | [**View v2.5.49 Release Checksums**](https://github.com/Dotmini/microcode/releases/tag/v2.5.49) |
 
 > **System Requirements**: macOS 13.0 (Ventura) or later · Native on Apple Silicon (M1/M2/M3/M4/M5) · Windows 10/11 x64 for WPF Native edition.  
 > **Official Portal & Updates**: [https://microcode.dotmini.net](https://microcode.dotmini.net)
