@@ -139,6 +139,7 @@ class AgentToolBox: ObservableObject {
         register(InspectImageTool())
         register(ExtractPDFTool())
         register(ExportPDFTool())
+        register(ExportDOCXTool())
         register(AgentPlanTool())
         register(CreatePlanTool())
         register(DefineSubagentTool())
@@ -230,6 +231,8 @@ class AgentToolBox: ObservableObject {
             return "rename_file"
         case "markdown_to_pdf", "create_pdf", "generate_pdf", "write_pdf", "render_pdf", "pdf_export":
             return "export_pdf"
+        case "markdown_to_docx", "create_docx", "generate_docx", "write_docx", "render_docx", "docx_export", "export_word", "word_export":
+            return "export_docx"
         default:
             return trimmed
         }
@@ -387,7 +390,7 @@ class AgentToolBox: ObservableObject {
             let isReadOnlyFS = ["attachment_read", "file_read", "multi_file_read", "extract_pdf", "inspect_image", "list_directory_tree", "grep_search", "file_search", "find_symbol", "codebase_search", "repo_map"].contains(toolName)
             for key in ["path", "output_path", "source_path", "directory", "old_path", "new_path", "cwd"] {
                 if let path = resolvedParams[key] as? String, !path.isEmpty {
-                    let allowGlobalRead = isReadOnlyFS || (toolName == "export_pdf" && key == "source_path")
+                    let allowGlobalRead = isReadOnlyFS || ((toolName == "export_pdf" || toolName == "export_docx") && key == "source_path")
                     try validateSandbox(path, allowGlobalReadOnly: allowGlobalRead)
                 }
             }
@@ -2773,16 +2776,101 @@ struct ExtractPDFTool: AgentTool {
     }
 }
 
+private enum OfficialDocumentToolSupport {
+    static let sharedParameters: [ToolParameter] = [
+        ToolParameter(name: "path", type: "string", description: "Output file path (e.g. 'reports/Q4_Report.pdf' or 'docs/Memo_2569.docx')", required: true),
+        ToolParameter(name: "template", type: "string", description: "Document template: Corporate ('corporate_report', 'corporate_memo', 'corporate_letter', 'corporate_invoice') or Thai Government Saraban ('thai_gov_memo' บันทึกข้อความ, 'thai_gov_external' หนังสือภายนอก, 'thai_gov_announcement' ประกาศ/คำสั่ง, 'thai_gov_report' รายงานราชการ). Auto-detected if omitted.", required: false),
+        ToolParameter(name: "markdown", type: "string", description: "Markdown document body (supports pipe tables with alignments, :::kpi cards, :::totals VAT summary box, headings, lists, code blocks). Optional if source_path is provided.", required: false),
+        ToolParameter(name: "source_path", type: "string", description: "Existing .md or .txt file path to render (optional if markdown is provided)", required: false),
+        ToolParameter(name: "title", type: "string", description: "Official document title / เรื่อง (e.g. 'รายงานสรุปผู้บริหาร' or 'ใบเสนอราคา' or 'ขออนุมัติงบประมาณ...')", required: false),
+        ToolParameter(name: "subtitle", type: "string", description: "Subtitle or English banner (e.g. 'QUOTATION' or 'Executive Audit Q4/2569')", required: false),
+        ToolParameter(name: "organization", type: "string", description: "Issuing company or government agency (ส่วนราชการ / ชื่อบริษัท)", required: false),
+        ToolParameter(name: "org_address", type: "string", description: "Organization address (ที่ตั้งสำนักงาน / ส่วนราชการ)", required: false),
+        ToolParameter(name: "org_contact", type: "string", description: "Contact details (โทร. / อีเมล / เว็บไซต์)", required: false),
+        ToolParameter(name: "tax_id", type: "string", description: "Corporate Tax ID (เลขประจำตัวผู้เสียภาษี 13 หลัก)", required: false),
+        ToolParameter(name: "document_number", type: "string", description: "Official reference number (ที่ / เลขที่เอกสาร e.g. 'อว 0601/124' or 'QT-2026-0042')", required: false),
+        ToolParameter(name: "document_date", type: "string", description: "Document date (e.g. '10 ธันวาคม 2569' or '2026-12-10')", required: false),
+        ToolParameter(name: "sender", type: "string", description: "Sender / department (จาก / ฝ่ายเจ้าของเรื่อง)", required: false),
+        ToolParameter(name: "recipient", type: "string", description: "Recipient / Bill To (เรียน / ชื่อลูกค้า)", required: false),
+        ToolParameter(name: "recipient_address", type: "string", description: "Recipient or customer address / tax ID", required: false),
+        ToolParameter(name: "reference", type: "string", description: "Reference / validity (อ้างถึง / เงื่อนไขยืนราคา)", required: false),
+        ToolParameter(name: "attachments", type: "string", description: "Attachments list (สิ่งที่ส่งมาด้วย)", required: false),
+        ToolParameter(name: "classification", type: "string", description: "Classification or urgency stamp (e.g. 'CONFIDENTIAL', 'INTERNAL', 'ลับ', 'ด่วนที่สุด')", required: false),
+        ToolParameter(name: "signatory_name", type: "string", description: "Primary signatory full name (ชื่อ-นามสกุลผู้ลงนาม)", required: false),
+        ToolParameter(name: "signatory_title", type: "string", description: "Primary signatory role/title (ตำแหน่งผู้ลงนาม)", required: false),
+        ToolParameter(name: "closing_phrase", type: "string", description: "Closing salutation (e.g. 'ขอแสดงความนับถือ' or 'ขอแสดงความนับถืออย่างสูง')", required: false),
+        ToolParameter(name: "countersign_name", type: "string", description: "Second signatory name for dual-signature quotations/contracts", required: false),
+        ToolParameter(name: "countersign_title", type: "string", description: "Second signatory title for dual-signature quotations/contracts", required: false),
+        ToolParameter(name: "accent_color", type: "string", description: "Corporate accent hex color (default '#1E3A5F' formal navy; ignored on Thai gov templates)", required: false),
+        ToolParameter(name: "thai_numerals", type: "boolean", description: "Convert digits to Thai numerals (๐-๙) for official Thai government documents (default false)", required: false),
+        ToolParameter(name: "language", type: "string", description: "Primary language ('th' or 'en'; auto-detected if omitted)", required: false)
+    ]
+
+    static func resolveMarkdown(from params: [String: Any]) throws -> String {
+        var markdownBody = (params["markdown"] as? String) ?? (params["content"] as? String) ?? ""
+        if markdownBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let srcPath = params["source_path"] as? String, !srcPath.isEmpty {
+            let srcURL = URL(fileURLWithPath: srcPath)
+            markdownBody = try String(contentsOf: srcURL, encoding: .utf8)
+        }
+        guard !markdownBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ToolBoxError.invalidParams("Provide either 'markdown' content or a non-empty 'source_path' file.")
+        }
+        return markdownBody
+    }
+
+    static func parseOptions(from params: [String: Any], markdown: String) -> OfficialDocumentOptions {
+        func str(_ keys: String...) -> String? {
+            for k in keys {
+                if let v = params[k] as? String {
+                    let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty { return t }
+                }
+            }
+            return nil
+        }
+        func boolVal(_ key: String) -> Bool {
+            if let b = params[key] as? Bool { return b }
+            if let s = params[key] as? String { return ["true", "1", "yes"].contains(s.lowercased()) }
+            if let n = params[key] as? Int { return n != 0 }
+            return false
+        }
+
+        let title = str("title", "subject")
+        let template = OfficialDocumentTemplate.resolve(str("template", "doc_type", "style"), markdown: markdown, title: title ?? "")
+
+        return OfficialDocumentOptions(
+            template: template,
+            title: title,
+            subtitle: str("subtitle"),
+            organization: str("organization", "org_name", "company", "agency"),
+            orgAddress: str("org_address", "address"),
+            orgContact: str("org_contact", "contact", "phone"),
+            taxId: str("tax_id"),
+            documentNumber: str("document_number", "document_id", "doc_number", "ref_no"),
+            documentDate: str("document_date", "doc_date", "date"),
+            sender: str("sender", "from"),
+            recipient: str("recipient", "to", "customer"),
+            recipientAddress: str("recipient_address", "customer_address"),
+            reference: str("reference", "ref"),
+            attachments: str("attachments", "enclosures"),
+            classification: str("classification", "urgency"),
+            signatoryName: str("signatory_name", "signer_name"),
+            signatoryTitle: str("signatory_title", "signer_title"),
+            closingPhrase: str("closing_phrase", "closing"),
+            countersignName: str("countersign_name"),
+            countersignTitle: str("countersign_title"),
+            accentHex: str("accent_color", "accent"),
+            thaiNumerals: boolVal("thai_numerals"),
+            language: str("language", "lang")
+        )
+    }
+}
+
 struct ExportPDFTool: AgentTool {
     let name = "export_pdf"
-    let description = "Generate an official, publication-grade A4 vector PDF from Markdown content or an existing Markdown/text file, with native Thai & English typography, executive header, bordered tables, code blocks, and page numbers."
-    let parameters = [
-        ToolParameter(name: "path", type: "string", description: "Output PDF file path (e.g. 'Official_Documentation_TH.pdf')", required: true),
-        ToolParameter(name: "markdown", type: "string", description: "Markdown document content to render into PDF (optional if source_path is provided)", required: false),
-        ToolParameter(name: "source_path", type: "string", description: "Existing .md or .txt file path to convert into PDF (optional if markdown is provided)", required: false),
-        ToolParameter(name: "title", type: "string", description: "Official document title shown in the executive cover header", required: false),
-        ToolParameter(name: "subtitle", type: "string", description: "Optional subtitle, organization, or version label (e.g. 'Dotmini Software · Official Specification')", required: false)
-    ]
+    let description = "Generate a publication-grade ISO A4 vector PDF for both Thai Government official documents (Saraban standard: บันทึกข้อความ, หนังสือภายนอก, ประกาศ/คำสั่ง, รายงานราชการ using TH Sarabun New 16pt) and Private Corporate documents (Reports, Memos/SOPs, Business Letters, Quotations/Invoices with VAT summary boxes), with proportional vector tables, repeating multi-page headers, and Thai/English typography."
+    let parameters = OfficialDocumentToolSupport.sharedParameters
 
     func execute(params: [String: Any]) async throws -> String {
         let rawOut = (params["path"] as? String) ?? (params["output_path"] as? String) ?? ""
@@ -2794,24 +2882,12 @@ struct ExportPDFTool: AgentTool {
             outputURL = outputURL.appendingPathExtension("pdf")
         }
 
-        var markdownBody = (params["markdown"] as? String) ?? (params["content"] as? String) ?? ""
-        if markdownBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           let srcPath = params["source_path"] as? String, !srcPath.isEmpty {
-            let srcURL = URL(fileURLWithPath: srcPath)
-            markdownBody = try String(contentsOf: srcURL, encoding: .utf8)
-        }
-        guard !markdownBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ToolBoxError.invalidParams("Provide either 'markdown' content or a non-empty 'source_path' file.")
-        }
+        let markdownBody = try OfficialDocumentToolSupport.resolveMarkdown(from: params)
+        let options = OfficialDocumentToolSupport.parseOptions(from: params, markdown: markdownBody)
 
-        let explicitTitle = (params["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let explicitSubtitle = (params["subtitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let pageCount = try Self.renderOfficialMarkdownPDF(
+        let pageCount = try OfficialDocumentPDFRenderer.render(
             markdown: markdownBody,
-            explicitTitle: explicitTitle,
-            explicitSubtitle: explicitSubtitle,
+            options: options,
             to: outputURL
         )
 
@@ -2826,443 +2902,41 @@ struct ExportPDFTool: AgentTool {
         let attrs = try? FileManager.default.attributesOfItem(atPath: outputURL.path)
         let bytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
         let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        return "✅ Exported official A4 PDF to \(outputURL.path) (\(pageCount) page\(pageCount == 1 ? "" : "s"), \(sizeStr)) and opened in Preview."
+        return "✅ Exported official A4 PDF [\(options.template.rawValue)] to \(outputURL.path) (\(pageCount) page\(pageCount == 1 ? "" : "s"), \(sizeStr)) and opened in Preview."
     }
+}
 
-    private static func resolvePreferredThaiSansFont(size: CGFloat, bold: Bool) -> NSFont {
-        let candidates = bold
-            ? ["Sarabun-Bold", "SukhumvitSet-Bold", "Thonburi-Bold"]
-            : ["Sarabun-Regular", "SukhumvitSet-Text", "SukhumvitSet-Medium", "Thonburi"]
-        for name in candidates {
-            if let f = NSFont(name: name, size: size) {
-                return f
-            }
+struct ExportDOCXTool: AgentTool {
+    let name = "export_docx"
+    let description = "Generate a native Microsoft Word (.docx) OOXML document for both Thai Government official documents (Saraban A4 margins 3/2/2.5/2cm, TH Sarabun New 16pt with Thai Complex Script sizing, 2.5cm indents) and Private Corporate documents (Reports, Memos, Letters, Quotations/Invoices) with real Word bordered tables and signature blocks."
+    let parameters = OfficialDocumentToolSupport.sharedParameters
+
+    func execute(params: [String: Any]) async throws -> String {
+        let rawOut = (params["path"] as? String) ?? (params["output_path"] as? String) ?? ""
+        guard !rawOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ToolBoxError.invalidParams("path (output .docx path) is required")
         }
-        return NSFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
-    }
-
-    private static func resolveMonoFont(size: CGFloat) -> NSFont {
-        NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-    }
-
-    private static func appendInlineMarkdown(
-        _ raw: String,
-        to target: NSMutableAttributedString,
-        baseFont: NSFont,
-        boldFont: NSFont,
-        monoFont: NSFont,
-        textColor: NSColor,
-        paragraphStyle: NSParagraphStyle
-    ) {
-        var idx = raw.startIndex
-        while idx < raw.endIndex {
-            if raw[idx...].hasPrefix("**"),
-               let closeRange = raw.range(of: "**", range: raw.index(idx, offsetBy: 2)..<raw.endIndex) {
-                let inner = String(raw[raw.index(idx, offsetBy: 2)..<closeRange.lowerBound])
-                target.append(NSAttributedString(string: inner, attributes: [
-                    .font: boldFont,
-                    .foregroundColor: textColor,
-                    .paragraphStyle: paragraphStyle
-                ]))
-                idx = closeRange.upperBound
-                continue
-            }
-            if raw[idx] == "`",
-               let closeIdx = raw[raw.index(after: idx)...].firstIndex(of: "`") {
-                let inner = String(raw[raw.index(after: idx)..<closeIdx])
-                target.append(NSAttributedString(string: " \(inner) ", attributes: [
-                    .font: monoFont,
-                    .foregroundColor: NSColor(calibratedRed: 0.12, green: 0.16, blue: 0.23, alpha: 1.0),
-                    .backgroundColor: NSColor(calibratedWhite: 0.94, alpha: 1.0),
-                    .paragraphStyle: paragraphStyle
-                ]))
-                idx = raw.index(after: closeIdx)
-                continue
-            }
-            // Advance to next special marker
-            var next = raw.index(after: idx)
-            while next < raw.endIndex && !raw[next...].hasPrefix("**") && raw[next] != "`" {
-                next = raw.index(after: next)
-            }
-            let plain = String(raw[idx..<next])
-            target.append(NSAttributedString(string: plain, attributes: [
-                .font: baseFont,
-                .foregroundColor: textColor,
-                .paragraphStyle: paragraphStyle
-            ]))
-            idx = next
-        }
-    }
-
-    private static func renderOfficialMarkdownPDF(
-        markdown: String,
-        explicitTitle: String?,
-        explicitSubtitle: String?,
-        to outputURL: URL
-    ) throws -> Int {
-        let bodyFont = resolvePreferredThaiSansFont(size: 10.5, bold: false)
-        let bodyBoldFont = resolvePreferredThaiSansFont(size: 10.5, bold: true)
-        let h1Font = resolvePreferredThaiSansFont(size: 18.5, bold: true)
-        let h2Font = resolvePreferredThaiSansFont(size: 14.0, bold: true)
-        let h3Font = resolvePreferredThaiSansFont(size: 12.0, bold: true)
-        let metaFont = resolvePreferredThaiSansFont(size: 9.0, bold: false)
-        let monoFont = resolveMonoFont(size: 9.0)
-
-        let inkPrimary = NSColor(calibratedRed: 0.07, green: 0.09, blue: 0.13, alpha: 1.0)
-        let inkSecondary = NSColor(calibratedRed: 0.32, green: 0.36, blue: 0.42, alpha: 1.0)
-        let ruleColor = NSColor(calibratedWhite: 0.84, alpha: 1.0)
-
-        let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        var detectedTitle = explicitTitle ?? ""
-        var startLineIndex = 0
-        if detectedTitle.isEmpty {
-            for (idx, line) in lines.prefix(8).enumerated() {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("# ") {
-                    detectedTitle = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-                    startLineIndex = idx + 1
-                    break
-                }
-            }
-        }
-        if detectedTitle.isEmpty {
-            detectedTitle = outputURL.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_", with: " ")
+        var outputURL = URL(fileURLWithPath: rawOut)
+        if outputURL.pathExtension.lowercased() != "docx" {
+            outputURL = outputURL.appendingPathExtension("docx")
         }
 
-        let docAttr = NSMutableAttributedString()
+        let markdownBody = try OfficialDocumentToolSupport.resolveMarkdown(from: params)
+        let options = OfficialDocumentToolSupport.parseOptions(from: params, markdown: markdownBody)
 
-        // Official Cover Header Block
-        let titlePara = NSMutableParagraphStyle()
-        titlePara.lineSpacing = 4
-        titlePara.paragraphSpacing = 4
-        docAttr.append(NSAttributedString(string: detectedTitle + "\n", attributes: [
-            .font: h1Font,
-            .foregroundColor: inkPrimary,
-            .paragraphStyle: titlePara
-        ]))
+        let result = try OfficialDocumentDOCXExporter.export(
+            markdown: markdownBody,
+            options: options,
+            to: outputURL
+        )
 
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-        let subtitleLine = [
-            (explicitSubtitle?.isEmpty == false ? explicitSubtitle! : "Official Technical Documentation"),
-            "Issued \(dateFormatter.string(from: Date()))"
-        ].joined(separator: "  ·  ")
-
-        let subPara = NSMutableParagraphStyle()
-        subPara.paragraphSpacing = 10
-        docAttr.append(NSAttributedString(string: subtitleLine + "\n", attributes: [
-            .font: metaFont,
-            .foregroundColor: inkSecondary,
-            .paragraphStyle: subPara
-        ]))
-
-        let dividerPara = NSMutableParagraphStyle()
-        dividerPara.paragraphSpacing = 12
-        docAttr.append(NSAttributedString(string: String(repeating: "━", count: 56) + "\n", attributes: [
-            .font: resolveMonoFont(size: 8.5),
-            .foregroundColor: ruleColor,
-            .paragraphStyle: dividerPara
-        ]))
-
-        var i = startLineIndex
-        while i < lines.count {
-            let line = lines[i]
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-
-            // Fenced Code Block
-            if trimmed.hasPrefix("```") {
-                i += 1
-                var codeLines: [String] = []
-                while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                    codeLines.append(lines[i])
-                    i += 1
-                }
-                if i < lines.count { i += 1 }
-                let codeText = codeLines.joined(separator: "\n")
-                let codePara = NSMutableParagraphStyle()
-                codePara.lineSpacing = 2.5
-                codePara.headIndent = 10
-                codePara.firstLineHeadIndent = 10
-                codePara.tailIndent = -10
-                codePara.paragraphSpacingBefore = 4
-                codePara.paragraphSpacing = 8
-                docAttr.append(NSAttributedString(string: codeText + "\n", attributes: [
-                    .font: monoFont,
-                    .foregroundColor: NSColor(calibratedRed: 0.11, green: 0.14, blue: 0.20, alpha: 1.0),
-                    .backgroundColor: NSColor(calibratedWhite: 0.955, alpha: 1.0),
-                    .paragraphStyle: codePara
-                ]))
-                continue
-            }
-
-            // Markdown Pipe Table (`| Col A | Col B |`)
-            if trimmed.hasPrefix("|") && trimmed.contains("|") {
-                var rawRows: [[String]] = []
-                while i < lines.count {
-                    let rowTrim = lines[i].trimmingCharacters(in: .whitespaces)
-                    guard rowTrim.hasPrefix("|") else { break }
-                    let cells = rowTrim
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "|"))
-                        .components(separatedBy: "|")
-                        .map { $0.trimmingCharacters(in: .whitespaces) }
-                    let isSeparator = cells.allSatisfy { cell in
-                        let stripped = cell.replacingOccurrences(of: "-", with: "").replacingOccurrences(of: ":", with: "")
-                        return stripped.isEmpty && cell.contains("-")
-                    }
-                    if !isSeparator && !cells.isEmpty {
-                        rawRows.append(cells)
-                    }
-                    i += 1
-                }
-                if !rawRows.isEmpty {
-                    let colCount = max(1, rawRows.map(\.count).max() ?? 1)
-                    let table = NSTextTable()
-                    table.numberOfColumns = colCount
-                    table.collapsesBorders = true
-                    table.hidesEmptyCells = false
-                    for (rIdx, row) in rawRows.enumerated() {
-                        let isHeader = (rIdx == 0)
-                        for cIdx in 0..<colCount {
-                            let cellVal = cIdx < row.count ? row[cIdx] : ""
-                            let block = NSTextTableBlock(table: table, startingRow: rIdx, rowSpan: 1, startingColumn: cIdx, columnSpan: 1)
-                            block.setWidth(0.6, type: .absoluteValueType, for: .border)
-                            block.setBorderColor(ruleColor)
-                            block.setWidth(5.0, type: .absoluteValueType, for: .padding, edge: .minY)
-                            block.setWidth(5.0, type: .absoluteValueType, for: .padding, edge: .maxY)
-                            block.setWidth(7.0, type: .absoluteValueType, for: .padding, edge: .minX)
-                            block.setWidth(7.0, type: .absoluteValueType, for: .padding, edge: .maxX)
-                            block.setValue(CGFloat(100.0 / Double(colCount)), type: .percentageValueType, for: .width)
-                            if isHeader {
-                                block.backgroundColor = NSColor(calibratedRed: 0.94, green: 0.95, blue: 0.97, alpha: 1.0)
-                            } else if rIdx % 2 == 1 {
-                                block.backgroundColor = NSColor(calibratedWhite: 0.985, alpha: 1.0)
-                            }
-                            let cellPara = NSMutableParagraphStyle()
-                            cellPara.textBlocks = [block]
-                            cellPara.lineSpacing = 2.5
-                            cellPara.paragraphSpacing = 2
-                            appendInlineMarkdown(
-                                cellVal,
-                                to: docAttr,
-                                baseFont: isHeader ? resolvePreferredThaiSansFont(size: 9.8, bold: true) : resolvePreferredThaiSansFont(size: 9.8, bold: false),
-                                boldFont: resolvePreferredThaiSansFont(size: 9.8, bold: true),
-                                monoFont: resolveMonoFont(size: 8.8),
-                                textColor: inkPrimary,
-                                paragraphStyle: cellPara
-                            )
-                            docAttr.append(NSAttributedString(string: "\n", attributes: [
-                                .font: bodyFont,
-                                .paragraphStyle: cellPara
-                            ]))
-                        }
-                    }
-                    let afterTable = NSMutableParagraphStyle()
-                    afterTable.paragraphSpacing = 6
-                    docAttr.append(NSAttributedString(string: "\n", attributes: [.font: metaFont, .paragraphStyle: afterTable]))
-                }
-                continue
-            }
-
-            if trimmed.isEmpty {
-                let sp = NSMutableParagraphStyle()
-                sp.paragraphSpacing = 3
-                docAttr.append(NSAttributedString(string: "\n", attributes: [.font: metaFont, .paragraphStyle: sp]))
-                i += 1
-                continue
-            }
-
-            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                let hrPara = NSMutableParagraphStyle()
-                hrPara.paragraphSpacingBefore = 6
-                hrPara.paragraphSpacing = 8
-                docAttr.append(NSAttributedString(string: String(repeating: "─", count: 58) + "\n", attributes: [
-                    .font: resolveMonoFont(size: 8.0),
-                    .foregroundColor: ruleColor,
-                    .paragraphStyle: hrPara
-                ]))
-                i += 1
-                continue
-            }
-
-            // Headings
-            if trimmed.hasPrefix("# ") || trimmed.hasPrefix("## ") || trimmed.hasPrefix("### ") || trimmed.hasPrefix("#### ") {
-                let level: Int
-                let text: String
-                if trimmed.hasPrefix("#### ") {
-                    level = 4; text = String(trimmed.dropFirst(5))
-                } else if trimmed.hasPrefix("### ") {
-                    level = 3; text = String(trimmed.dropFirst(4))
-                } else if trimmed.hasPrefix("## ") {
-                    level = 2; text = String(trimmed.dropFirst(3))
-                } else {
-                    level = 1; text = String(trimmed.dropFirst(2))
-                }
-                let hFont = (level == 1) ? h1Font : (level == 2 ? h2Font : (level == 3 ? h3Font : bodyBoldFont))
-                let hPara = NSMutableParagraphStyle()
-                hPara.paragraphSpacingBefore = (level <= 2) ? 12 : 8
-                hPara.paragraphSpacing = 5
-                hPara.lineSpacing = 3
-                let cleanHeading = text.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces)
-                docAttr.append(NSAttributedString(string: cleanHeading + "\n", attributes: [
-                    .font: hFont,
-                    .foregroundColor: inkPrimary,
-                    .paragraphStyle: hPara
-                ]))
-                i += 1
-                continue
-            }
-
-            // Bullet & Numbered Lists
-            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
-                let itemText = String(trimmed.dropFirst(2))
-                let listPara = NSMutableParagraphStyle()
-                listPara.firstLineHeadIndent = 8
-                listPara.headIndent = 20
-                listPara.lineSpacing = 3.5
-                listPara.paragraphSpacing = 3.5
-                docAttr.append(NSAttributedString(string: "•  ", attributes: [
-                    .font: bodyBoldFont,
-                    .foregroundColor: inkPrimary,
-                    .paragraphStyle: listPara
-                ]))
-                appendInlineMarkdown(itemText, to: docAttr, baseFont: bodyFont, boldFont: bodyBoldFont, monoFont: monoFont, textColor: inkPrimary, paragraphStyle: listPara)
-                docAttr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: listPara]))
-                i += 1
-                continue
-            }
-
-            // Blockquote
-            if trimmed.hasPrefix(">") {
-                let quoteText = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
-                let qPara = NSMutableParagraphStyle()
-                qPara.firstLineHeadIndent = 12
-                qPara.headIndent = 12
-                qPara.lineSpacing = 3.5
-                qPara.paragraphSpacing = 5
-                docAttr.append(NSAttributedString(string: "▎ ", attributes: [
-                    .font: bodyBoldFont,
-                    .foregroundColor: inkSecondary,
-                    .paragraphStyle: qPara
-                ]))
-                appendInlineMarkdown(quoteText, to: docAttr, baseFont: bodyFont, boldFont: bodyBoldFont, monoFont: monoFont, textColor: inkSecondary, paragraphStyle: qPara)
-                docAttr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: qPara]))
-                i += 1
-                continue
-            }
-
-            // Standard Paragraph
-            let pStyle = NSMutableParagraphStyle()
-            pStyle.lineSpacing = 4.0
-            pStyle.paragraphSpacing = 6.0
-            appendInlineMarkdown(trimmed, to: docAttr, baseFont: bodyFont, boldFont: bodyBoldFont, monoFont: monoFont, textColor: inkPrimary, paragraphStyle: pStyle)
-            docAttr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: pStyle]))
-            i += 1
+        let outPath = outputURL.path
+        await MainActor.run {
+            PreviewHotReloadEngine.shared.notifyFileSaved(path: outPath, content: "", source: "Agent")
         }
 
-        // Paginate into ISO A4 PDF pages via TextKit 1 NSLayoutManager + CGContext (supports NSTextTable + Thai shaping, zero WebKit deadlock!)
-        let pageW: CGFloat = 595.28
-        let pageH: CGFloat = 841.89
-        let marginX: CGFloat = 48.0
-        let marginTop: CGFloat = 52.0
-        let marginBottom: CGFloat = 54.0
-        let contentW = pageW - marginX * 2
-        let contentH = pageH - marginTop - marginBottom
-
-        let storage = NSTextStorage(attributedString: docAttr)
-        let layoutManager = NSLayoutManager()
-        storage.addLayoutManager(layoutManager)
-
-        var containers: [NSTextContainer] = []
-        let maxPages = 200
-        while containers.count < maxPages {
-            let tc = NSTextContainer(size: NSSize(width: contentW, height: contentH))
-            tc.lineFragmentPadding = 0
-            layoutManager.addTextContainer(tc)
-            containers.append(tc)
-            let range = layoutManager.glyphRange(for: tc)
-            if range.length == 0 && containers.count > 1 {
-                containers.removeLast()
-                break
-            }
-            if NSMaxRange(range) >= layoutManager.numberOfGlyphs {
-                break
-            }
-        }
-
-        let totalPages = max(1, containers.count)
-        let pdfData = NSMutableData()
-        guard let consumer = CGDataConsumer(data: pdfData),
-              var mediaBox = Optional(CGRect(x: 0, y: 0, width: pageW, height: pageH)),
-              let pdfCtx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
-            throw ToolBoxError.executionFailed("Failed to initialize CoreGraphics A4 PDF context")
-        }
-
-        for (pageIdx, tc) in containers.enumerated() {
-            pdfCtx.beginPDFPage(nil)
-            // White A4 paper fill
-            pdfCtx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-            pdfCtx.fill(CGRect(x: 0, y: 0, width: pageW, height: pageH))
-
-            // Flip coordinate system to top-down AppKit drawing coordinates for NSLayoutManager
-            pdfCtx.saveGState()
-            pdfCtx.translateBy(x: 0, y: pageH)
-            pdfCtx.scaleBy(x: 1, y: -1)
-
-            let nsGraphics = NSGraphicsContext(cgContext: pdfCtx, flipped: true)
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = nsGraphics
-
-            // Running header on pages 2+
-            if pageIdx > 0 {
-                let headerAttrs: [NSAttributedString.Key: Any] = [
-                    .font: metaFont,
-                    .foregroundColor: inkSecondary
-                ]
-                (detectedTitle as NSString).draw(at: NSPoint(x: marginX, y: 24), withAttributes: headerAttrs)
-                ruleColor.setStroke()
-                let path = NSBezierPath()
-                path.lineWidth = 0.5
-                path.move(to: NSPoint(x: marginX, y: 40))
-                path.line(to: NSPoint(x: pageW - marginX, y: 40))
-                path.stroke()
-            }
-
-            let glyphRange = layoutManager.glyphRange(for: tc)
-            if glyphRange.length > 0 {
-                let origin = NSPoint(x: marginX, y: marginTop)
-                layoutManager.drawBackground(forGlyphRange: glyphRange, at: origin)
-                layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: origin)
-            }
-
-            // Running footer with page number
-            ruleColor.setStroke()
-            let footRule = NSBezierPath()
-            footRule.lineWidth = 0.5
-            footRule.move(to: NSPoint(x: marginX, y: pageH - 38))
-            footRule.line(to: NSPoint(x: pageW - marginX, y: pageH - 38))
-            footRule.stroke()
-
-            let pageLabel = "Page \(pageIdx + 1) of \(totalPages)" as NSString
-            let footAttrs: [NSAttributedString.Key: Any] = [
-                .font: metaFont,
-                .foregroundColor: inkSecondary
-            ]
-            let labelSize = pageLabel.size(withAttributes: footAttrs)
-            pageLabel.draw(
-                at: NSPoint(x: pageW - marginX - labelSize.width, y: pageH - 31),
-                withAttributes: footAttrs
-            )
-
-            NSGraphicsContext.restoreGraphicsState()
-            pdfCtx.restoreGState()
-            pdfCtx.endPDFPage()
-        }
-        pdfCtx.closePDF()
-
-        try (pdfData as Data).write(to: outputURL, options: .atomic)
-        let verifiedPages = PDFDocument(url: outputURL)?.pageCount ?? totalPages
-        return max(1, verifiedPages)
+        let sizeStr = ByteCountFormatter.string(fromByteCount: result.byteCount, countStyle: .file)
+        return "✅ Exported native Word DOCX [\(options.template.rawValue)] to \(result.path) (\(sizeStr), \(result.blockCount) blocks)."
     }
 }
 

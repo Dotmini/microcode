@@ -949,7 +949,7 @@ public final class UniversalAppPreviewBridge: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.appendLog(chunk)
-                if let detectedURL = IDEBrowserAutomationService.extractLiveServerURL(from: chunk) ?? self.extractLocalhostURL(from: chunk) {
+                if let detectedURL = IDEBrowserAutomationService.extractLiveServerURL(from: chunk) {
                     self.isUsingNativeCanvas = false
                     if let p = detectedURL.port {
                         DeviceRuntimeService.shared.lastDetectedDevServerPort = p
@@ -1284,17 +1284,6 @@ public final class UniversalAppPreviewBridge: ObservableObject {
     private func allocatePort(preferred: Int) -> Int {
         currentAllocatedPort = preferred
         return preferred
-    }
-
-    private func extractLocalhostURL(from text: String) -> URL? {
-        let pattern = #"https?://(?:localhost|127\.0\.0\.1):([0-9]{2,5})[^\s"']*"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
-              let range = Range(match.range(at: 0), in: text) else {
-            return nil
-        }
-        let clean = String(text[range]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;)]"))
-        return URL(string: clean)
     }
 
     private func runQuickCommand(_ executable: String, args: [String], cwd: URL) async throws -> String {

@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import AppKit
+import MicroCodeAgentKit
 
 // ==========================================
 // IDE Browser & MCP Automation Engine
@@ -1054,49 +1055,7 @@ final class IDEBrowserAutomationService: NSObject, ObservableObject, WKScriptMes
     }
 
     nonisolated static func extractLiveServerURL(from rawText: String) -> URL? {
-        guard !rawText.isEmpty else { return nil }
-        let clean: String = {
-            if let ansi = try? NSRegularExpression(pattern: #"\x1B\[[0-9;]*[A-Za-z]"#, options: []) {
-                let ns = rawText as NSString
-                return ansi.stringByReplacingMatches(in: rawText, options: [], range: NSRange(location: 0, length: ns.length), withTemplate: "")
-            }
-            return rawText
-        }()
-
-        if let urlRegex = try? NSRegularExpression(
-            pattern: #"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})(/[^\s"'<>)]*)?"#,
-            options: .caseInsensitive
-        ) {
-            let ns = clean as NSString
-            let matches = urlRegex.matches(in: clean, options: [], range: NSRange(location: 0, length: ns.length))
-            for match in matches.reversed() {
-                let full = ns.substring(with: match.range)
-                let portStr = ns.substring(with: match.range(at: 1))
-                if let port = Int(portStr), (1024...65535).contains(port), !(8470...8515).contains(port), port != 11434 {
-                    let normalized = full
-                        .replacingOccurrences(of: "0.0.0.0", with: "127.0.0.1")
-                        .replacingOccurrences(of: "[::]", with: "127.0.0.1")
-                        .replacingOccurrences(of: "[::1]", with: "localhost")
-                    if let url = URL(string: normalized) {
-                        return url
-                    }
-                }
-            }
-        }
-
-        if let portRegex = try? NSRegularExpression(
-            pattern: #"(?:listening\s+on(?:\s+port)?|server\s+(?:running|started)\s+(?:on|at)(?:\s+port)?|serving\s+http\s+on\s+[^\n]*?\bport|ready\s+on)\s*:?\s*(\d{4,5})\b"#,
-            options: .caseInsensitive
-        ) {
-            let ns = clean as NSString
-            if let m = portRegex.matches(in: clean, options: [], range: NSRange(location: 0, length: ns.length)).last {
-                let portStr = ns.substring(with: m.range(at: 1))
-                if let port = Int(portStr), (1024...65535).contains(port), !(8470...8515).contains(port) {
-                    return URL(string: "http://127.0.0.1:\(port)/")
-                }
-            }
-        }
-        return nil
+        LiveServerURLExtractor.extract(from: rawText)
     }
 
     func notifyHarnessServerOutput(_ outputText: String, cwd: String? = nil) {

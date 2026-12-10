@@ -829,7 +829,8 @@ def _get_computer_use_engine(app: str = None):
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    with opener.open(req, timeout=timeout) as resp:
                         return json.loads(resp.read().decode("utf-8", errors="replace"))
                 except urllib.error.HTTPError as he:
                     try:
@@ -1255,7 +1256,8 @@ def _forward_to_live_ide_mcp(tool_name: str, args: dict) -> str:
         method="POST"
     )
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=25) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw)
             if "error" in data and data["error"]:

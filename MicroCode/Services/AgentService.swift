@@ -935,7 +935,9 @@ class AgentService: ObservableObject {
             13. TERMINAL & PORTABLE RUNTIMES: You have full access to run commands with `shell`. It automatically includes MicroCode Portable Runtimes (`~/.microcode/runtimes` for Python, Node.js, Go, Rust, Java) and the Arc toolchain (Arc 3.x, formerly Ardium: `arc run file.ar`, `arc check`, `arc test`; source files use `.ar`; do not use the old `ardium` 2.x CLI), and mirrors directly into the IDE Terminal/Console.
             14. LIVE PREVIEW, OFFICIAL PDF EXPORT, SKILLS & EXTERNAL MCP ORCHESTRATION:
                 - Live Web/Device Preview: Use `preview_control` (`open`, `reload`, `set_url`, `set_viewport`, `switch_mode`) when the user asks to preview a web app or UI.
-                - Official Document & PDF Generation: When the user asks to write/export an official PDF document (Thai or English), ALWAYS call `export_pdf` (`output_path`, `markdown` or `source_path`, `title`, `subtitle`, `organization`, `document_id`) directly — it renders native CoreText ISO A4 PDFs with full Thai vowel/tone shaping (`Thonburi`/`Sarabun`), formal cover headers, tables, code blocks, and page numbers without requiring Pandoc or LaTeX!
+                - Official Document Generation (Thai Government & Private Corporate — PDF & Word DOCX):
+                  * Use `export_pdf` for ISO A4 vector PDFs and `export_docx` for native Microsoft Word `.docx` files (zero external Python/LaTeX/Pandoc packages required).
+                  * Choose the matching `template`: Thai Government Saraban (`thai_gov_memo` บันทึกข้อความ, `thai_gov_external` หนังสือภายนอก, `thai_gov_announcement` ประกาศ/คำสั่ง, `thai_gov_report` รายงานราชการ — automatic TH Sarabun New 16pt, 3/2/2.5/2cm Saraban margins, 2.5cm indents, optional `thai_numerals: true`) or Private Corporate (`corporate_report`, `corporate_memo`, `corporate_letter`, `corporate_invoice` — supports `:::kpi` cards, `:::totals` VAT 7% summary box, proportional vector tables with repeating multi-page headers, and single/dual signature blocks). Read skill `microcode-official-documents` when drafting complex formal documents.
                 - Agent Skills (`<available_skills>`): Whenever an active skill matches the task, call `skill_engine` (`action: "read"`, `"match"`, `"run_script"`, or `"crystallize"`) and follow its exact instructions.
                 - Tool list per turn: only the tools relevant to this request are attached (core read/edit/search/run tools are always there). If you need one that is missing (device/simulator, notebook cells, embedded, database/API studio, media generation, science, subagents, LSP, or an external MCP tool), call `mcp_orchestrator(action: "search_tools", query: "<keywords>")`; the matches are attached from your next step.
                 - Local & External MCP Servers: Local IDE tools live under `mcp__local__*`. External MCP servers (from `~/.microcode/mcp.json`, `~/.gemini/config/plugins/*`, Cursor, Claude, Codex) are managed via `mcp_orchestrator` (`action: "status"`, `"discover"`, `"connect"`, `"search_tools"`, `"restart"`, `"synthesize"`). When the user asks to connect, inspect, or use an MCP server (e.g. Canva, GitHub, Figma, Gmail, Google Slides), ALWAYS call `mcp_orchestrator` FIRST (and load a skill from `<available_skills>` only if its description matches) rather than answering with generic capabilities prose!
@@ -1203,8 +1205,8 @@ class AgentService: ObservableObject {
 
     private func providerHarnessProfile(for provider: StreamableAIProvider, model: String) -> String {
         let common = """
-        - Built-in MicroCode tools (`attachment_read`, `file_read`, `file_write`, `replace_in_file`, `patch_file`, `apply_patch`, `list_directory_tree`, `grep_search`, `file_search`, `find_symbol`, `shell`, `export_pdf`, `preview_control`, `git_status`, `ardium_run`, `create_plan`, `agent_plan`), `skill_engine`, `mcp_orchestrator`, `swarm_orchestrator`, `invoke_subagent`, and active MicroCode skills are the source of truth; always execute them instead of merely describing an action.
-        - Always use exact canonical MicroCode tool names (`attachment_read`, `file_read`, `file_write`, `replace_in_file`, `export_pdf`, `shell`, `list_directory_tree`, `grep_search`, `file_search`, `skill_engine`, `mcp_orchestrator`, `preview_control`) — never use foreign aliases (`read`, `bash`, `str_replace_editor`, `run_terminal_cmd`, `list_dir`).
+        - Built-in MicroCode tools (`attachment_read`, `file_read`, `file_write`, `replace_in_file`, `patch_file`, `apply_patch`, `list_directory_tree`, `grep_search`, `file_search`, `find_symbol`, `shell`, `export_pdf`, `export_docx`, `preview_control`, `git_status`, `ardium_run`, `create_plan`, `agent_plan`), `skill_engine`, `mcp_orchestrator`, `swarm_orchestrator`, `invoke_subagent`, and active MicroCode skills are the source of truth; always execute them instead of merely describing an action.
+        - Always use exact canonical MicroCode tool names (`attachment_read`, `file_read`, `file_write`, `replace_in_file`, `export_pdf`, `export_docx`, `shell`, `list_directory_tree`, `grep_search`, `file_search`, `skill_engine`, `mcp_orchestrator`, `preview_control`) — never use foreign aliases (`read`, `bash`, `str_replace_editor`, `run_terminal_cmd`, `list_dir`).
         - Grounded Attachment Discipline: When `[ATTACHED FILES MANIFEST]` is present, NEVER guess or extrapolate unseen pages, sheets, or rows; call `attachment_read(path: "<staged_path>", ...)` whenever a file is marked `PARTIAL_PAGED` or when a follow-up turn asks about a previously attached file.
         - Multi-Agent CEO & Subordinate Delegation: You can delegate specialized work to SubAgents (`architect`, `frontend_engineer`, `backend_engineer`, `bug_hunter`, `test_runner`, `security_auditor`) via `invoke_subagent`, launch a full multi-model CEO & Subordinate squad with `swarm_orchestrator` (`action='ceo_squad'`), or (if native tool calling is unavailable) emit `<ceo_delegate role="frontend_engineer" scope="path">Task instructions</ceo_delegate>` and `<ceo_contract key="schema">Contract details</ceo_contract>`.
         - Emit tool calls only for the immediate action(s) whose inputs are currently known, and STOP generating text immediately after emitting the tool call(s). Never write `"Waiting for tool response..."`, never fabricate tool output, and never write speculative multi-step tutorials (`Step 1... Step 2...`) before receiving tool results.
@@ -3371,14 +3373,14 @@ class AgentService: ObservableObject {
                 }
                 let hasMutationCheckpoint = allToolResults.contains(where: didMutateWorkspace)
                     && (!requiresPDFExport || hasExecutedPDFExport)
-                let docExtensions: Set<String> = ["md", "pdf", "txt", "rst", "adoc"]
+                let docExtensions: Set<String> = ["md", "pdf", "docx", "txt", "rst", "adoc"]
                 let onlyModifiedDocs = !filesModified.isEmpty && filesModified.allSatisfy {
                     docExtensions.contains(URL(fileURLWithPath: $0).pathExtension.lowercased())
                 }
                 let hasVerificationCheckpoint: Bool
                 if let latestMutation = allToolResults.lastIndex(where: didMutateWorkspace) {
                     let latestMutTool = normalizeToolName(allToolResults[latestMutation].toolName)
-                    let isSelfVerifiedDocExport = (latestMutTool == "export_pdf") || (onlyModifiedDocs && !requiresPDFExport)
+                    let isSelfVerifiedDocExport = (latestMutTool == "export_pdf" || latestMutTool == "export_docx") || (onlyModifiedDocs && !requiresPDFExport)
                     hasVerificationCheckpoint = (!requiresPDFExport || hasExecutedPDFExport) && (
                         isSelfVerifiedDocExport || allToolResults
                             .dropFirst(latestMutation + 1)
@@ -3874,11 +3876,11 @@ class AgentService: ObservableObject {
                         }
                     }
 
-                    if normalizedToolName == "export_pdf" {
+                    if normalizedToolName == "export_pdf" || normalizedToolName == "export_docx" {
                         let rawOut = (toolCall.arguments["output_path"] as? String)
                             ?? (toolCall.arguments["path"] as? String)
                             ?? (toolCall.arguments["file_path"] as? String)
-                        let resolvedPDFPath: String? = {
+                        let resolvedDocPath: String? = {
                             guard let rawOut, !rawOut.isEmpty else { return nil }
                             if rawOut.hasPrefix("/") || rawOut.hasPrefix("~") {
                                 return (rawOut as NSString).expandingTildeInPath
@@ -3888,19 +3890,20 @@ class AgentService: ObservableObject {
                             }
                             return rawOut
                         }()
-                        if let pdfPath = resolvedPDFPath {
-                            if !filesModified.contains(pdfPath) {
-                                filesModified.append(pdfPath)
+                        let isWord = (normalizedToolName == "export_docx")
+                        if let docPath = resolvedDocPath {
+                            if !filesModified.contains(docPath) {
+                                filesModified.append(docPath)
                             }
                             FlightRecorder.shared.recordFileChange(
                                 action: .fileCreate,
-                                filePath: pdfPath,
-                                description: "export_pdf: Generated official A4 PDF",
+                                filePath: docPath,
+                                description: isWord ? "export_docx: Generated official Word DOCX" : "export_pdf: Generated official A4 PDF",
                                 workspace: currentWorkspace ?? ""
                             )
-                            logActivity(.fileChange, "Exported PDF: \(URL(fileURLWithPath: pdfPath).lastPathComponent)", detail: pdfPath)
+                            logActivity(.fileChange, "Exported \(isWord ? "DOCX" : "PDF"): \(URL(fileURLWithPath: docPath).lastPathComponent)", detail: docPath)
                         } else {
-                            filesModified.append(currentWorkspace ?? "exported.pdf")
+                            filesModified.append(currentWorkspace ?? (isWord ? "exported.docx" : "exported.pdf"))
                         }
                     }
 
@@ -5134,7 +5137,7 @@ class AgentService: ObservableObject {
         let base = normalizeToolName(toolName)
         return [
             "file_write", "replace_in_file", "multi_replace_in_file", "patch_file", "apply_patch", "rename_file", "create_directory",
-            "export_pdf", "skill_engine", "mcp_orchestrator", "swarm_orchestrator",
+            "export_pdf", "export_docx", "skill_engine", "mcp_orchestrator", "swarm_orchestrator",
             "shell", "device_runtime", "preview_control", "playground_run", "cell_run", "ardium_run",
             "invoke_subagent", "cell_create", "cell_update", "cell_delete", "computer_use_click",
             "computer_use_type", "computer_use_shortcut", "device_interact", "device_app_manage", "adb_execute"
@@ -6855,9 +6858,10 @@ class AgentService: ObservableObject {
         <tool_call>{"name":"computer_use","arguments":{"action":"zoom","x":200,"y":140,"width":360,"height":240}}</tool_call>
         <tool_call>{"name":"file_write","arguments":{"path":".microcode/playground/main.cpp","content":"#include <iostream>\\nint main() { std::cout << \\"Hello!\\\\n\\"; return 0; }"}}</tool_call>
         <tool_call>{"name":"replace_in_file","arguments":{"path":"src/app.swift","old_text":"let a = 1","new_text":"let a = 2"}}</tool_call>
-        <tool_call>{"name":"export_pdf","arguments":{"path":"Official_Documentation.pdf","markdown":"# เอกสารทางการ\\n\\n## 1. ภาพรวมระบบ\\n...","title":"เอกสารคู่มือทางการ","subtitle":"Dotmini Software · Official Documentation"}}</tool_call>
+        <tool_call>{"name":"export_pdf","arguments":{"path":"reports/Executive_Summary.pdf","template":"corporate_report","title":"รายงานสรุปผู้บริหาร","organization":"บริษัท ตัวอย่าง จำกัด","markdown":"## 1. ภาพรวม\\n..."}}</tool_call>
+        <tool_call>{"name":"export_docx","arguments":{"path":"docs/Saraban_Memo.docx","template":"thai_gov_memo","title":"ขออนุมัติงบประมาณ","organization":"กองเทคโนโลยีสารสนเทศ","document_number":"อว 0601/124","recipient":"ผู้อำนวยการสำนัก","markdown":"ด้วยกองเทคโนโลยีสารสนเทศ..."}}</tool_call>
         <tool_call>{"name":"shell","arguments":{"command":"clang++ -std=c++17 .microcode/playground/main.cpp -o /tmp/mc_out && /tmp/mc_out"}}</tool_call>
-        When asked to generate or export a PDF document (Thai or English), ALWAYS use the native `export_pdf` tool (either passing `"markdown"` directly or `"source_path"` after writing a `.md` file) instead of installing external Python/LaTeX packages. For Thai/English scanned documents, invoices, government tables, or images, use `openthai_ocr` (OpenThai 2.0 OCR). For controlling macOS desktop apps without screenshots, prefer `agent_desktop` (`skeleton` -> `drill` -> `click`/`type` on `@<snapshot_id>:e<N>` refs -> re-snapshot to verify), falling back to `computer_use` (`observe` + `mark_id`) for custom Canvas/Simulator views. Read only necessary files (using `start_line`/`end_line` for large files) so you stay fast and concise. Provide complete, runnable code and concise answers.
+        When asked to generate or export an official PDF or Word (.docx) document (Private Corporate or Thai Government Saraban), ALWAYS use the native `export_pdf` and `export_docx` tools (selecting the matching `template`: `corporate_report`, `corporate_memo`, `corporate_letter`, `corporate_invoice`, `thai_gov_memo`, `thai_gov_external`, `thai_gov_announcement`, `thai_gov_report`) instead of installing external Python/LaTeX packages. For Thai/English scanned documents, invoices, government tables, or images, use `openthai_ocr` (OpenThai 2.0 OCR). For controlling macOS desktop apps without screenshots, prefer `agent_desktop` (`skeleton` -> `drill` -> `click`/`type` on `@<snapshot_id>:e<N>` refs -> re-snapshot to verify), falling back to `computer_use` (`observe` + `mark_id`) for custom Canvas/Simulator views. Read only necessary files (using `start_line`/`end_line` for large files) so you stay fast and concise. Provide complete, runnable code and concise answers.
         """
     }
 

@@ -197,13 +197,13 @@ struct AgentExecutionEvidence {
             }
             return true
         }
-        return ["export_pdf", "rename_file", "create_directory", "delete_file",
+        return ["export_pdf", "export_docx", "rename_file", "create_directory", "delete_file",
                 "cell_create", "cell_update", "cell_delete"].contains(base)
     }
 
     static func verifies(name: String, arguments: [String: Any]) -> Bool {
         let base = normalize(name)
-        if base == "export_pdf" { return true }
+        if base == "export_pdf" || base == "export_docx" { return true }
         if base == "shell" { return (shellVerifies(arguments["command"] as? String ?? "") || launches(name: name, arguments: arguments)) && !mutates(name: name, arguments: arguments) }
         if base == "device_runtime" {
             return ["build", "test", "run", "diagnostics"].contains((arguments["operation"] as? String ?? "").lowercased())

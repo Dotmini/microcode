@@ -404,7 +404,7 @@ final class AgentSkillsStore: ObservableObject {
         switch id {
         case "frontend-design", "webapp-testing", "theme-factory",
              "microcode-anti-slop", "microcode-swift-macos-ui", "microcode-thai-ui-typography",
-             "microcode-arc-lang":
+             "microcode-official-documents", "microcode-arc-lang":
             return .coding
         default:
             return .engineering

@@ -375,9 +375,16 @@ public final class NativeComputerUseService {
             if AXUIElementCopyAttributeValue(appAX, kAXWindowsAttribute as CFString, &winVal) == .success,
                let axWindows = winVal as? [AXUIElement] {
                 var collected: [(role: String, label: String, value: String, enabled: Bool, frame: CGRect, elem: AXUIElement)] = []
+                var visitedNodes = 0
+                let maxVisitedNodes = 900
+                let walkDeadline = CFAbsoluteTimeGetCurrent() + 2.5
 
                 func walkAX(_ elem: AXUIElement, depth: Int) {
-                    guard depth <= maxDepth, collected.count < 95 else { return }
+                    guard depth <= maxDepth,
+                          collected.count < 95,
+                          visitedNodes < maxVisitedNodes,
+                          CFAbsoluteTimeGetCurrent() < walkDeadline else { return }
+                    visitedNodes += 1
                     let role = Self.axString(elem, kAXRoleAttribute) ?? ""
                     let title = Self.axString(elem, kAXTitleAttribute) ?? ""
                     let desc = Self.axString(elem, kAXDescriptionAttribute) ?? ""
@@ -413,12 +420,24 @@ public final class NativeComputerUseService {
                     if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                        let children = childrenRef as? [AXUIElement] {
                         for child in children.prefix(60) {
+                            if visitedNodes >= maxVisitedNodes || collected.count >= 95 || CFAbsoluteTimeGetCurrent() >= walkDeadline {
+                                break
+                            }
                             walkAX(child, depth: depth + 1)
                         }
                     }
                 }
 
-                for w in axWindows {
+                // Walk ONLY the target window matching target.bounds (fallback to first window) so multi-window apps never spin.
+                let matchingWindow: AXUIElement? = axWindows.first { w in
+                    guard let pos = Self.axPoint(w, kAXPositionAttribute),
+                          let sz = Self.axSize(w, kAXSizeAttribute) else { return false }
+                    return abs(pos.x - target.bounds.origin.x) <= 24
+                        && abs(pos.y - target.bounds.origin.y) <= 24
+                        && abs(sz.width - target.bounds.width) <= 24
+                        && abs(sz.height - target.bounds.height) <= 24
+                } ?? axWindows.first
+                if let w = matchingWindow {
                     walkAX(w, depth: 0)
                 }
 

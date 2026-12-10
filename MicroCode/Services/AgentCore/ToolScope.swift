@@ -171,10 +171,13 @@ struct ToolScope {
         }
 
         let documentHits = [
-            "image", "images", "picture", "photo", "screenshot", "pdf", "docx", "xlsx", "pptx", "csv", "tsv", "ocr",
-            "attachment", "attached", "document", "report", "export",
+            "image", "images", "picture", "photo", "screenshot", "pdf", "docx", "doc", "word", "xlsx", "pptx", "csv", "tsv", "ocr",
+            "attachment", "attached", "document", "report", "export", "proposal", "quotation", "quote", "invoice", "receipt",
+            "memo", "memorandum", "contract", "letter", "sop", "tor", "minutes", "saraban",
             ".png", ".jpg", ".jpeg", ".webp", ".heic", ".svg", ".gif", ".bmp", ".tiff",
-            "รูป", "ภาพ", "สกรีนช็อต", "แคปจอ", "เอกสาร", "ไฟล์แนบ", "แนบ", "รายงาน", "ส่งออก"
+            "รูป", "ภาพ", "สกรีนช็อต", "แคปจอ", "เอกสาร", "ไฟล์แนบ", "แนบ", "รายงาน", "ส่งออก",
+            "บันทึกข้อความ", "หนังสือราชการ", "หนังสือภายนอก", "ประกาศ", "คำสั่ง", "สารบรรณ", "ครุฑ",
+            "ใบเสนอราคา", "ใบแจ้งหนี้", "ใบกำกับภาษี", "ใบเสร็จ", "สัญญา", "ข้อเสนอ", "รายงานการประชุม", "เวิร์ด"
         ]
         if hasMediaAttachments || matcher.matchesAny(documentHits) {
             tiers.insert(.document)
@@ -296,7 +299,7 @@ struct ToolScope {
         "science_inspect": .science, "alphafold_validate": .science,
         "alphafold_input_validate": .science,
         // Documents & attachments (attachments in this turn or earlier turns always attach this tier)
-        "attachment_read": .document, "export_pdf": .document,
+        "attachment_read": .document, "export_pdf": .document, "export_docx": .document,
         "inspect_image": .document, "extract_pdf": .document, "openthai_ocr": .document,
         // Media generation & voice
         "generate_image": .multimodal, "generate_video": .multimodal,

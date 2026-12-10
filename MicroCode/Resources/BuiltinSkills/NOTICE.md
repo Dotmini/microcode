@@ -10,6 +10,7 @@ Skills are plain folders; the user can disable any of them in Settings → Agent
 | microcode-anti-slop | Quality bar for prose, code and UI. Paired with the `slop_check` tool. Always active. |
 | microcode-swift-macos-ui | Native macOS / SwiftUI interface rules. |
 | microcode-thai-ui-typography | Thai typography, copy and formatting rules. |
+| microcode-official-documents | Official Thai Government (Saraban) and Private Corporate PDF/DOCX document standards (`export_pdf`, `export_docx`). |
 | microcode-security-baseline | Minimum security rules for agent-written code. |
 | microcode-skill-authoring | How to write a skill that triggers and helps. |
 | microcode-arc-lang | Arc 3.x (formerly Ardium) language and `arc` CLI reference, from Arc's LANGUAGE_REFERENCE.md (3.1.0). |
