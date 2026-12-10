@@ -37,7 +37,7 @@ struct AgentSkillItem: Identifiable, Hashable {
         
         var icon: String {
             switch self {
-            case .all: return "sparkles"
+            case .all: return "square.grid.2x2"
             case .antigravity: return "atom"
             case .coding: return "curlybraces"
             case .cloudData: return "cloud.fill"
@@ -72,8 +72,8 @@ final class AgentSkillsStore: ObservableObject {
     private let disabledBuiltinKey = "microcode.disabledBuiltinSkills.v1"
     /// Workspace (repo-shipped) skills are opt-in; this stores the SKILL.md paths the user explicitly enabled.
     private let enabledProjectSkillPathsKey = "microcode.enabledProjectSkillPaths.v1"
-    /// Lean core operating protocol injected concisely; heavy specialized skills use AAIF 3-Tier Progressive Disclosure.
-    static let coreSkillIds = ["microcode-harness-core"]
+    /// Lean core operating protocol + Zero-AI-Slop HI bar injected concisely; heavy specialized skills use AAIF 3-Tier Progressive Disclosure.
+    static let coreSkillIds = ["microcode-harness-core", "microcode-anti-slop"]
     /// Ids in this namespace belong to MicroCode's bundled skills; repo / removable-volume skills may never claim them.
     static let reservedSkillIdPrefix = "microcode-"
 
@@ -342,7 +342,7 @@ final class AgentSkillsStore: ObservableObject {
         case .engineering:
             return ("terminal.fill", Color(nsColor: .secondaryLabelColor), "Dotmini / MCP Engine")
         case .all:
-            return ("sparkles", Color(nsColor: .secondaryLabelColor), "Unified AI")
+            return ("square.stack.3d.up", Color(nsColor: .secondaryLabelColor), "Unified AI")
         }
     }
     
@@ -685,7 +685,7 @@ struct AgentSkillsView: View {
             // ── Header Bar ──
             HStack(alignment: .center) {
                 HStack(spacing: 8) {
-                    Image(systemName: "sparkles.rectangle.stack")
+                    Image(systemName: "square.stack.3d.up")
                         .font(.system(size: 16))
                         .foregroundColor(.secondary)
                     

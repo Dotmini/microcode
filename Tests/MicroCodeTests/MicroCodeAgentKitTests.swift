@@ -641,4 +641,169 @@ final class MicroCodeAgentKitTests: XCTestCase {
         XCTAssertTrue(AIModelCapabilities.supportsOpenAIReasoningEffort("gpt-5.4"))
         XCTAssertFalse(AIModelCapabilities.supportsOpenAIReasoningEffort("gpt-4.1"))
     }
+
+    func testReasoningEffortInferenceAndReconciliation() {
+        XCTAssertEqual(AIReasoningEffort.inferred(fromModelID: "claude-opus-5-5-high"), .high)
+        XCTAssertEqual(AIReasoningEffort.inferred(fromModelID: "gemini-4-argon-medium"), .medium)
+        XCTAssertEqual(AIReasoningEffort.inferred(fromModelID: "gemini-4-argon-low"), .low)
+        XCTAssertEqual(AIReasoningEffort.inferred(fromModelID: "gemini-4-argon-extra"), .max)
+        XCTAssertEqual(AIReasoningEffort.inferred(fromModelID: "gemini-4-neon-xhigh"), .max)
+        XCTAssertNil(AIReasoningEffort.inferred(fromModelID: "claude-opus-5-5"))
+
+        // Reconciles mismatched pill on startup (e.g. Medium pill with `claude-opus-5-5-high` saved)
+        XCTAssertEqual(AIReasoningEffort.medium.reconciled(withModelID: "claude-opus-5-5-high"), .high)
+        XCTAssertEqual(AIReasoningEffort.low.reconciled(withModelID: "claude-opus-5-5-high"), .high)
+        // Preserves `.max` when the provider's highest tier slug uses `-high`
+        XCTAssertEqual(AIReasoningEffort.max.reconciled(withModelID: "claude-opus-5-5-high"), .max)
+        // Untiered base models keep the user's selected effort intact
+        XCTAssertEqual(AIReasoningEffort.medium.reconciled(withModelID: "claude-opus-5-5"), .medium)
+        XCTAssertEqual(AIReasoningEffort.low.reconciled(withModelID: "claude-opus-5-5"), .low)
+    }
+
+    func testStreamingToolFormatterPartialJSON() {
+        let partialWrite = #"{"path": "/tmp/PulseBoard/public/styles.css", "content": "body { color: "#
+        XCTAssertEqual(
+            AIStreamingToolFormatter.statusLabel(toolName: "file_write", partialJSON: partialWrite, byteCount: 4_300, queuedCount: 1),
+            "Writing styles.css (4.2 KB)…"
+        )
+        XCTAssertEqual(
+            AIStreamingToolFormatter.statusLabel(toolName: "file_write", partialJSON: partialWrite, byteCount: 4_300, queuedCount: 3),
+            "Writing styles.css (4.2 KB) · #3…"
+        )
+        XCTAssertEqual(
+            AIStreamingToolFormatter.statusLabel(toolName: "file_write", partialJSON: "", byteCount: 0, queuedCount: 1),
+            "Writing file…"
+        )
+        XCTAssertEqual(
+            AIStreamingToolFormatter.statusLabel(toolName: "replace_in_file", partialJSON: #"{"file_path":"Sources/ContentView.swift","target":"a"#, byteCount: 1024),
+            "Editing ContentView.swift (1.0 KB)…"
+        )
+        XCTAssertEqual(
+            AIStreamingToolFormatter.statusLabel(toolName: "shell", partialJSON: #"{"command":"npm test && node server.mjs"#, byteCount: 40),
+            "Preparing command: npm test && node server.mjs"
+        )
+        XCTAssertEqual(
+            AIStreamingToolFormatter.statusLabel(toolName: "preview_control", partialJSON: #"{"action":"reload""#, byteCount: 20),
+            "Preparing preview (reload)…"
+        )
+    }
+
+    func testUIQualityGateCatchesWebAndSwiftAISlopAndHIBugs() {
+        let sloppyHTML = """
+        <html>
+        <body>
+          <h1>🚀 Supercharge your workflow</h1>
+          <div class="modal" hidden>Details</div>
+          <table><tr><td>120.00</td></tr></table>
+        </body>
+        </html>
+        """
+        let sloppyCSS = """
+        .hero {
+          background: linear-gradient(135deg, #7c3aed, #ec4899);
+          box-shadow: 0 0 30px rgba(139, 92, 246, 0.5);
+          -webkit-background-clip: text;
+        }
+        .card { backdrop-filter: blur(20px); }
+        .card-alt { backdrop-filter: blur(24px); }
+        .modal { display: flex; }
+        .layout { display: grid; grid-template-columns: 1fr; }
+        """
+        let sloppySwift = """
+        import SwiftUI
+        @main struct DemoApp: App {
+            var body: some Scene {
+                WindowGroup {
+                    VStack {
+                        Text("✨ Welcome")
+                        Image(systemName: "sparkles")
+                    }
+                    .background(LinearGradient(colors: [.purple, .blue], startPoint: .top, endPoint: .bottom))
+                }
+            }
+        }
+        """
+
+        let report = UIQualityGate.audit(
+            files: [
+                (path: "/tmp/app/public/index.html", content: sloppyHTML),
+                (path: "/tmp/app/public/styles.css", content: sloppyCSS),
+                (path: "/tmp/app/Sources/DemoApp/DemoApp.swift", content: sloppySwift)
+            ],
+            userPrompt: "สร้างเว็บและแอปจัดการเอกสารองค์กร"
+        )
+        XCTAssertFalse(report.passed)
+        let ruleIDs = Set(report.findings.map(\.ruleID))
+        XCTAssertTrue(ruleIDs.contains("HI-SLOP-01"), "Expected purple gradient detection: \(ruleIDs)")
+        XCTAssertTrue(ruleIDs.contains("HI-SLOP-02"), "Expected gradient text detection: \(ruleIDs)")
+        XCTAssertTrue(ruleIDs.contains("HI-SLOP-03"), "Expected neon glow detection: \(ruleIDs)")
+        XCTAssertTrue(ruleIDs.contains("HI-SLOP-04"), "Expected emoji chrome detection: \(ruleIDs)")
+        XCTAssertTrue(ruleIDs.contains("HI-SLOP-05"), "Expected sparkles icon detection: \(ruleIDs)")
+        XCTAssertTrue(ruleIDs.contains("HI-SLOP-06"), "Expected AI hype copy detection: \(ruleIDs)")
+        XCTAssertTrue(ruleIDs.contains("HI-SLOP-07"), "Expected glassmorphism soup detection: \(ruleIDs)")
+        XCTAssertTrue(ruleIDs.contains("HI-BUG-01"), "Expected CSS [hidden] display override detection: \(ruleIDs)")
+        XCTAssertTrue(ruleIDs.contains("HI-BUG-02"), "Expected macOS setActivationPolicy detection: \(ruleIDs)")
+        XCTAssertTrue(ruleIDs.contains("HI-GRID-01"), "Expected CSS grid bare 1fr detection: \(ruleIDs)")
+        XCTAssertTrue(ruleIDs.contains("HI-NUM-01"), "Expected missing tabular-nums detection: \(ruleIDs)")
+        XCTAssertTrue(report.remediationPrompt.contains("Zero-AI-Slop & Human Interface Quality Gate"))
+    }
+
+    func testUIQualityGatePassesFormalHIAndRespectsUserOptIn() {
+        let formalHTML = """
+        <html lang="th">
+        <body>
+          <header><h1>ทะเบียนสัญญาจัดซื้อจัดจ้าง</h1></header>
+          <div class="drawer" hidden>รายละเอียด</div>
+          <table><tr><td class="num">125,000.00</td></tr></table>
+        </body>
+        </html>
+        """
+        let formalCSS = """
+        [hidden] { display: none !important; }
+        body { background: #F6F7F9; color: #0F172A; }
+        .layout { display: grid; grid-template-columns: minmax(0, 1fr); }
+        .drawer { display: flex; }
+        .num { font-variant-numeric: tabular-nums; }
+        """
+        let formalSwift = """
+        import SwiftUI
+        import AppKit
+        @main struct FormalApp: App {
+            init() {
+                NSApplication.shared.setActivationPolicy(.regular)
+            }
+            var body: some Scene {
+                WindowGroup {
+                    Label("ใบกำกับภาษี", systemImage: "doc.text")
+                        .monospacedDigit()
+                }
+            }
+        }
+        """
+
+        let cleanReport = UIQualityGate.audit(
+            files: [
+                (path: "/tmp/app/public/index.html", content: formalHTML),
+                (path: "/tmp/app/public/styles.css", content: formalCSS),
+                (path: "/tmp/app/Sources/FormalApp/FormalApp.swift", content: formalSwift)
+            ],
+            userPrompt: "สร้างระบบทะเบียนสัญญา"
+        )
+        XCTAssertTrue(cleanReport.passed, "Expected formal UI to pass cleanly: \(cleanReport.findings)")
+        XCTAssertTrue(cleanReport.findings.isEmpty, "Unexpected findings: \(cleanReport.findings)")
+
+        // Respect explicit user request for neon cyberpunk + emoji
+        let optInReport = UIQualityGate.audit(
+            files: [
+                (path: "/tmp/game/public/index.html", content: "<h1>🚀 Neon Arcade</h1>"),
+                (path: "/tmp/game/public/styles.css", content: ".hero { background: linear-gradient(135deg, #7c3aed, #ec4899); }")
+            ],
+            userPrompt: "Build a playful cyberpunk neon game UI with emoji"
+        )
+        XCTAssertTrue(optInReport.passed, "Explicit user opt-in should not be blocked: \(optInReport.findings)")
+
+        // Non-UI backend / test files are skipped
+        XCTAssertFalse(UIQualityGate.isUIFile(path: "/tmp/app/server.mjs", content: "console.log('hi')"))
+        XCTAssertFalse(UIQualityGate.isUIFile(path: "/tmp/app/Tests/FooTests.swift", content: "import SwiftUI"))
+    }
 }

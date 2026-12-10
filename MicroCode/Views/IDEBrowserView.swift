@@ -945,6 +945,18 @@ final class IDEBrowserAutomationService: NSObject, ObservableObject, WKScriptMes
         let liveSet = Set(processes.map(\.port))
         let bridgeBusy = UniversalAppPreviewBridge.shared.isBuilding || (UniversalAppPreviewBridge.shared.activeProcess?.isRunning == true)
 
+        // Never evict or hijack a URL explicitly pinned by the user or `preview_control`
+        // (e.g., while the workspace server is briefly restarting on its pinned port).
+        if runtime.isTargetWebURLPinned, runtime.targetWebURL != nil {
+            if let pinnedPort = runtime.targetWebURL?.port, liveSet.contains(pinnedPort) {
+                if runtime.lastDetectedDevServerPort != pinnedPort {
+                    runtime.lastDetectedDevServerPort = pinnedPort
+                }
+            }
+            PhoneCompanionService.shared.broadcastSSEStateNow()
+            return
+        }
+
         // Evict stale/dead localhost port when process is no longer listening
         if let prevPort = runtime.lastDetectedDevServerPort, !liveSet.contains(prevPort), !bridgeBusy {
             runtime.lastDetectedDevServerPort = nil
@@ -1184,6 +1196,11 @@ final class IDEBrowserAutomationService: NSObject, ObservableObject, WKScriptMes
             if raw.contains("://") { return URL(string: raw) }
             return URL(string: "http://\(raw)")
         }
+        if DeviceRuntimeService.shared.isTargetWebURLPinned,
+           let targetURL = DeviceRuntimeService.shared.targetWebURL,
+           targetURL.absoluteString != "about:blank" {
+            return targetURL
+        }
         if let pvURL = activePreviewWebView?.url, pvURL.absoluteString != "about:blank" {
             return pvURL
         }
@@ -1350,7 +1367,7 @@ final class IDEBrowserAutomationService: NSObject, ObservableObject, WKScriptMes
                 DeviceRuntimeService.shared.embeddedDockMode = .web
                 PreviewDockService.shared.isDockVisible = true
                 PreviewDockService.shared.selectTab(id: "web")
-                DeviceRuntimeService.shared.targetWebURL = url
+                DeviceRuntimeService.shared.setTargetWebURL(url, pinned: true)
                 if activePreviewWebView == nil {
                     try? await Task.sleep(nanoseconds: 150_000_000)
                 }

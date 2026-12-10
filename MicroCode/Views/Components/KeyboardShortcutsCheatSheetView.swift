@@ -42,7 +42,7 @@ enum ShortcutCategory: String, CaseIterable, Identifiable {
         case .panels: return "sidebar.left"
         case .files: return "doc.on.doc"
         case .code: return "play.circle"
-        case .ai: return "sparkles"
+        case .ai: return "terminal"
         case .git: return "shippingbox"
         }
     }

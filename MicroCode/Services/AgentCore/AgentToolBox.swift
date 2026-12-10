@@ -1726,11 +1726,11 @@ struct PreviewControlTool: AgentTool {
                         ? URL(string: trimmed)
                         : (trimmed.hasPrefix("/") ? URL(fileURLWithPath: trimmed) : URL(string: "http://\(trimmed)"))
                     if let parsedURL = parsedURL {
-                        runtime.targetWebURL = parsedURL
+                        runtime.setTargetWebURL(parsedURL, pinned: true)
                     }
                 } else if resolvedTab == "web" {
                     IDEBrowserAutomationService.shared.scanActivePorts()
-                    if let bestURL = IDEBrowserAutomationService.shared.resolveBestWebAppURL() {
+                    if !runtime.isTargetWebURLPinned, let bestURL = IDEBrowserAutomationService.shared.resolveBestWebAppURL() {
                         runtime.targetWebURL = bestURL
                     }
                 }
@@ -1775,7 +1775,7 @@ struct PreviewControlTool: AgentTool {
                 guard let target = target else {
                     throw ToolBoxError.invalidParams("Invalid URL format: \(urlString)")
                 }
-                runtime.targetWebURL = target
+                runtime.setTargetWebURL(target, pinned: true)
                 return "✅ WebApp Preview URL navigated to: \(target.absoluteString)\(livePreviewDiagnosticsSuffix())"
 
             case "switch_mode":

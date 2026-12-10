@@ -260,7 +260,7 @@ public struct AgentEcosystemConfigView: View {
                         NotificationCenter.default.post(name: NSNotification.Name("MicroCode.OpenAgentConnections"), object: nil)
                     }
                 } label: {
-                    Label("1-Click Install & Login Wizard…", systemImage: "sparkles")
+                    Label("1-Click Install & Login Wizard…", systemImage: "arrow.down.circle")
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .buttonStyle(.borderedProminent)

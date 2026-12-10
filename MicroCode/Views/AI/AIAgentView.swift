@@ -3532,6 +3532,7 @@ struct AIAgentView: View {
                                 switchToNativeMode(mode: "subscription")
                                 appState.aiProvider = subModel.aiProviderID
                                 appState.aiModel = subModel.modelID
+                                appState.syncReasoningEffortWithModel(subModel.modelID)
                                 SubscriptionAuthManager.shared.activeProvider = subModel.provider
                                 UserDefaults.standard.set(subModel.provider.rawValue, forKey: "subscriptionActiveProvider")
                                 UserDefaults.standard.set("subscription", forKey: "aiKeyMode")
@@ -6226,19 +6227,8 @@ struct AIAgentView: View {
         acpHost.activeAgentId = config.id
         appState.aiProvider = engineId
         appState.aiModel = modelId
-        // Sync Reasoning Effort when picking a tiered AGY slug (`-low`/`-medium`/`-high`/`-xhigh`) so composer pill never disagrees
-        if type == .agy {
-            let lowerModel = modelId.lowercased()
-            if lowerModel.hasSuffix("-xhigh") || lowerModel.hasSuffix("-extra") {
-                appState.aiReasoningEffort = .max
-            } else if lowerModel.hasSuffix("-high") {
-                appState.aiReasoningEffort = .high
-            } else if lowerModel.hasSuffix("-medium") {
-                appState.aiReasoningEffort = .medium
-            } else if lowerModel.hasSuffix("-low") {
-                appState.aiReasoningEffort = .low
-            }
-        }
+        // Sync Reasoning Effort when picking any tiered slug (`-low`/`-medium`/`-high`/`-xhigh`) so composer pill never disagrees
+        appState.syncReasoningEffortWithModel(modelId)
         if let session = acpHost.sessions[config.id] {
             session.selectModel(modelId)
             session.selectEffort(appState.aiReasoningEffort)
@@ -6298,6 +6288,7 @@ struct AIAgentView: View {
                 appState.aiModel = "deepseek-chat"
             }
         }
+        appState.syncReasoningEffortWithModel(appState.aiModel)
         appState.saveSettings()
     }
     
@@ -6432,6 +6423,7 @@ struct AIAgentView: View {
             switchToNativeMode(mode: "subscription")
             appState.aiProvider = subModel.aiProviderID
             appState.aiModel = subModel.modelID
+            appState.syncReasoningEffortWithModel(subModel.modelID)
             SubscriptionAuthManager.shared.activeProvider = subModel.provider
             UserDefaults.standard.set(subModel.provider.rawValue, forKey: "subscriptionActiveProvider")
             UserDefaults.standard.set("subscription", forKey: "aiKeyMode")
@@ -6469,6 +6461,21 @@ struct AIAgentView: View {
                             let matched = activeEntry.resolvedModel(for: level)
                             if matched.modelID != self.appState.aiModel {
                                 self.appState.aiModel = matched.modelID
+                                self.appState.saveSettings()
+                            }
+                        }
+                    } else if self.currentKeyMode == "direct",
+                              let providerModels = AIModelCatalog.shared.provider(self.appState.aiProvider)?.models,
+                              !providerModels.isEmpty {
+                        let base = AIModelCapabilities.stripEffortSuffix(from: self.appState.aiModel).lowercased()
+                        let siblings = providerModels.filter { AIModelCapabilities.stripEffortSuffix(from: $0.id).lowercased() == base }
+                        if siblings.count > 1 {
+                            let untiered = siblings.first(where: { AIReasoningEffort.inferred(fromModelID: $0.id) == nil })
+                            let target: AIModelDefinition? =
+                                siblings.first(where: { AIReasoningEffort.inferred(fromModelID: $0.id) == level })
+                                ?? (level == .max ? (siblings.first(where: { AIReasoningEffort.inferred(fromModelID: $0.id) == .high }) ?? untiered) : untiered)
+                            if let target, target.id != self.appState.aiModel {
+                                self.appState.aiModel = target.id
                                 self.appState.saveSettings()
                             }
                         }
@@ -6532,7 +6539,7 @@ struct AIAgentView: View {
             ))
         }
         entMenu.addItem(.separator())
-        entMenu.addItem(makeActionMenuItem("Paste Clipboard URL / cURL / .env to Connect…", systemImage: "wand.and.stars") {
+        entMenu.addItem(makeActionMenuItem("Paste Clipboard URL / cURL / .env to Connect…", systemImage: "doc.on.clipboard") {
             if let clip = NSPasteboard.general.string(forType: .string),
                let res = entService.applySmartPaste(clip) {
                 Task { _ = await entService.discoverModelsAndVerify(profileId: res.profile.id) }
@@ -6989,6 +6996,7 @@ struct AIAgentView: View {
     private func setModel(_ provider: String, _ model: String) {
         appState.aiProvider = provider
         appState.aiModel = model
+        appState.syncReasoningEffortWithModel(model)
         if provider == "omni" {
             UserDefaults.standard.set("cloud", forKey: "aiKeyMode")
         } else if provider != "local" {

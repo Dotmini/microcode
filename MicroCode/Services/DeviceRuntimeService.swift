@@ -363,6 +363,7 @@ final class DeviceRuntimeService: ObservableObject {
             }
         }
     }
+    @Published var isTargetWebURLPinned: Bool = false
     @Published var targetWebURL: URL? = nil {
         didSet {
             if let port = targetWebURL?.port, (1...65535).contains(port) {
@@ -370,11 +371,37 @@ final class DeviceRuntimeService: ObservableObject {
                     lastDetectedDevServerPort = port
                 }
             }
+            if targetWebURL == nil {
+                isTargetWebURLPinned = false
+            }
             if oldValue != targetWebURL {
                 previewReloadSeq &+= 1
                 PhoneCompanionService.shared.broadcastSSEStateNow()
             }
         }
+    }
+
+    func setTargetWebURL(_ url: URL?, pinned: Bool = false) {
+        if let url {
+            if pinned {
+                isTargetWebURLPinned = true
+            }
+            let unchanged = (targetWebURL == url)
+            targetWebURL = url
+            if unchanged {
+                // Ensure WebBrowserView re-navigates even when the same URL is explicitly re-applied
+                // (e.g., recovering from a standby error page or server restart).
+                webRefreshTrigger.toggle()
+            }
+        } else {
+            isTargetWebURLPinned = false
+            targetWebURL = nil
+        }
+    }
+
+    func clearTargetWebURL() {
+        isTargetWebURLPinned = false
+        targetWebURL = nil
     }
     @Published var webRefreshTrigger: Bool = false {
         didSet {

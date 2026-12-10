@@ -1096,6 +1096,10 @@ final class AIStreamContext: @unchecked Sendable {
             AgentService.shared.lastFailoverBanner = notice
         }
     }
+
+    static func recordStreamingToolStatus(_ label: String?) {
+        current?.onExternalToolCall?("__streaming_status__", ["label": label ?? ""])
+    }
 }
 
 @MainActor
@@ -6173,6 +6177,11 @@ final class AIClient: ObservableObject {
         var isStreamingReasoning = false
         var emittedNativeToolCalls = false
         var sawLengthTruncation = false
+        var openAIStreamedToolName = ""
+        var openAIStreamedToolArgs = ""
+        var openAIStreamedToolCount = 0
+        var openAILastToolStatusEmit: TimeInterval = 0
+        var openAILastToolLabel = ""
 
         func flushBufferedToolCalls() {
             for buffer in toolCallAccumulator.drain() {
@@ -6277,13 +6286,44 @@ final class AIClient: ObservableObject {
                 }
                 for tc in toolCalls {
                     toolCallAccumulator.add(delta: tc)
+                    if let fn = tc["function"] as? [String: Any] {
+                        if let name = fn["name"] as? String, !name.isEmpty {
+                            let resolved = openAIToolFromWire[name] ?? name
+                            openAIStreamedToolName = resolved
+                            openAIStreamedToolArgs = ""
+                            openAIStreamedToolCount += 1
+                            openAILastToolStatusEmit = 0
+                        }
+                        if let argChunk = fn["arguments"] as? String, !argChunk.isEmpty {
+                            openAIStreamedToolArgs += argChunk
+                        }
+                    }
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                if !openAIStreamedToolName.isEmpty && (now - openAILastToolStatusEmit >= 0.25 || openAILastToolStatusEmit == 0) {
+                    let label = AIStreamingToolFormatter.statusLabel(
+                        toolName: openAIStreamedToolName,
+                        partialJSON: openAIStreamedToolArgs,
+                        byteCount: openAIStreamedToolArgs.utf8.count,
+                        queuedCount: max(1, openAIStreamedToolCount)
+                    )
+                    if label != openAILastToolLabel {
+                        openAILastToolLabel = label
+                        openAILastToolStatusEmit = now
+                        AIStreamContext.recordStreamingToolStatus(label)
+                    }
                 }
             }
             
             // Check finish reason
             if finishReason == "tool_calls" {
+                AIStreamContext.recordStreamingToolStatus(nil)
                 flushBufferedToolCalls()
             }
+        }
+        
+        if !openAILastToolLabel.isEmpty {
+            AIStreamContext.recordStreamingToolStatus(nil)
         }
         
         if isStreamingReasoning {
@@ -6753,6 +6793,9 @@ final class AIClient: ObservableObject {
         var currentToolName = ""
         var currentToolArgs = ""
         var currentToolId = ""
+        var streamedToolBlockCount = 0
+        var lastToolStatusEmitUptime: TimeInterval = 0
+        var lastToolStatusLabel = ""
         var currentThinkingText = ""
         var currentThinkingSignature = ""
         var isStreamingThinking = false
@@ -6776,6 +6819,10 @@ final class AIClient: ObservableObject {
                     currentBlockType = bType
                     switch bType {
                     case "thinking":
+                        if !lastToolStatusLabel.isEmpty {
+                            lastToolStatusLabel = ""
+                            AIStreamContext.recordStreamingToolStatus(nil)
+                        }
                         currentThinkingText = (block["thinking"] as? String) ?? ""
                         currentThinkingSignature = (block["signature"] as? String) ?? ""
                         if !currentThinkingText.isEmpty {
@@ -6803,7 +6850,21 @@ final class AIClient: ObservableObject {
                         currentToolName = anthropicToolFromWire[wireToolName] ?? wireToolName
                         currentToolId = block["id"] as? String ?? UUID().uuidString
                         currentToolArgs = ""
+                        streamedToolBlockCount += 1
+                        let initialLabel = AIStreamingToolFormatter.statusLabel(
+                            toolName: currentToolName,
+                            partialJSON: "",
+                            byteCount: 0,
+                            queuedCount: streamedToolBlockCount
+                        )
+                        lastToolStatusLabel = initialLabel
+                        lastToolStatusEmitUptime = ProcessInfo.processInfo.systemUptime
+                        AIStreamContext.recordStreamingToolStatus(initialLabel)
                     case "text":
+                        if !lastToolStatusLabel.isEmpty {
+                            lastToolStatusLabel = ""
+                            AIStreamContext.recordStreamingToolStatus(nil)
+                        }
                         if isStreamingThinking {
                             isStreamingThinking = false
                             appendStreamToken("</thought>\n\n", onToken: onToken)
@@ -6838,6 +6899,21 @@ final class AIClient: ObservableObject {
                     } else if let partial = delta["partial_json"] as? String {
                         currentToolArgs += partial
                         onToken("") // heartbeat for idle watchdog during large tool JSON payloads
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let shouldCheckPathEarly = !lastToolStatusLabel.contains(".") && currentToolArgs.count <= 400
+                        if !currentToolName.isEmpty && (shouldCheckPathEarly || now - lastToolStatusEmitUptime >= 0.25) {
+                            let updatedLabel = AIStreamingToolFormatter.statusLabel(
+                                toolName: currentToolName,
+                                partialJSON: currentToolArgs,
+                                byteCount: currentToolArgs.utf8.count,
+                                queuedCount: max(1, streamedToolBlockCount)
+                            )
+                            if updatedLabel != lastToolStatusLabel {
+                                lastToolStatusLabel = updatedLabel
+                                lastToolStatusEmitUptime = now
+                                AIStreamContext.recordStreamingToolStatus(updatedLabel)
+                            }
+                        }
                     }
                 }
             case "content_block_stop":
@@ -6904,6 +6980,9 @@ final class AIClient: ObservableObject {
             default:
                 break
             }
+        }
+        if !lastToolStatusLabel.isEmpty {
+            AIStreamContext.recordStreamingToolStatus(nil)
         }
         if isStreamingThinking {
             isStreamingThinking = false

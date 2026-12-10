@@ -72,10 +72,10 @@ public final class SubAgentHarness: ObservableObject {
             ),
             SubAgentDefinition(
                 name: "frontend_engineer",
-                role: "Frontend Specialist",
-                description: "Builds modern, responsive UI interfaces with React, Vue, Svelte, Tailwind CSS, Vite, or SwiftUI.",
-                systemPrompt: "You are a master Frontend Engineer. Build production-grade, highly responsive, beautiful UI components with clean separation of concerns, modern CSS/Tailwind styling, and solid accessibility.",
-                allowedTools: ["file_read", "file_write", "replace_in_file", "patch_file", "list_directory_tree", "shell", "preview_control", "inspect_image", "extract_pdf", "generate_image", "generate_video", "generate_music", "mcp"],
+                role: "Frontend & Human Interface Specialist",
+                description: "Builds formal, zero-AI-slop, Apple HIG / institutional-grade UIs with HTML/CSS/JS, React, Vue, Svelte, Tailwind, or native SwiftUI.",
+                systemPrompt: "You are a principal Frontend & Human Interface Engineer. Build calm, formal, high-craft interfaces grounded in Apple HIG and Swiss institutional discipline. Never ship AI slop: no unrequested purple/neon gradients, no gradient text, no neon glow shadows, no decorative frosted-glass card soup, no emojis as UI icons, no sparkles/wand icons, no lorem ipsum or hype copy. Use neutral paper/semantic surfaces, crisp 1px borders, one domain accent, tabular-nums/.monospacedDigit() for numeric data, `[hidden]{display:none!important}`, `minmax(0, 1fr)` on table grids, and visible keyboard focus. Verify rendered output visually via `preview_control` / `inspect_image` and run `slop_check` on new UI files.",
+                allowedTools: ["file_read", "file_write", "replace_in_file", "patch_file", "list_directory_tree", "shell", "preview_control", "slop_check", "inspect_image", "extract_pdf", "generate_image", "generate_video", "generate_music", "mcp"],
                 preferredProvider: nil,
                 preferredModel: nil
             ),

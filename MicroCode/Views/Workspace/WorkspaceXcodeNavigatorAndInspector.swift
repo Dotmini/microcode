@@ -1885,7 +1885,7 @@ struct AgenticContextInspector: View {
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Image(systemName: "sparkles")
+                    Image(systemName: "doc.plaintext")
                         .foregroundColor(.accentColor)
                         .font(.system(size: 11))
                     Text("Execution Walkthrough")

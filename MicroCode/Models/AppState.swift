@@ -1168,6 +1168,15 @@ class AppState: ObservableObject {
             AIReasoningEffort.save(aiReasoningEffort)
         }
     }
+
+    /// Reconciles `aiReasoningEffort` with an explicitly tiered model slug (e.g. `claude-opus-5-5-high` -> `.high`)
+    /// so the composer effort pill never disagrees with the model variant dispatched on Turn 1.
+    func syncReasoningEffortWithModel(_ modelID: String) {
+        let reconciled = aiReasoningEffort.reconciled(withModelID: modelID)
+        if reconciled != aiReasoningEffort {
+            aiReasoningEffort = reconciled
+        }
+    }
     @Published var mixMode: Bool = false  // Use multiple AI providers
     @Published var autoFormatOnSave: Bool = false
     @Published var apiKeys: [String: String] = [:]
@@ -1713,6 +1722,7 @@ class AppState: ObservableObject {
             defaults.set(aiProvider, forKey: "aiProvider")
             defaults.set(aiModel, forKey: "aiModel")
         }
+        syncReasoningEffortWithModel(aiModel)
 
         defaults.removeObject(forKey: "microRentToken")
         unsetenv("MICRORENT_TOKEN")

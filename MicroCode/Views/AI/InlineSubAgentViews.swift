@@ -1107,7 +1107,7 @@ struct AgentSquadBuilderSheet: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "sparkles")
+                        Image(systemName: "list.bullet")
                             .font(.system(size: 10))
                             .padding(4)
                     }

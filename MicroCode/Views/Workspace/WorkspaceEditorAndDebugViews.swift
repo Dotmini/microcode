@@ -1331,7 +1331,7 @@ struct CodeEditor: View {
                     }
                 }) {
                     HStack(spacing: 4) {
-                        Image(systemName: "wand.and.stars")
+                        Image(systemName: "pencil.line")
                             .font(.system(size: 9.5, weight: .semibold))
                         Text("Inline Edit (⌘K)")
                             .font(.system(size: 10, weight: .medium))
@@ -1417,7 +1417,7 @@ struct CodeEditor: View {
             // Inline Cmd+K Prompt & Review Bar
             if showInlineCmdK || inlinePreEditSnapshot != nil {
                 HStack(spacing: 8) {
-                    Image(systemName: "wand.and.stars")
+                    Image(systemName: "pencil.line")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.accentColor)
                     
@@ -2302,7 +2302,7 @@ struct DebugArea: View {
                             }
                         } label: {
                             HStack(spacing: 3) {
-                                Image(systemName: "sparkles")
+                                Image(systemName: "wrench.and.screwdriver")
                                     .font(.system(size: 9.5))
                                 Text("Fix with AI")
                                     .font(.system(size: 10, weight: .medium))

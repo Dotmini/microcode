@@ -52,6 +52,39 @@ public enum AIReasoningEffort: String, Codable, CaseIterable, Identifiable, Send
         defaults.set(effort.rawValue, forKey: userDefaultsKey)
     }
 
+    /// Extracts an explicit effort tier suffix embedded in a model identifier
+    /// (e.g. `claude-opus-5-5-high` -> `.high`, `gemini-4-argon-low` -> `.low`, `gemini-4-argon-extra` -> `.max`).
+    public static func inferred(fromModelID modelID: String) -> AIReasoningEffort? {
+        let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        if lower.hasSuffix("-xhigh") || lower.hasSuffix("-extra-high") || lower.hasSuffix("-extra") || lower.hasSuffix("-max") {
+            return .max
+        }
+        if lower.hasSuffix("-high") {
+            return .high
+        }
+        if lower.hasSuffix("-medium") || lower.hasSuffix("-med") {
+            return .medium
+        }
+        if lower.hasSuffix("-low") || lower.hasSuffix("-minimal") {
+            return .low
+        }
+        return nil
+    }
+
+    /// Reconciles the user's selected reasoning effort with an explicitly tiered model slug so the UI pill
+    /// never disagrees with the model variant being dispatched.
+    /// Preserves `.max` when the highest available slug uses `-high` (e.g. `claude-opus-5-5-high`).
+    public func reconciled(withModelID modelID: String) -> AIReasoningEffort {
+        guard let embedded = AIReasoningEffort.inferred(fromModelID: modelID) else {
+            return self
+        }
+        if self == .max && embedded == .high {
+            return .max
+        }
+        return embedded
+    }
+
     /// Anthropic extended thinking `budget_tokens`. Always >= 1024 and strictly < `maxTokens` when `maxTokens > 1024`.
     public func anthropicBudgetTokens(maxTokens: Int) -> Int {
         guard maxTokens > 1_024 else { return 0 }
@@ -537,3 +570,115 @@ public enum AIModelCapabilities {
 
 /// Alias exposing `AIReasoningAndCapabilities.sanitizeToolName(_:)` alongside `AIModelCapabilities`.
 public typealias AIReasoningAndCapabilities = AIModelCapabilities
+
+/// Formats live status labels while an LLM is still streaming large `tool_use` / `tool_calls` JSON payloads
+/// (for example multi-file parallel `file_write` batches), so the UI shows concrete progress instead of a static timer.
+public enum AIStreamingToolFormatter {
+    public static func statusLabel(
+        toolName: String,
+        partialJSON: String,
+        byteCount: Int,
+        queuedCount: Int = 1
+    ) -> String {
+        let lower = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let pathValue = extractFirstJSONStringValue(keys: ["path", "file_path", "target_file", "filePath", "filename"], in: partialJSON)
+        let basename = pathValue.map { ($0 as NSString).lastPathComponent }.flatMap { $0.isEmpty ? nil : $0 }
+        let sizeSuffix: String = {
+            guard byteCount >= 512 else { return "" }
+            let kb = Double(byteCount) / 1024.0
+            return String(format: " (%.1f KB)", kb)
+        }()
+        let batchSuffix = queuedCount > 1 ? " · #\(queuedCount)" : ""
+
+        if lower.contains("write") || lower == "create_file" {
+            if let file = basename {
+                return "Writing \(file)\(sizeSuffix)\(batchSuffix)…"
+            }
+            return "Writing file\(sizeSuffix)\(batchSuffix)…"
+        }
+        if lower.contains("replace") || lower.contains("patch") || lower.contains("edit") {
+            if let file = basename {
+                return "Editing \(file)\(sizeSuffix)\(batchSuffix)…"
+            }
+            return "Editing file\(sizeSuffix)\(batchSuffix)…"
+        }
+        if lower.contains("read") {
+            if let file = basename {
+                return "Preparing to read \(file)…"
+            }
+            return "Preparing file read…"
+        }
+        if lower == "shell" || lower == "run_terminal" || lower == "bash" {
+            if let cmd = extractFirstJSONStringValue(keys: ["command", "cmd"], in: partialJSON, allowIncomplete: true) {
+                let firstLine = cmd.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespaces) ?? ""
+                if !firstLine.isEmpty {
+                    let preview = firstLine.count > 44 ? String(firstLine.prefix(44)) + "…" : firstLine
+                    return "Preparing command: \(preview)"
+                }
+            }
+            return "Preparing shell command…"
+        }
+        if lower == "preview_control" || lower == "ide_browser" {
+            if let act = extractFirstJSONStringValue(keys: ["action"], in: partialJSON), !act.isEmpty {
+                return "Preparing preview (\(act))…"
+            }
+            return "Preparing live preview…"
+        }
+        if !lower.isEmpty {
+            return "Preparing \(toolName)\(sizeSuffix)\(batchSuffix)…"
+        }
+        return "Preparing tool call\(sizeSuffix)…"
+    }
+
+    /// Lightweight scanner for `"key": "value"` inside an incomplete JSON fragment (no full JSON parse required).
+    public static func extractFirstJSONStringValue(
+        keys: [String],
+        in partialJSON: String,
+        allowIncomplete: Bool = false
+    ) -> String? {
+        guard !partialJSON.isEmpty else { return nil }
+        for key in keys {
+            let needle = "\"\(key)\""
+            guard let keyRange = partialJSON.range(of: needle) else { continue }
+            var idx = keyRange.upperBound
+            while idx < partialJSON.endIndex, partialJSON[idx].isWhitespace {
+                idx = partialJSON.index(after: idx)
+            }
+            guard idx < partialJSON.endIndex, partialJSON[idx] == ":" else { continue }
+            idx = partialJSON.index(after: idx)
+            while idx < partialJSON.endIndex, partialJSON[idx].isWhitespace {
+                idx = partialJSON.index(after: idx)
+            }
+            guard idx < partialJSON.endIndex, partialJSON[idx] == "\"" else { continue }
+            idx = partialJSON.index(after: idx)
+            var result = ""
+            var escaped = false
+            while idx < partialJSON.endIndex {
+                let ch = partialJSON[idx]
+                if escaped {
+                    switch ch {
+                    case "n": result.append("\n")
+                    case "t": result.append("\t")
+                    case "r": result.append("\r")
+                    default: result.append(ch)
+                    }
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    return result.isEmpty ? nil : result
+                } else {
+                    result.append(ch)
+                }
+                if result.count >= 240 {
+                    return result
+                }
+                idx = partialJSON.index(after: idx)
+            }
+            if allowIncomplete && !result.isEmpty {
+                return result
+            }
+        }
+        return nil
+    }
+}

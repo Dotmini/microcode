@@ -1001,6 +1001,8 @@ class AgentService: ObservableObject {
             - When uncertain, ask for clarification before proceeding.
             - ALWAYS follow through with tool calls — never leave work incomplete.
             - Respond quickly. Avoid unnecessary preamble.
+
+            \(UIQualityGate.designContractPrompt)
             """
         }
 
@@ -2710,6 +2712,7 @@ class AgentService: ObservableObject {
         var usedPostMutationVerificationFallback = false
         var usedFollowThroughRecovery = false
         var usedPreFinishHookCheck = false
+        var usedUISlopGateCheck = false
         var completeAfterLocalSynthesizedTools = false
         var kernelRecoveryCount = 0
         var followThroughNagCount = 0
@@ -2901,8 +2904,13 @@ class AgentService: ObservableObject {
                         onFailoverNotice: { notice in
                             self.lastFailoverBanner = notice
                         },
-                        onExternalToolCall: { toolName, _ in
+                        onExternalToolCall: { toolName, params in
                             gate.touchActivity()
+                            if toolName == "__streaming_status__" {
+                                let label = (params["label"] as? String) ?? ""
+                                self.currentToolExecution = label.isEmpty ? nil : label
+                                return
+                            }
                             self.currentToolExecution = (toolName == "thinking") ? "Thinking..." : "Running \(toolName)..."
                             self.agentPhase = (toolName == "thinking") ? .thinking : .executing(toolName)
                         },
@@ -3288,6 +3296,26 @@ class AgentService: ObservableObject {
                         currentToolExecution = "Fixing pre_finish hook failure..."
                         agentPhase = .validating
                         continue
+                    }
+                }
+                if !isChatMode, !usedUISlopGateCheck, lastStopReason != .refusal, (!filesModified.isEmpty || !allToolResults.isEmpty) {
+                    usedUISlopGateCheck = true
+                    let uiFilesToAudit = Self.collectTurnUIQualityFiles(
+                        workspaceRoot: currentWorkspace,
+                        modifiedPaths: filesModified,
+                        since: turnStartedAt
+                    )
+                    if !uiFilesToAudit.isEmpty {
+                        let uiAudit = UIQualityGate.audit(files: uiFilesToAudit, userPrompt: content)
+                        if !uiAudit.passed {
+                            turnTrace.note("check.ui_slop")
+                            logActivity(.info, "UI/HI quality gate flagged \(uiAudit.findings.count) finding(s) (\(uiAudit.highCount) high); prompting agent to clean up")
+                            history.append((role: "assistant", content: streamedText.isEmpty ? "(no visible answer)" : streamedText))
+                            history.append((role: "user", content: uiAudit.remediationPrompt))
+                            currentToolExecution = "Enforcing Zero-AI-Slop & HI quality gate..."
+                            agentPhase = .validating
+                            continue
+                        }
                     }
                 }
                 if lastStopReason != .refusal, let rejection = await consensusRejectionBeforeFinish() {
@@ -5229,6 +5257,86 @@ class AgentService: ObservableObject {
             return result.output.hasPrefix(AgentExecutionEvidence.verifiedSubagentPrefix)
         }
         return AgentExecutionEvidence.mutates(name: result.toolName, arguments: result.toolParams ?? [:])
+    }
+
+    /// Collects UI source files created or modified during the current turn (via file tools OR shell scripts)
+    /// for the deterministic Zero-AI-Slop & Human Interface pre-finish gate.
+    private static func collectTurnUIQualityFiles(
+        workspaceRoot: String?,
+        modifiedPaths: [String],
+        since turnStartedAt: Date
+    ) -> [(path: String, content: String)] {
+        let fm = FileManager.default
+        let candidateExts = UIQualityGate.webUIExtensions
+            .union(UIQualityGate.nativeUIExtensions)
+            .union(UIQualityGate.scriptUIExtensions)
+        var resolvedPaths: [String] = []
+        var seen = Set<String>()
+
+        func appendCandidate(_ rawPath: String) {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let fullPath: String
+            if trimmed.hasPrefix("/") {
+                fullPath = trimmed
+            } else if let root = workspaceRoot, !root.isEmpty {
+                fullPath = (root as NSString).appendingPathComponent(trimmed)
+            } else {
+                return
+            }
+            let canonical = URL(fileURLWithPath: fullPath).standardizedFileURL.path
+            let ext = (canonical as NSString).pathExtension.lowercased()
+            guard candidateExts.contains(ext), seen.insert(canonical).inserted else { return }
+            resolvedPaths.append(canonical)
+        }
+
+        for p in modifiedPaths {
+            appendCandidate(p)
+        }
+
+        // Also catch UI files written via shell heredocs (`cat > ...`) during this turn.
+        if let root = workspaceRoot, !root.isEmpty {
+            let rootURL = URL(fileURLWithPath: root).standardizedFileURL
+            let ignoredDirs: Set<String> = [
+                ".git", "node_modules", ".build", "dist", "build", "target", "DerivedData",
+                ".next", ".nuxt", ".svelte-kit", ".venv", "venv", "__pycache__", ".microcode", "Pods"
+            ]
+            let cutoff = turnStartedAt.addingTimeInterval(-1.0)
+            if let enumerator = fm.enumerator(
+                at: rootURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                var visited = 0
+                for case let fileURL as URL in enumerator {
+                    visited += 1
+                    if visited > 400 || resolvedPaths.count >= 40 { break }
+                    let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .fileSizeKey])
+                    if values?.isDirectory == true {
+                        if ignoredDirs.contains(fileURL.lastPathComponent) || enumerator.level >= 5 {
+                            enumerator.skipDescendants()
+                        }
+                        continue
+                    }
+                    let ext = fileURL.pathExtension.lowercased()
+                    guard candidateExts.contains(ext) else { continue }
+                    if let mtime = values?.contentModificationDate, mtime >= cutoff {
+                        appendCandidate(fileURL.path)
+                    }
+                }
+            }
+        }
+
+        var loaded: [(path: String, content: String)] = []
+        for path in resolvedPaths.prefix(30) {
+            guard let attrs = try? fm.attributesOfItem(atPath: path),
+                  let size = attrs[.size] as? Int, size > 0, size <= 262_144,
+                  let text = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+            if UIQualityGate.isUIFile(path: path, content: text) {
+                loaded.append((path: path, content: text))
+            }
+        }
+        return loaded
     }
 
     private func isVerificationCheckpoint(_ result: ToolResultModel) -> Bool {

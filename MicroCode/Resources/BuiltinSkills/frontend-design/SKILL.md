@@ -54,7 +54,13 @@ Then review that plan against the brief before building: if any part of it reads
 
 When writing the code, be careful of structuring your CSS selector specificities. It's easy to generate CSS classes that cancel each other out (especially with a type-based selector like .section and an element-based selector like .cta). This can happen often with padding/margin between sections.
 
-## Restraint and self-critique
+## Restraint, Formal HI Default, and Self-Critique
+
+When the brief is for a business, government, clinical, financial, legal, developer, or operational application — or whenever the brief leaves aesthetics unspecified — default to **formal, calm, authoritative Human Interface (Apple HIG / Swiss institutional) precision**:
+- Clean opaque neutral canvas (`#F6F7F9`–`#FFFFFF` in light mode, restrained charcoal `#111317`–`#1A1D23` in dark mode) with crisp 1px borders (`#D8DEE6`) instead of floating shadow-heavy cards or glassmorphism.
+- One serious, domain-grounded accent (e.g. institutional navy `#1B365D`, clinical teal `#0F4C5C`, executive slate `#1E293B`); keep red/amber/green strictly semantic.
+- Zero emojis as UI icons, zero sparkle/wand icons, zero purple/neon gradients or gradient text, and `font-variant-numeric: tabular-nums` with right alignment on all monetary/numeric columns.
+- Defensive CSS hygiene: always declare `[hidden] { display: none !important; }` whenever using `hidden` on flex/grid drawers or modals, and use `minmax(0, 1fr)` on CSS grids containing tables so narrow viewports never overflow horizontally.
 
 Spend your boldness in one place. Let one element be the memorable thing, keep everything around it quiet and disciplined, and cut any decoration that does not serve the brief. Build to a quality floor without announcing it: responsive down to mobile, visible keyboard focus, reduced motion respected, visually accessible, harmonious color palettes. Critique your own work as you build, taking screenshots to review if your environment supports it — a picture is worth 1000 tokens. Consider Chanel's advice: before leaving the house, take a look in the mirror and remove one accessory. Human creatives have memory and always try to do something new, so if you have a space to quickly jot down notes about what you've tried, it can help you in future passes.
 

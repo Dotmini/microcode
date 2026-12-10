@@ -404,7 +404,7 @@ struct EmbeddedWebAppPreviewView: View {
             }
             .onChange(of: runtime.targetWebURL) { newURL in
                 if let newURL = newURL {
-                    sanitizeAndSetURL(newURL.absoluteString)
+                    sanitizeAndSetURL(newURL.absoluteString, pin: runtime.isTargetWebURLPinned)
                 }
             }
             .onChange(of: runtime.webRefreshTrigger) { _ in
@@ -414,6 +414,9 @@ struct EmbeddedWebAppPreviewView: View {
                 handleTargetViewportChange(newVP)
             }
             .onChange(of: runtime.lastDetectedDevServerPort) { newPort in
+                if runtime.isTargetWebURLPinned && currentURL != nil {
+                    return
+                }
                 if let port = newPort, (currentURL == nil || (currentURL?.isFileURL != true && currentURL?.port != port)) {
                     sanitizeAndSetURL("http://127.0.0.1:\(port)")
                 }
@@ -422,7 +425,7 @@ struct EmbeddedWebAppPreviewView: View {
                 handleFileSavedNotification(note)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("MicroCodeEditorFolderOpened"))) { _ in
-                runtime.targetWebURL = nil
+                runtime.clearTargetWebURL()
                 runtime.lastDetectedDevServerPort = nil
                 detectLocalWorkspaceIndex()
                 resolveInitialURL()
@@ -433,6 +436,10 @@ struct EmbeddedWebAppPreviewView: View {
 
     private func handleActivePortProcessesChange(_ processes: [ActiveLocalPortProcess]) {
         guard !processes.isEmpty else { return }
+        // Never hijack a user- or agent-pinned preview URL when the server briefly restarts
+        if runtime.isTargetWebURLPinned && currentURL != nil {
+            return
+        }
         let activePorts = Set(processes.map(\.port))
         let currentPort = currentURL?.port
         let isDeadLocalhostPort = (currentPort != nil && !activePorts.contains(currentPort!))
@@ -1091,7 +1098,7 @@ struct EmbeddedWebAppPreviewView: View {
                                     }
                                     Spacer()
                                     Button("Preview") {
-                                        sanitizeAndSetURL("http://localhost:\(port)")
+                                        sanitizeAndSetURL("http://localhost:\(port)", pin: true)
                                         showPortRadarPopover = false
                                     }
                                     .font(.system(size: 9.5, weight: .semibold))
@@ -1154,7 +1161,7 @@ struct EmbeddedWebAppPreviewView: View {
                                     }
                                     Spacer()
                                     Button("Preview") {
-                                        sanitizeAndSetURL("http://localhost:\(item.port)")
+                                        sanitizeAndSetURL("http://localhost:\(item.port)", pin: true)
                                         showPortRadarPopover = false
                                     }
                                     .font(.system(size: 9.5, weight: .semibold))
@@ -1440,7 +1447,7 @@ struct EmbeddedWebAppPreviewView: View {
                     browserAutomation.dispatchAutoHealToAgent(pageURL: urlString)
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "wand.and.stars")
+                        Image(systemName: "wrench.and.screwdriver")
                             .font(.system(size: 8.5))
                         Text("Fix in Agent")
                             .font(.system(size: 9.5, weight: .semibold))
@@ -2460,10 +2467,10 @@ struct EmbeddedWebAppPreviewView: View {
     }
     
     private func loadNavigatedURL() {
-        sanitizeAndSetURL(urlString)
+        sanitizeAndSetURL(urlString, pin: true)
     }
     
-    private func sanitizeAndSetURL(_ raw: String) {
+    private func sanitizeAndSetURL(_ raw: String, pin: Bool = false) {
         var str = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !str.isEmpty else { return }
         while str.hasPrefix("http://file://") {
@@ -2475,7 +2482,9 @@ struct EmbeddedWebAppPreviewView: View {
         if str.hasPrefix("file://") {
             urlString = str
             currentURL = URL(string: str)
-            if runtime.targetWebURL != currentURL {
+            if pin {
+                runtime.setTargetWebURL(currentURL, pinned: true)
+            } else if runtime.targetWebURL != currentURL {
                 runtime.targetWebURL = currentURL
             }
             return
@@ -2484,7 +2493,9 @@ struct EmbeddedWebAppPreviewView: View {
             let fileURL = URL(fileURLWithPath: str)
             urlString = fileURL.absoluteString
             currentURL = fileURL
-            if runtime.targetWebURL != currentURL {
+            if pin {
+                runtime.setTargetWebURL(currentURL, pinned: true)
+            } else if runtime.targetWebURL != currentURL {
                 runtime.targetWebURL = currentURL
             }
             return
@@ -2494,7 +2505,9 @@ struct EmbeddedWebAppPreviewView: View {
         }
         urlString = str
         currentURL = URL(string: str)
-        if runtime.targetWebURL != currentURL {
+        if pin {
+            runtime.setTargetWebURL(currentURL, pinned: true)
+        } else if runtime.targetWebURL != currentURL {
             runtime.targetWebURL = currentURL
         }
     }

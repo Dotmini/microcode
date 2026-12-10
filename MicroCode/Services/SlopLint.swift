@@ -8,6 +8,7 @@
 //
 
 import Foundation
+import MicroCodeAgentKit
 
 public enum SlopSeverity: Int, Comparable {
     case low = 0, medium = 1, high = 2
@@ -187,6 +188,22 @@ public enum SlopLint {
                                                 excerpt: "outline removed",
                                                 message: "Focus outline removed with no :focus-visible replacement; keyboard users lose their place."))
                 }
+            }
+        }
+        if isUI {
+            let hiReport = UIQualityGate.audit(files: [(path: "file.\(ext.isEmpty ? "html" : ext)", content: text)], userPrompt: "")
+            for hf in hiReport.findings {
+                let mappedSev: SlopSeverity = (hf.severity == .high) ? .high : .medium
+                if !findings.contains(where: { $0.line == hf.line && $0.domain == .ui && ($0.rule == hf.ruleID || $0.message == hf.message) }) {
+                    findings.append(SlopFinding(rule: hf.ruleID, severity: mappedSev, domain: .ui, line: hf.line, excerpt: hf.excerpt, message: hf.message))
+                }
+            }
+        } else if ["swift", "dart", "kt", "kts", "xaml", "axaml"].contains(ext),
+                  UIQualityGate.isUIFile(path: "file.\(ext)", content: text) {
+            let hiReport = UIQualityGate.audit(files: [(path: "file.\(ext)", content: text)], userPrompt: "")
+            for hf in hiReport.findings {
+                let mappedSev: SlopSeverity = (hf.severity == .high) ? .high : .medium
+                findings.append(SlopFinding(rule: hf.ruleID, severity: mappedSev, domain: .ui, line: hf.line, excerpt: hf.excerpt, message: hf.message))
             }
         }
         return findings.sorted { ($0.severity, -$0.line) > ($1.severity, -$1.line) }

@@ -242,9 +242,9 @@ struct CodeAnalysisPanel: View {
     private var emptyState: some View {
         VStack(spacing: 12) {
             Spacer()
-            Image(systemName: "wand.and.stars")
+            Image(systemName: "checkmark.shield")
                 .font(.system(size: 32))
-                .foregroundColor(.purple.opacity(0.5))
+                .foregroundColor(.secondary.opacity(0.6))
             Text("Ready to analyze code")
                 .foregroundColor(.secondary)
             Spacer()

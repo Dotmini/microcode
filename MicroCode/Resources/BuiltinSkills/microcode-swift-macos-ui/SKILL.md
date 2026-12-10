@@ -22,10 +22,13 @@ A Mac app earns trust by behaving like the Mac. Custom chrome that fights the pl
 - Structure: `NavigationSplitView` for sidebar apps; `Form` with `.formStyle(.grouped)` for settings; inspector panes on the trailing edge.
 - Toolbars: SF Symbol plus `.help("...")` text for every item; group related items; no more than one prominent action.
 
-## Colour and material
+## Colour, Material & Zero-AI-Slop Discipline
 - Semantic colours only: `.primary`, `.secondary`, `Color(nsColor: .windowBackgroundColor)`, `.controlBackgroundColor`, `.separatorColor`, `.accentColor`. Never literal black or white for chrome.
+- Never use unrequested purple/indigo/pink `LinearGradient` backgrounds, neon `.shadow(color: .purple/.pink)`, emojis in `Text`/`Label`/`Button` chrome, or decorative `sparkles`/`wand.and.stars` SF Symbols — use authentic semantic SF Symbols (`doc.text`, `tray.full`, `wrench.and.screwdriver`, `checkmark.circle`, `square.and.arrow.up`, etc.).
+- Apply `.monospacedDigit()` to all financial amounts, timers, counters, and aligned numeric table columns.
 - Respect the user's accent colour and both appearances. Check Increase Contrast and Reduce Transparency; text on materials must stay readable.
 - Reserve saturated colour for state (error, success, selection) and one brand accent.
+- For SwiftPM executable macOS SwiftUI apps (`@main struct ...: App`), ALWAYS call `NSApplication.shared.setActivationPolicy(.regular)` and `NSApp.activate(ignoringOtherApps: true)` on startup so the window appears cleanly as a foreground Mac app.
 
 ## Controls
 - Native styles: `.bordered`, `.borderedProminent` for exactly one primary action per view, `.plain` for inline links. `.controlSize(.small)` inside dense inspectors.

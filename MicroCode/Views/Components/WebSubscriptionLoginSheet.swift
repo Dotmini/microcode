@@ -156,7 +156,7 @@ struct WebSubscriptionLoginSheet: View {
             if provider == .thai_gemini_enterprise && !isSuccess {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        Image(systemName: "sparkles")
+                        Image(systemName: "person.badge.key")
                             .font(.system(size: 12))
                             .foregroundColor(.blue)
                         Text("Thai AI Gemini Enterprise (AiPASS.TH · vertexaisearch.cloud.google) — Sign in below or paste your session URL / cURL:")

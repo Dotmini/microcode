@@ -376,7 +376,7 @@ struct ConflictTopToolbar: View {
             
             Button(action: onResolveAll) {
                 HStack(spacing: 5) {
-                    Image(systemName: "sparkles")
+                    Image(systemName: "arrow.triangle.merge")
                     Text("Resolve All with AI")
                 }
                 .font(.subheadline.weight(.medium))
@@ -616,7 +616,7 @@ struct ConflictDetailContainer: View {
                 // File Actions
                 Button(action: onResolveFileWithAI) {
                     HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
+                        Image(systemName: "arrow.triangle.merge")
                         Text("AI Resolve File")
                     }
                     .font(.caption.bold())
@@ -807,15 +807,15 @@ public struct ConflictHunkRow: View {
                                     .scaleEffect(0.55)
                                     .frame(width: 12, height: 12)
                             } else {
-                                Image(systemName: "sparkles")
+                                Image(systemName: "arrow.triangle.merge")
                             }
                             Text(isResolving ? "Merging..." : "AI Merge")
                         }
                         .font(.caption.weight(.semibold))
-                        .foregroundColor(hunk.resolution == .aiMerged ? .purple : .primary)
+                        .foregroundColor(hunk.resolution == .aiMerged ? .accentColor : .primary)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
-                        .background(hunk.resolution == .aiMerged ? Color.purple.opacity(0.12) : Color.primary.opacity(0.06))
+                        .background(hunk.resolution == .aiMerged ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.06))
                         .cornerRadius(5)
                     }
                     .buttonStyle(.plain)
@@ -1014,15 +1014,15 @@ struct HunkStatusBadge: View {
                 Text("Accepted Theirs")
                     .foregroundColor(.blue)
             case .aiMerged:
-                Image(systemName: "sparkles")
+                Image(systemName: "arrow.triangle.merge")
                     .font(.caption2.bold())
-                    .foregroundColor(.purple)
+                    .foregroundColor(.accentColor)
                 if let conf = confidence {
                     Text("AI Merged (\(Int(conf * 100))%)")
-                        .foregroundColor(.purple)
+                        .foregroundColor(.accentColor)
                 } else {
                     Text("AI Merged")
-                        .foregroundColor(.purple)
+                        .foregroundColor(.accentColor)
                 }
             case .manual:
                 Image(systemName: "pencil")

@@ -522,7 +522,7 @@ public struct DebugPanelView: View {
                     }
                 }) {
                     HStack(spacing: 5) {
-                        Image(systemName: "wand.and.stars")
+                        Image(systemName: "wrench.and.screwdriver")
                             .font(.system(size: 11))
                         Text("Auto-Fix")
                             .font(.system(size: 11, weight: .medium))
@@ -770,7 +770,7 @@ public struct DebugPanelView: View {
                                         await debugService.analyzeError(error)
                                     }
                                 }) {
-                                    Image(systemName: "sparkles")
+                                    Image(systemName: "stethoscope")
                                         .font(.system(size: 11))
                                         .foregroundColor(.primary)
                                 }
@@ -918,7 +918,7 @@ public struct DebugPanelView: View {
         } else if let explanation = error.aiExplanation, !explanation.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Image(systemName: "sparkles")
+                    Image(systemName: "stethoscope")
                         .font(.system(size: 11))
                         .foregroundColor(.primary)
                     Text("AI Diagnosis")
@@ -947,7 +947,7 @@ public struct DebugPanelView: View {
                     }
                 }) {
                     HStack(spacing: 6) {
-                        Image(systemName: "sparkles")
+                        Image(systemName: "stethoscope")
                             .font(.system(size: 11))
                         Text("Analyze Root Cause with AI")
                             .font(.system(size: 11, weight: .medium))
@@ -980,7 +980,7 @@ public struct DebugPanelView: View {
                     .font(.system(size: 9, weight: .bold))
                     .foregroundColor(.secondary)
             case .explained:
-                Image(systemName: "sparkles")
+                Image(systemName: "checkmark.seal")
                     .font(.system(size: 8))
                 Text("DIAGNOSED")
                     .font(.system(size: 9, weight: .bold))
@@ -1326,7 +1326,7 @@ public struct SuggestedFixCard: View {
             // Card Header
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
-                    Image(systemName: "wand.and.stars")
+                    Image(systemName: "wrench.and.screwdriver")
                         .font(.system(size: 12))
                         .foregroundColor(.primary)
                     

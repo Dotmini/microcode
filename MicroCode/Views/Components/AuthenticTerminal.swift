@@ -650,7 +650,7 @@ struct AuthenticTerminal: View {
                                 primary.dispatchFixWithAIToAgent(fallbackWorkingDir: workingDirectory)
                             } label: {
                                 HStack(spacing: 4) {
-                                    Image(systemName: "sparkles")
+                                    Image(systemName: "wrench.and.screwdriver")
                                         .font(.system(size: 10, weight: .bold))
                                     Text("Fix with AI")
                                         .font(.system(size: 10.5, weight: .semibold))

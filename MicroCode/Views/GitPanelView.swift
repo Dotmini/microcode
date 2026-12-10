@@ -668,7 +668,7 @@ struct GitPanelView: View {
                         }
                     }
                 } label: {
-                    Label(appState.gitIsGeneratingCommitMessage ? "Generating…" : "Generate with AI", systemImage: "sparkles")
+                    Label(appState.gitIsGeneratingCommitMessage ? "Generating…" : "Generate with AI", systemImage: "text.badge.plus")
                 }
                 .buttonStyle(.bordered)
                 .disabled(appState.gitIsGeneratingCommitMessage)

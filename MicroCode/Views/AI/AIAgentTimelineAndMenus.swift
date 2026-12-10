@@ -94,6 +94,21 @@ struct AntigravityThoughtBlockView: View {
         }
         return "Thought for \(max(1, liveElapsedSeconds))s"
     }
+
+    private var liveThoughtPreview: String? {
+        guard isStreaming && !isExpanded else { return nil }
+        let lines = content.split(whereSeparator: \.isNewline)
+        for rawLine in lines.reversed() {
+            let cleaned = rawLine
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "`", with: "")
+            if cleaned.count >= 4 && cleaned != "..." && cleaned != "…" {
+                return cleaned
+            }
+        }
+        return nil
+    }
     
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -108,12 +123,21 @@ struct AntigravityThoughtBlockView: View {
                     Text(durationText)
                         .font(.system(size: 12.5, weight: .regular))
                         .foregroundColor(.secondary.opacity(isStreaming ? 0.88 : 0.78))
+                        .fixedSize(horizontal: true, vertical: false)
                     
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundColor(.secondary.opacity(0.6))
                     
-                    Spacer()
+                    if let snippet = liveThoughtPreview {
+                        Text("· \(snippet)")
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundColor(.secondary.opacity(0.55))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    
+                    Spacer(minLength: 4)
                 }
                 .contentShape(Rectangle())
             }
@@ -2529,21 +2553,29 @@ enum ModelPickerLabelFormatter {
         let baseName: String
         let provider: SubscriptionProviderType
         let defaultModel: SubscriptionModelInfo
+        let untieredBase: SubscriptionModelInfo?
         let effortVariants: [AIReasoningEffort: SubscriptionModelInfo]
         let allModelIDs: Set<String>
 
         func resolvedModel(for effort: AIReasoningEffort) -> SubscriptionModelInfo {
             if let exact = effortVariants[effort] { return exact }
-            if effort == .max, let high = effortVariants[.high] { return high }
-            if effort == .medium, let high = effortVariants[.high] ?? effortVariants[.low] { return high }
-            return defaultModel
+            switch effort {
+            case .max:
+                return effortVariants[.high] ?? untieredBase ?? defaultModel
+            case .high:
+                return untieredBase ?? defaultModel
+            case .medium:
+                return untieredBase ?? effortVariants[.high] ?? effortVariants[.low] ?? defaultModel
+            case .low:
+                return untieredBase ?? effortVariants[.medium] ?? defaultModel
+            }
         }
     }
 
     /// Collapses duplicate effort-tiered rows (e.g. Gemini 4 Neon Low/Medium/High/XHigh) into one clean row.
     static func deduplicate(_ models: [SubscriptionModelInfo]) -> [DeduplicatedSubscriptionEntry] {
         var order: [String] = []
-        var bucket: [String: (baseName: String, provider: SubscriptionProviderType, first: SubscriptionModelInfo, variants: [AIReasoningEffort: SubscriptionModelInfo], ids: Set<String>)] = [:]
+        var bucket: [String: (baseName: String, provider: SubscriptionProviderType, first: SubscriptionModelInfo, untiered: SubscriptionModelInfo?, variants: [AIReasoningEffort: SubscriptionModelInfo], ids: Set<String>)] = [:]
 
         for info in models {
             let cleanBase = cleanModelName(info.name, stripProviderPrefix: false, stripEffort: true)
@@ -2552,26 +2584,31 @@ enum ModelPickerLabelFormatter {
 
             if var existing = bucket[key] {
                 existing.ids.insert(info.modelID)
-                if let eff = effort, existing.variants[eff] == nil {
-                    existing.variants[eff] = info
+                if let eff = effort {
+                    if existing.variants[eff] == nil {
+                        existing.variants[eff] = info
+                    }
+                } else if existing.untiered == nil {
+                    existing.untiered = info
                 }
                 bucket[key] = existing
             } else {
                 var variants: [AIReasoningEffort: SubscriptionModelInfo] = [:]
                 if let eff = effort { variants[eff] = info }
-                bucket[key] = (baseName: cleanBase, provider: info.provider, first: info, variants: variants, ids: [info.modelID])
+                bucket[key] = (baseName: cleanBase, provider: info.provider, first: info, untiered: effort == nil ? info : nil, variants: variants, ids: [info.modelID])
                 order.append(key)
             }
         }
 
         return order.compactMap { key in
             guard let item = bucket[key] else { return nil }
-            let preferredDefault = item.variants[.medium] ?? item.variants[.high] ?? item.first
+            let preferredDefault = item.variants[.medium] ?? item.untiered ?? item.variants[.high] ?? item.first
             return DeduplicatedSubscriptionEntry(
                 id: key,
                 baseName: item.baseName,
                 provider: item.provider,
                 defaultModel: preferredDefault,
+                untieredBase: item.untiered,
                 effortVariants: item.variants,
                 allModelIDs: item.ids
             )
@@ -3752,6 +3789,31 @@ struct MicroCodeModelPickerPopover: View {
                 let matched = activeEntry.resolvedModel(for: effort)
                 if matched.modelID != appState.aiModel {
                     onSelectSubscription(matched)
+                }
+            }
+            return
+        }
+        if currentKeyMode == "direct",
+           let providerModels = catalog.provider(appState.aiProvider)?.models, !providerModels.isEmpty {
+            let base = AIModelCapabilities.stripEffortSuffix(from: appState.aiModel).lowercased()
+            let siblings = providerModels.filter { AIModelCapabilities.stripEffortSuffix(from: $0.id).lowercased() == base }
+            if siblings.count > 1 {
+                let target: AIModelDefinition? = {
+                    if let exact = siblings.first(where: { AIReasoningEffort.inferred(fromModelID: $0.id) == effort }) {
+                        return exact
+                    }
+                    let untiered = siblings.first(where: { AIReasoningEffort.inferred(fromModelID: $0.id) == nil })
+                    switch effort {
+                    case .max:
+                        return siblings.first(where: { AIReasoningEffort.inferred(fromModelID: $0.id) == .high }) ?? untiered
+                    case .high:
+                        return untiered
+                    case .medium, .low:
+                        return untiered ?? siblings.first(where: { AIReasoningEffort.inferred(fromModelID: $0.id) == .medium })
+                    }
+                }()
+                if let target, target.id != appState.aiModel {
+                    onSelectBYOK(appState.aiProvider, target.id)
                 }
             }
             return

@@ -180,7 +180,13 @@ struct WebBrowserView: NSViewRepresentable {
 
         // Handle trigger updates
         if refreshTrigger {
-            PreviewHotReloadEngine.shared.reloadWebViewPreservingScroll(webView)
+            if let targetURL = url, shouldReloadByLoadingTarget(targetURL, currentWebViewURL: webView.url) {
+                context.coordinator.didRetryIPv4Fallback = false
+                context.coordinator.lastLoadedURL = targetURL
+                loadURL(targetURL, in: webView)
+            } else {
+                PreviewHotReloadEngine.shared.reloadWebViewPreservingScroll(webView)
+            }
             DispatchQueue.main.async { refreshTrigger = false }
         }
         
@@ -196,9 +202,35 @@ struct WebBrowserView: NSViewRepresentable {
         
         // Handle URL changes dynamically
         if let targetURL = url, targetURL != context.coordinator.lastLoadedURL {
+            context.coordinator.didRetryIPv4Fallback = false
             context.coordinator.lastLoadedURL = targetURL
             loadURL(targetURL, in: webView)
         }
+    }
+
+    /// Returns true when the live WKWebView drifted onto another host/port or an `about:blank` standby page,
+    /// so `reload` navigates back to the pinned `targetURL` instead of reloading the wrong page.
+    private func shouldReloadByLoadingTarget(_ targetURL: URL, currentWebViewURL: URL?) -> Bool {
+        guard let liveURL = currentWebViewURL else { return true }
+        let liveStr = liveURL.absoluteString
+        if liveStr.isEmpty || liveStr == "about:blank" { return true }
+        if targetURL.isFileURL != liveURL.isFileURL { return true }
+        if targetURL.isFileURL {
+            return targetURL.standardizedFileURL.path != liveURL.standardizedFileURL.path
+        }
+        let targetHost = normalizedLoopbackHost(targetURL.host)
+        let liveHost = normalizedLoopbackHost(liveURL.host)
+        if targetHost != liveHost { return true }
+        if targetURL.port != liveURL.port { return true }
+        return false
+    }
+
+    private func normalizedLoopbackHost(_ host: String?) -> String {
+        let lower = (host ?? "").lowercased()
+        if lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]" {
+            return "127.0.0.1"
+        }
+        return lower
     }
     
     private func loadContent(in webView: WKWebView) {
@@ -239,6 +271,7 @@ struct WebBrowserView: NSViewRepresentable {
     class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var parent: WebBrowserView
         var lastLoadedURL: URL?
+        var didRetryIPv4Fallback: Bool = false
         
         init(_ parent: WebBrowserView) {
             self.parent = parent
@@ -292,6 +325,19 @@ struct WebBrowserView: NSViewRepresentable {
             let nsErr = error as NSError
             guard nsErr.code != NSURLErrorCancelled else { return }
             let targetStr = (nsErr.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? lastLoadedURL?.absoluteString ?? "http://localhost:5173"
+            // On macOS, `localhost` often resolves to IPv6 `::1` first; when a dev server listens only on IPv4
+            // `127.0.0.1` (e.g. `node server.listen(port, '127.0.0.1')`), retry once via `127.0.0.1` before standby UI.
+            if !didRetryIPv4Fallback,
+               let failedURL = URL(string: targetStr),
+               failedURL.host?.lowercased() == "localhost",
+               var comps = URLComponents(url: failedURL, resolvingAgainstBaseURL: false) {
+                comps.host = "127.0.0.1"
+                if let ipv4URL = comps.url {
+                    didRetryIPv4Fallback = true
+                    webView.load(URLRequest(url: ipv4URL))
+                    return
+                }
+            }
             DispatchQueue.main.async {
                 self.parent.isLoading = false
                 IDEBrowserAutomationService.shared.scanActivePorts()

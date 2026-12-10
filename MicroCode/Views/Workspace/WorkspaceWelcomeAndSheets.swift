@@ -169,7 +169,7 @@ struct WelcomeScreen: View {
             VStack(spacing: 6) {
                 sidebarButton(title: "Projects", icon: "folder", tab: .projects)
                 sidebarButton(title: "Templates", icon: "square.grid.2x2", tab: .templates)
-                sidebarButton(title: "AI Architect", icon: "sparkles", tab: .aiArchitect)
+                sidebarButton(title: "AI Architect", icon: "terminal", tab: .aiArchitect)
                 sidebarButton(title: "Settings", icon: "gearshape", tab: .settings)
             }
             .padding(.horizontal, 10)
@@ -355,7 +355,7 @@ struct WelcomeScreen: View {
                 QuickActionCard(
                     title: "AI Architect",
                     subtitle: "Chat & autonomous scaffolding",
-                    icon: "sparkles",
+                    icon: "terminal",
                     badge: "Agent"
                 ) {
                     selectedTab = .aiArchitect
@@ -1910,9 +1910,9 @@ struct AIChatPanel: View {
             // Header
             HStack(spacing: 12) {
                 HStack(spacing: 6) {
-                    Image(systemName: "sparkles.rectangle.stack.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(LinearGradient(colors: [.blue, .purple], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    Image(systemName: "terminal")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(.primary)
                     Text("AI Assistant")
                         .font(.system(size: 13, weight: .semibold))
                 }
@@ -2125,8 +2125,8 @@ struct ChatMessageView: View {
                 Spacer()
             } else {
                 // Avatar for AI
-                Image(systemName: "sparkles")
-                    .font(.system(size: 10))
+                Image(systemName: "terminal")
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundColor(.white)
                     .frame(width: 20, height: 20)
                     .background(Color.accentColor)

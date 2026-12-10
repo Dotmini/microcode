@@ -17,9 +17,9 @@ struct HealerSuggestionView: View {
         VStack(alignment: .leading, spacing: 12) {
             // Header
             HStack(alignment: .top) {
-                Image(systemName: "wand.and.stars")
+                Image(systemName: "wrench.and.screwdriver")
                     .font(.title2)
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(.blue)
                     .modifier(SymbolEffectModifier(value: true))
                 
                 VStack(alignment: .leading, spacing: 4) {

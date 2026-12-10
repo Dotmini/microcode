@@ -4,14 +4,14 @@ description: Quality bar that keeps agent output from reading as generic AI fill
 license: MIT
 metadata:
   owner: MicroCode
-  always_on: "false"
+  always_on: "true"
   tool: slop_check
   lint: "slop:ignore-file"
 ---
 
-# MicroCode Anti-Slop
+# MicroCode Anti-Slop & Human Interface Bar
 
-Slop is output that could have been written for anyone about anything. It has no specific subject, no decision behind it, and no cost to produce. The fix is never a longer prompt; it is a specific choice made for this task.
+Slop is output that could have been written for anyone about anything. It has no specific subject, no decision behind it, and no cost to produce. The fix is never a longer prompt; it is a specific, disciplined choice made for this task.
 
 ## Prose
 Every sentence must tell the reader something they did not already know. Cut it otherwise.
@@ -31,12 +31,18 @@ Write what a maintainer would be glad to inherit.
 - Reuse the helper the codebase already has before writing a second one. Do not invent APIs; open the definition.
 - Tests assert behaviour. A test that mocks everything and asserts nothing is noise.
 
-## UI
-Start from the subject, not a template; the frontend-design skill carries the full method.
-- Tells to avoid by default: purple-to-blue gradients, gradient text, glass cards everywhere, identical rounded cards with one soft grey shadow, emoji as icons, the icon-title-blurb three-column grid, a big number with a gradient accent as the hero, tracked ALL-CAPS eyebrows, one accented word in every headline, `->` on every button, fade-up on every section, invented testimonials, logos or statistics, lorem ipsum.
-- Decide tokens first: 4 to 6 named colours, one or two type families with a real scale, a spacing scale. Spend boldness in one place.
-- Ship every state: empty, loading, error, disabled, focus. Keyboard focus must be visible; reduced motion must be respected.
-- Real copy only. Name an action the same way through the whole flow: "Save changes" then "Saved".
+## UI & Human Interface (HI) — Formal & Authoritative by Default
+Start from the subject, not a template; pair with `frontend-design` (web) and `microcode-swift-macos-ui` (native macOS).
+- Default aesthetic when the user does not specify a playful/artistic theme: calm, formal, institutional Apple HIG / Swiss precision — neutral paper/canvas or native semantic surfaces, crisp 1px hairline borders, one restrained domain accent, high-contrast typography, and `font-variant-numeric: tabular-nums` / `.monospacedDigit()` for all tables, amounts, KPIs, and dates.
+- Strictly banned by default (automatically enforced by MicroCode's `check.ui_slop` harness gate unless the user explicitly opts in):
+  * Purple/violet/indigo/pink gradients, gradient text (`background-clip: text`), neon glow `box-shadow` washes, and decorative frosted-glass card soup.
+  * Emojis used as UI icons or inside headings/buttons/tabs, and AI-slop sparkle/wand icons (`sparkles`, `wand.and.stars`, `<Sparkles>`).
+  * Identical floating rounded card grids with soft grey drop shadows, tracked ALL-CAPS eyebrows above every heading, `→` on every button, lorem ipsum, `Acme Corp`, or AI hype buzzwords (`Supercharge`, `Unlock the power`, `Next-Gen AI-Powered`).
+- HI Layout & Runtime Hygiene:
+  * Always include `[hidden] { display: none !important; }` whenever using HTML `hidden` on flex/grid drawers or modals.
+  * Use `minmax(0, 1fr)` on CSS grids containing tables so narrow viewports never overflow horizontally.
+  * Keep `:focus-visible` outlines visible, honor `prefers-reduced-motion`, and in SwiftPM macOS SwiftUI apps always call `NSApplication.shared.setActivationPolicy(.regular)` + `NSApp.activate(ignoringOtherApps: true)`.
+  * Ship every state (empty, loading, error, disabled, focus) with concrete domain copy.
 
 ## Process
-When authoring substantial new UI copy, documentation, or landing pages, you may optionally run `slop_check` on the files you produced and refine generic phrasing before finalising. Do not run `slop_check` on normal conversational turns or small code patches.
+MicroCode's harness automatically runs the deterministic UI/HI quality gate (`check.ui_slop`) before concluding UI turns. You may also run `slop_check` directly when authoring new UI, docs, or landing pages, and visually verify rendered output via `preview_control` or `inspect_image`.
