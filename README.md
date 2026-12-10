@@ -22,8 +22,8 @@
 
 <p align="center">
   <a href="https://microcode.dotmini.net"><strong>🌐 Official Website</strong></a> ·
-  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.49)</strong></a> ·
-  <a href="#whats-new-in-v2549"><strong>What's New in v2.5.49</strong></a> ·
+  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.50)</strong></a> ·
+  <a href="#whats-new-in-v2550"><strong>What's New in v2.5.50</strong></a> ·
   <a href="#performance-memory--resource-architecture"><strong>Performance &amp; Benchmarks</strong></a> ·
   <a href="#operational-modes--competitive-advantages"><strong>Operational Modes</strong></a> ·
   <a href="#built-in-mcp-server-tool-surface"><strong>MCP Tool Reference</strong></a> ·
@@ -51,6 +51,45 @@ We built a **fully native macOS IDE from scratch** using SwiftUI, AppKit, Object
 | **AI integration** | Direct Subscriptions + BYOK + Multi-Node Local Pool + ACP + 2-Way MCP | Plugin-dependent / proxy markups |
 | **Multi-Workspace Agent** | Concurrent isolated execution across multiple workspaces | Single-window / blocking |
 | **File indexing & diffs** | Tree-sitter + Rust + Prefix/Suffix-trimmed bounded Myers Diff | JS-based |
+
+---
+
+## What's New in v2.5.50
+
+### 1. Official Documents: Thai Government (Saraban) & Corporate PDF + Word
+The agent now produces publication-grade documents with two native tools, `export_pdf` and `export_docx`. Both run inside the app with no Python, LaTeX or Pandoc.
+
+| Template | Type | Highlights |
+|:---|:---|:---|
+| `thai_gov_memo` | บันทึกข้อความ | TH Sarabun New 16 pt, Saraban margins 3 / 2 / 2.5 / 2 cm, 2.5 cm paragraph indent |
+| `thai_gov_external` | หนังสือภายนอก | Centered date, `ขอแสดงความนับถือ` closing, owner contact block, optional Thai numerals (`๐–๙`) |
+| `thai_gov_announcement` | ประกาศ / คำสั่ง | Centered heading block and numbered clauses |
+| `thai_gov_report` | รายงานราชการ | Formal header with double rule |
+| `corporate_report` | Executive / technical report | KPI cards (`:::kpi`), section rules, `Page X of Y` footer |
+| `corporate_memo` | Internal memo / SOP | Boxed TO / FROM / DATE / REF / SUBJECT header |
+| `corporate_letter` | Business letter / proposal | Letterhead with tax ID, single or dual signatures |
+| `corporate_invoice` | Quotation / invoice | Bill-to card, VAT 7% totals box (`:::totals`) with amount in words |
+
+- **Vector table engine**: replaces `NSTextTable`, fixing overlapping headers on 4+ column tables. Columns are sized from their content, numbers are right-aligned with tabular figures, and the header row repeats on every continuation page.
+- **Nothing runs off the page**: table rows, code blocks and quotes taller than a page continue on the next page with no text lost, and wrapped Saraban paragraphs keep the correct indent after a page break.
+- **Word output**: native OOXML with Saraban page numbers (`- ๒ -` centered from page 2, none on page 1), corporate `Page X of Y` footers, document properties, and a built-in ZIP writer (no `zip` subprocess, atomic writes). Control characters pasted from spreadsheets are stripped so Word never rejects a file.
+- **PDF metadata**: title, author and creator are embedded for Preview, Acrobat and search indexing.
+- **Built-in skill** `microcode-official-documents` teaches the agent the Saraban rules and template parameters, and document requests in Thai or English (`บันทึกข้อความ`, `ใบเสนอราคา`, `quotation`, `memo` …) attach the document tools automatically.
+
+### 2. Zero-AI-Slop UX / HI Quality Gate
+- `UIQualityGate` runs an automatic `check.ui_slop` pass before the agent finishes UI work. It catches purple gradients, gradient text, emoji chrome, placeholder copy, broken `[hidden]` overrides and missing `tabular-nums` on the web, and missing `setActivationPolicy(.regular)` / `.monospacedDigit()` on native SwiftUI.
+- Explicit user requests for a style (for example, "cyberpunk neon with emoji") are respected and not blocked.
+- `microcode-anti-slop` is now an always-on core skill, and the remaining `sparkles` / `wand.and.stars` icons and purple gradients were removed from the IDE.
+
+### 3. Reliability Fixes Found in Live Testing
+- **Live Preview no longer jumps to proxy ports**: terminal lines such as `HTTP_PROXY=http://127.0.0.1:52081` or `curl: Failed to connect…` are ignored when detecting the dev-server URL.
+- **Computer Use no longer stalls** when MicroCode has several windows open: the accessibility walk is limited to the target window with a node and time budget.
+- **MCP bridge** calls to `127.0.0.1:18888` bypass system proxies.
+- Live tool-call progress streaming, a one-line Thinking preview, and Effort pill sync with tiered model names.
+
+### Verification
+- `39/39` XCTests pass, including 15 new tests for the document engine, ZIP packaging, Word page numbering, oversized content and preview URL detection.
+- Live end-to-end runs in MicroCode generated all four document families (Saraban memo, external letter with Thai numerals, VAT quotation, executive report), and each PDF page was inspected visually.
 
 ---
 
@@ -622,14 +661,14 @@ MicroCode ships with a built-in **Model Context Protocol (MCP)** server (`mcp-se
 
 ### Install from Release
 
-Download directly from our official portal at [**microcode.dotmini.net**](https://microcode.dotmini.net) or from [**GitHub Releases (v2.5.49)**](https://github.com/Dotmini/microcode/releases/tag/v2.5.49):
+Download directly from our official portal at [**microcode.dotmini.net**](https://microcode.dotmini.net) or from [**GitHub Releases (v2.5.50)**](https://github.com/Dotmini/microcode/releases/tag/v2.5.50):
 
 | Package | Architecture | Direct Download Link |
 |:---|:---:|:---|
-| 💿 **macOS Disk Image (DMG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.49 DMG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.49) |
-| 📦 **Component Installer (PKG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.49 PKG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.49) |
-| 🪟 **Windows Native Installer** | Windows x64 (WPF Native) | [**Download MicroCode v2.5.49 Windows**](https://github.com/Dotmini/microcode/releases/tag/v2.5.49) |
-| 📄 **Cryptographic Checksums** | All (`SHA256SUMS.txt`) | [**View v2.5.49 Release Checksums**](https://github.com/Dotmini/microcode/releases/tag/v2.5.49) |
+| 💿 **macOS Disk Image (DMG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.50 DMG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.50) |
+| 📦 **Component Installer (PKG)** | Apple Silicon (ARM64) / Intel (x86_64) | [**Download MicroCode v2.5.50 PKG**](https://github.com/Dotmini/microcode/releases/tag/v2.5.50) |
+| 🪟 **Windows Native Installer** | Windows x64 (WPF Native) | [**Download MicroCode v2.5.50 Windows**](https://github.com/Dotmini/microcode/releases/tag/v2.5.50) |
+| 📄 **Cryptographic Checksums** | All (`SHA256SUMS.txt`) | [**View v2.5.50 Release Checksums**](https://github.com/Dotmini/microcode/releases/tag/v2.5.50) |
 
 > **System Requirements**: macOS 13.0 (Ventura) or later · Native on Apple Silicon (M1/M2/M3/M4/M5) · Windows 10/11 x64 for WPF Native edition.  
 > **Official Portal & Updates**: [https://microcode.dotmini.net](https://microcode.dotmini.net)
