@@ -44,9 +44,18 @@ public struct MinimalZipWriter {
     public init(modificationDate: Date = Date()) {
         let cal = Calendar(identifier: .gregorian)
         let c = cal.dateComponents(in: TimeZone.current, from: modificationDate)
-        let year = max(1980, min(2107, c.year ?? 1980))
-        dosDate = UInt16(((year - 1980) << 9) | ((c.month ?? 1) << 5) | (c.day ?? 1))
-        dosTime = UInt16(((c.hour ?? 0) << 11) | ((c.minute ?? 0) << 5) | ((c.second ?? 0) / 2))
+        // Split into explicitly typed steps: a single mixed Optional/shift expression exceeds the
+        // type-checker time budget on slower CI runners.
+        let year: Int = max(1980, min(2107, c.year ?? 1980))
+        let month: Int = c.month ?? 1
+        let day: Int = c.day ?? 1
+        let hour: Int = c.hour ?? 0
+        let minute: Int = c.minute ?? 0
+        let second: Int = c.second ?? 0
+        let packedDate: Int = ((year - 1980) << 9) | (month << 5) | day
+        let packedTime: Int = (hour << 11) | (minute << 5) | (second / 2)
+        dosDate = UInt16(truncatingIfNeeded: packedDate)
+        dosTime = UInt16(truncatingIfNeeded: packedTime)
     }
 
     public mutating func addFile(path: String, data: Data) throws {
