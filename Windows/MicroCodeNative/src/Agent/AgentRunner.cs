@@ -2541,22 +2541,6 @@ namespace MicroCode.Views
         public static string FindSymbol(string symbol, string type, string root, CancellationToken ct)
         {
             string baseDir = Directory.Exists(root) ? root : System.IO.Path.GetDirectoryName(root);
-            List<Dictionary<string, object>> rustSyms;
-            if ((string.IsNullOrEmpty(type) || string.Equals(type, "all", StringComparison.OrdinalIgnoreCase))
-                && NativeCoreBridge.TryFindSymbols(baseDir, symbol, 50, out rustSyms) && rustSyms != null && rustSyms.Count > 0)
-            {
-                var rsb = new StringBuilder();
-                rsb.Append("## Definitions of `").Append(symbol).Append("` (").Append(rustSyms.Count).Append(")\n");
-                foreach (var sy in rustSyms)
-                {
-                    string sp = DJ.Str(sy, "file") ?? DJ.Str(sy, "path") ?? "";
-                    int sln = (int)(DJ.Num(sy, "line") ?? 0);
-                    string kind = DJ.Str(sy, "kind") ?? "symbol";
-                    string name = DJ.Str(sy, "name") ?? symbol;
-                    rsb.Append(sp).Append(':').Append(sln).Append(": [").Append(kind).Append("] ").AppendLine(name);
-                }
-                return rsb.ToString();
-            }
             string s = Regex.Escape(symbol);
             string kinds;
             switch ((type ?? "all").ToLowerInvariant())
@@ -2572,21 +2556,42 @@ namespace MicroCode.Views
             var cMethod = new Regex(@"^\s*(public|private|protected|internal|static|virtual|override|async|final|inline|export|\w+[<>\[\],\s]*)+\s+" + s + @"\s*\([^;]*\)\s*(\{|=>|:|$)");
             var word = new Regex(@"\b" + s + @"\b");
             var defs = new List<string>(); var refs = new List<string>();
-            foreach (var f in WalkFiles(baseDir, 30000))
+            List<Dictionary<string, object>> rustHits;
+            if (NativeCoreBridge.TryGrepWorkspace(baseDir, @"\b" + s + @"\b", null, true, true, 400, out rustHits) && rustHits != null)
             {
-                ct.ThrowIfCancellationRequested();
-                if (!CodeExt.Contains(System.IO.Path.GetExtension(f))) continue;
-                string[] lines;
-                try { if (new FileInfo(f).Length > 1024 * 1024) continue; lines = File.ReadAllLines(f); } catch (IOException) { continue; } catch (UnauthorizedAccessException) { continue; }
-                string rel = Rel(f);
-                for (int i = 0; i < lines.Length; i++)
+                foreach (var h in rustHits)
                 {
-                    string l = lines[i];
-                    if (!word.IsMatch(l)) continue;
-                    string row = rel + ":" + (i + 1) + ": " + (l.Trim().Length > 200 ? l.Trim().Substring(0, 200) + "…" : l.Trim());
+                    ct.ThrowIfCancellationRequested();
+                    string relFromBase = (DJ.Str(h, "file") ?? DJ.Str(h, "path") ?? "").Replace('\\', '/');
+                    if (string.IsNullOrEmpty(relFromBase) || !CodeExt.Contains(System.IO.Path.GetExtension(relFromBase))) continue;
+                    int ln = (int)(DJ.Num(h, "line") ?? 0);
+                    string l = DJ.Str(h, "text") ?? "";
+                    string rel = Rel(System.IO.Path.GetFullPath(System.IO.Path.Combine(baseDir, relFromBase.Replace('/', '\\'))));
+                    string trimmed = l.Trim();
+                    string row = rel + ":" + ln + ": " + (trimmed.Length > 200 ? trimmed.Substring(0, 200) + "…" : trimmed);
                     bool isDef = decl.IsMatch(l) || assign.IsMatch(l) || ((type ?? "all") != "class" && (type ?? "all") != "struct" && (type ?? "all") != "enum" && cMethod.IsMatch(l) && !Regex.IsMatch(l, @"^\s*(return|new|await|if|while|for|else)\b"));
                     if (isDef) { if (defs.Count < 50) defs.Add(row); }
                     else if (refs.Count < 150) refs.Add(row);
+                }
+            }
+            else
+            {
+                foreach (var f in WalkFiles(baseDir, 30000))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (!CodeExt.Contains(System.IO.Path.GetExtension(f))) continue;
+                    string[] lines;
+                    try { if (new FileInfo(f).Length > 1024 * 1024) continue; lines = File.ReadAllLines(f); } catch (IOException) { continue; } catch (UnauthorizedAccessException) { continue; }
+                    string rel = Rel(f);
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string l = lines[i];
+                        if (!word.IsMatch(l)) continue;
+                        string row = rel + ":" + (i + 1) + ": " + (l.Trim().Length > 200 ? l.Trim().Substring(0, 200) + "…" : l.Trim());
+                        bool isDef = decl.IsMatch(l) || assign.IsMatch(l) || ((type ?? "all") != "class" && (type ?? "all") != "struct" && (type ?? "all") != "enum" && cMethod.IsMatch(l) && !Regex.IsMatch(l, @"^\s*(return|new|await|if|while|for|else)\b"));
+                        if (isDef) { if (defs.Count < 50) defs.Add(row); }
+                        else if (refs.Count < 150) refs.Add(row);
+                    }
                 }
             }
             if (defs.Count == 0 && refs.Count == 0) return "No definitions or references of '" + symbol + "' found.";
