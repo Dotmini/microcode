@@ -34,6 +34,8 @@ namespace MicroCode.Core
     /// <summary>Resolved palette for the active AppTheme (macOS semantic colours in the theme's appearance).</summary>
     public class Theme
     {
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<uint, SolidColorBrush> _brushCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<uint, SolidColorBrush>();
         public static Theme Current = new Theme(ThemeTable.Find("dark"));
         public static event Action Changed;
 
@@ -64,9 +66,6 @@ namespace MicroCode.Core
             if (hex.Length == 6) hex = "FF" + hex;
             return Color.FromArgb(Convert.ToByte(hex.Substring(0, 2), 16), Convert.ToByte(hex.Substring(2, 2), 16), Convert.ToByte(hex.Substring(4, 2), 16), Convert.ToByte(hex.Substring(6, 2), 16));
         }
-        static readonly System.Collections.Concurrent.ConcurrentDictionary<uint, SolidColorBrush> _brushCache =
-            new System.Collections.Concurrent.ConcurrentDictionary<uint, SolidColorBrush>();
-
         public static SolidColorBrush B(Color c)
         {
             uint key = ((uint)c.A << 24) | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;

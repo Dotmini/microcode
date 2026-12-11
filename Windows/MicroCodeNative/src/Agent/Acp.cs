@@ -432,7 +432,23 @@ namespace MicroCode.Views
                         Score = DJ.Num(d, "score") ?? 0
                     };
                     var symsArr = DJ.Arr(d, "symbols");
-                    if (symsArr != null && symsArr.Count > 0) hit.Symbol = Convert.ToString(symsArr[0]) ?? "";
+                    if (symsArr != null && symsArr.Count > 0)
+                    {
+                        string bestSym = "";
+                        string qTrim = query.Trim();
+                        for (int si = 0; si < symsArr.Count; si++)
+                        {
+                            string rawSym = Convert.ToString(symsArr[si]) ?? "";
+                            // Rust emits "kind Name (L#)" — extract Name cleanly
+                            int lParen = rawSym.LastIndexOf(" (L", StringComparison.Ordinal);
+                            string trimmedSym = lParen > 0 ? rawSym.Substring(0, lParen).Trim() : rawSym.Trim();
+                            int sp = trimmedSym.LastIndexOf(' ');
+                            string symName = sp >= 0 && sp + 1 < trimmedSym.Length ? trimmedSym.Substring(sp + 1) : trimmedSym;
+                            if (string.Equals(symName, qTrim, StringComparison.OrdinalIgnoreCase)) { bestSym = symName; break; }
+                            if (bestSym.Length == 0 || symName.IndexOf(qTrim, StringComparison.OrdinalIgnoreCase) >= 0) bestSym = symName;
+                        }
+                        hit.Symbol = bestSym;
+                    }
                     hits.Add(hit);
                 }
                 return hits;

@@ -1471,7 +1471,7 @@ namespace MicroCode.Views
                         if (NativeCoreBridge.TryGrepWorkspace(ws, q, null, false, true, 50, out rustHits) && rustHits != null)
                         {
                             if (rustHits.Count == 0) return "No matches.";
-                            return string.Join("\n", rustHits.Select(h => (DJ.Str(h, "path") ?? "") + ":" + ((int)(DJ.Num(h, "line") ?? 0)) + ": " + (DJ.Str(h, "text") ?? "").Trim()));
+                            return string.Join("\n", rustHits.Select(h => (DJ.Str(h, "file") ?? DJ.Str(h, "path") ?? "") + ":" + ((int)(DJ.Num(h, "line") ?? 0)) + ": " + (DJ.Str(h, "text") ?? "").Trim()));
                         }
                         var hits = new List<string>();
                         foreach (var f in Directory.GetFiles(ws, "*", SearchOption.AllDirectories))

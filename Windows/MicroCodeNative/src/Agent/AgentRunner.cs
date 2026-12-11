@@ -1686,7 +1686,7 @@ namespace MicroCode.Views
                         var rsb = new StringBuilder();
                         foreach (var h in rustHits)
                         {
-                            string rp = DJ.Str(h, "path") ?? "";
+                            string rp = DJ.Str(h, "file") ?? DJ.Str(h, "path") ?? "";
                             int rln = (int)(DJ.Num(h, "line") ?? 0);
                             string rtx = (DJ.Str(h, "text") ?? "").Trim();
                             if (rtx.Length > 220) rtx = rtx.Substring(0, 220) + "…";
@@ -2549,7 +2549,7 @@ namespace MicroCode.Views
                 rsb.Append("## Definitions of `").Append(symbol).Append("` (").Append(rustSyms.Count).Append(")\n");
                 foreach (var sy in rustSyms)
                 {
-                    string sp = DJ.Str(sy, "path") ?? "";
+                    string sp = DJ.Str(sy, "file") ?? DJ.Str(sy, "path") ?? "";
                     int sln = (int)(DJ.Num(sy, "line") ?? 0);
                     string kind = DJ.Str(sy, "kind") ?? "symbol";
                     string name = DJ.Str(sy, "name") ?? symbol;

@@ -250,19 +250,19 @@ namespace MicroCode.Core
 
         public static void Flush()
         {
-            Dictionary<string, object> dirtySnapshot = null;
-            List<string> removedSnapshot = null;
-            lock (_dirty)
-            {
-                if (_dirty.Count == 0 && _removed.Count == 0) return;
-                dirtySnapshot = new Dictionary<string, object>(_dirty.Count);
-                foreach (var k in _dirty) { object v; if (D.TryGetValue(k, out v)) dirtySnapshot[k] = v; }
-                removedSnapshot = new List<string>(_removed);
-                _dirty.Clear();
-                _removed.Clear();
-            }
             lock (_flushIoLock)
             {
+                Dictionary<string, object> dirtySnapshot = null;
+                List<string> removedSnapshot = null;
+                lock (_dirty)
+                {
+                    if (_dirty.Count == 0 && _removed.Count == 0) return;
+                    dirtySnapshot = new Dictionary<string, object>(_dirty.Count);
+                    foreach (var k in _dirty) { object v; if (D.TryGetValue(k, out v)) dirtySnapshot[k] = v; }
+                    removedSnapshot = new List<string>(_removed);
+                    _dirty.Clear();
+                    _removed.Clear();
+                }
                 try
                 {
                     WithFileLock("settings", delegate
@@ -273,7 +273,7 @@ namespace MicroCode.Core
                         foreach (var k in removedSnapshot) disk.Remove(k);
                         foreach (var kv in dirtySnapshot) disk[kv.Key] = kv.Value;
                         WriteAtomic(FilePath, new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(disk));
-                        // adopt what other windows saved meanwhile without clobbering newer dirty keys
+                        // adopt what other windows saved meanwhile without clobbering newer dirty/removed keys
                         lock (_dirty)
                         {
                             foreach (var kv in disk)

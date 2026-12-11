@@ -1696,7 +1696,7 @@ namespace MicroCode.Views
                         string symQ = tok.Substring(7);
                         List<Dictionary<string, object>> hits;
                         if (NativeCoreBridge.TryFindSymbols(ws, symQ, 20, out hits) && hits != null && hits.Count > 0)
-                            extraContext.AppendLine("\n[@symbol:" + symQ + "]\n" + string.Join("\n", hits.Select(h => (DJ.Str(h, "path") ?? "") + ":" + ((int)(DJ.Num(h, "line") ?? 0)) + " [" + (DJ.Str(h, "kind") ?? "symbol") + "] " + (DJ.Str(h, "name") ?? ""))));
+                            extraContext.AppendLine("\n[@symbol:" + symQ + "]\n" + string.Join("\n", hits.Select(h => (DJ.Str(h, "file") ?? DJ.Str(h, "path") ?? "") + ":" + ((int)(DJ.Num(h, "line") ?? 0)) + " [" + (DJ.Str(h, "kind") ?? "symbol") + "] " + (DJ.Str(h, "name") ?? ""))));
                     }
                     else
                     {

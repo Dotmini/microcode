@@ -55,10 +55,10 @@ static class V2550ParityTests
             "public class QuantumRouter {\n    public int RouteRequest(string path) { return 42; }\n}\n", new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(ws, "README.md"), "# Demo\nQuantumRouter routes requests fast.\n", new UTF8Encoding(false));
 
-        bool loaded = NativeCoreBridge.EnsureLoaded();
+        NativeCoreBridge.EnsureLoaded();
         bool requireRust = Environment.GetEnvironmentVariable("MICROCODE_REQUIRE_RUST_CORE") == "1";
         Console.WriteLine("INFO  NativeCoreBridge.IsAvailable=" + NativeCoreBridge.IsAvailable + " (require=" + requireRust + ")");
-        if (requireRust) Check(loaded && NativeCoreBridge.IsAvailable, "Rust microcode_core.dll loaded when required");
+        if (requireRust) Check(NativeCoreBridge.IsAvailable, "Rust microcode_core.dll loaded when required");
 
         if (NativeCoreBridge.IsAvailable)
         {
@@ -160,7 +160,7 @@ static class V2550ParityTests
             "</body></html>", new UTF8Encoding(false));
 
         var rep = UIQualityGate.AuditWorkspacePaths(uiDir, new List<string> { "index.html" }, "Build an enterprise inventory dashboard");
-        Check(!rep.Passed && rep.ErrorCount >= 3, "UIQualityGate rejects AI-slop UI (errors=" + rep.ErrorCount + ", warnings=" + rep.WarningCount + ")");
+        Check(!rep.Passed && rep.HighCount >= 3, "UIQualityGate rejects AI-slop UI (high=" + rep.HighCount + ", medium=" + rep.MediumCount + ")");
         Check(rep.Findings.Any(f => f.RuleId == "HI-SLOP-01"), "Detects HI-SLOP-01 purple gradient");
         Check(rep.Findings.Any(f => f.RuleId == "HI-SLOP-02"), "Detects HI-SLOP-02 emoji chrome");
         Check(rep.Findings.Any(f => f.RuleId == "HI-SLOP-04"), "Detects HI-SLOP-04 Acme/John Doe placeholder");
@@ -182,7 +182,7 @@ static class V2550ParityTests
             "<table><tr><td>12,450.00</td></tr></table>\n" +
             "</body></html>", new UTF8Encoding(false));
         var cleanRep = UIQualityGate.AuditWorkspacePaths(uiDir, new List<string> { "clean.html" }, "Build treasury ledger");
-        Check(cleanRep.Passed && cleanRep.ErrorCount == 0, "Clean institutional UI passes Zero-AI-Slop HI gate");
+        Check(cleanRep.Passed && cleanRep.HighCount == 0, "Clean institutional UI passes Zero-AI-Slop HI gate");
 
         // slop:ignore-file directive
         string ignoredFile = Path.Combine(uiDir, "demo.html");
@@ -343,9 +343,9 @@ static class V2550ParityTests
     {
         // Quote-aware JSONC stripping preserves URLs with //
         string jsonc = "{\n  // header comment\n  \"url\": \"https://example.com//v1/api\" /* inline */\n}";
-        string stripped = AcpDiscovery.StripJsonComments(jsonc);
+        string stripped = AcpEcosystemDiscovery.StripJsonComments(jsonc);
         Check(stripped.Contains("https://example.com//v1/api") && !stripped.Contains("header comment") && !stripped.Contains("inline"),
-            "AcpDiscovery.StripJsonComments preserves https:// URLs inside strings");
+            "AcpEcosystemDiscovery.StripJsonComments preserves https:// URLs inside strings");
 
         // ShellPolicy read-only + prefix extraction
         Check(ShellPolicy.IsReadOnlyCommand("git status && git diff --stat"), "ShellPolicy allows read-only git chain");
