@@ -332,7 +332,11 @@ namespace MicroCode.Views
                         var sec = new PipeSecurity();
                         sec.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User, PipeAccessRights.ReadWrite, AccessControlType.Allow));
                         sec.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null), PipeAccessRights.FullControl, AccessControlType.Deny));
+#if NET8_0_OR_GREATER
+                        using (var server = NamedPipeServerStreamAcl.Create(_pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, MaxMessageBytes, 0, sec))
+#else
                         using (var server = new NamedPipeServerStream(_pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, MaxMessageBytes, 0, sec))
+#endif
                         {
                             await Task.Factory.FromAsync(server.BeginWaitForConnection, server.EndWaitForConnection, null);
                             // a client that connects and never finishes is dropped after ReadTimeout (disposing ends the read)

@@ -259,7 +259,10 @@ namespace MicroCode.Views
                 foreach (var seg in dir.Substring(ws.Length).Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)) yield return seg;
             }
             else
-                foreach (var seg in dir.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries).Reverse().Take(2).Reverse()) yield return seg;
+            {
+                var parts = dir.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = Math.Max(0, parts.Length - 2); i < parts.Length; i++) yield return parts[i];
+            }
         }
 
         void RenderHeader()

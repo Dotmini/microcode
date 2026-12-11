@@ -1544,7 +1544,7 @@ namespace MicroCode.Views
                 string[] files = new string[0], dirs = new string[0];
                 try { files = Directory.GetFiles(d); dirs = Directory.GetDirectories(d); } catch { }
                 foreach (var f in files) { if (n++ >= limit) yield break; yield return f; }
-                foreach (var sub in dirs.Reverse()) if (!SkipDirs.Contains(System.IO.Path.GetFileName(sub))) stack.Push(sub);
+                for (int i = dirs.Length - 1; i >= 0; i--) if (!SkipDirs.Contains(System.IO.Path.GetFileName(dirs[i]))) stack.Push(dirs[i]);
             }
         }
 
