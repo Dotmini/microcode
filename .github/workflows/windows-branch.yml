@@ -47,11 +47,6 @@ jobs:
           Copy-Item microcode_core/target/release/microcode_core.dll Windows/MicroCodeNative/native/microcode_core.dll -Force
           Get-Item Windows/MicroCodeNative/native/microcode_core.dll | Format-List Name, Length
 
-      - name: Verify Rust backend compiles on Windows MSVC
-        shell: pwsh
-        run: |
-          cargo check --manifest-path backend/Cargo.toml
-
       - name: Build .NET Framework 4.8 (zero-SDK build.cmd) & stamp BuildInfo.g.cs
         shell: cmd
         working-directory: Windows/MicroCodeNative
@@ -80,3 +75,17 @@ jobs:
       - name: Package & SmokeTest (.NET 8 ReadyToRun + Rust core + Inno Setup)
         shell: pwsh
         run: ./Windows/MicroCodeNative/installer/package.ps1 -Version 2.5.50 -BuildDir out-net8 -DistDir dist -SmokeTest
+
+      - name: Verify Rust backend compiles on Windows MSVC
+        shell: pwsh
+        run: |
+          choco install protoc -y --no-progress | Out-Host
+          $protoc = (Get-Command protoc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $protoc) {
+            $protoc = Get-ChildItem "C:\ProgramData\chocolatey\lib\protoc" -Recurse -Filter protoc.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if ($protoc) {
+            $env:PROTOC = $protoc
+            Write-Host "Using PROTOC=$protoc"
+          }
+          cargo check --manifest-path backend/Cargo.toml
