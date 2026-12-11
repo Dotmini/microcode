@@ -712,7 +712,6 @@ window.__mcInspect={toggle:function(){on=!on;if(!on){box.style.display='none';ta
             if (urlOrPath != null) Navigate(urlOrPath);
         }
 
-        public string CurrentUrl { get { return _current; } }
         public bool HasPage { get { return _current != null; } }
 
         /// <summary>For tests and snapshots: a PNG of the page as rendered.</summary>
