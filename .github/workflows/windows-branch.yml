@@ -82,6 +82,7 @@ jobs:
 
       - name: Verify Rust backend compiles on Windows MSVC
         shell: pwsh
+        working-directory: backend
         run: |
           choco install protoc -y --no-progress | Out-Host
           $protoc = (Get-Command protoc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
@@ -92,5 +93,7 @@ jobs:
             $env:PROTOC = $protoc
             Write-Host "Using PROTOC=$protoc"
           }
-          cargo check --manifest-path backend/Cargo.toml
+          # libgit2-sys 0.16 (via substrait/lance) uses Advapi32 symbols on Windows MSVC without emitting link-lib=advapi32
+          $env:RUSTFLAGS = "-C link-arg=advapi32.lib"
+          cargo check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
