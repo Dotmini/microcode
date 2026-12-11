@@ -552,7 +552,7 @@ fn spawn_parent_watchdog() {
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
     const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const INFINITE: u32 = 0xFFFF_FFFF;
 
     let Some(want_pid) = std::env::var("MICROCODE_PARENT_PID")
         .ok()
@@ -562,20 +562,19 @@ fn spawn_parent_watchdog() {
         return;
     };
 
-    tokio::spawn(async move {
+    // Wait on a dedicated OS thread with WaitForSingleObject(INFINITE):
+    // zero polling CPU and avoids holding raw HANDLE across tokio .await points.
+    std::thread::spawn(move || {
         let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, want_pid) };
         if handle.is_null() {
             return;
         }
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            let status = unsafe { WaitForSingleObject(handle, 0) };
-            if status != WAIT_TIMEOUT {
-                unsafe { CloseHandle(handle) };
-                eprintln!("[watchdog] parent PID {want_pid} exited; shutting down backend");
-                std::process::exit(0);
-            }
+        unsafe {
+            WaitForSingleObject(handle, INFINITE);
+            CloseHandle(handle);
         }
+        eprintln!("[watchdog] parent PID {want_pid} exited; shutting down backend");
+        std::process::exit(0);
     });
 }
 

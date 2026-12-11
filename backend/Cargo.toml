@@ -137,13 +137,13 @@ polars = { version = "0.36", features = ["lazy", "ipc", "csv", "parquet", "json"
 portable-pty = "0.9"
 uniffi = { version = "0.25", features = ["cli"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-candle-core = { version = "0.5.0", features = ["accelerate"] }
-
-# CLI TUI dependencies
+# CLI TUI dependencies (cross-platform: macOS, Linux, Windows)
 ratatui = "0.28"
 crossterm = "0.28"
 clap = { version = "4.5", features = ["derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.5.0", features = ["accelerate"] }
 
 [build-dependencies]
 tonic-build = "0.11"
