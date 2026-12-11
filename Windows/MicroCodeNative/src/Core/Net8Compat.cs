@@ -1,9 +1,8 @@
 #if NET8_0_OR_GREATER
 // High-performance .NET 8 LTS compatibility layer:
-// 1. Replaces legacy System.Web.Extensions.JavaScriptSerializer with a thread-safe,
-//    UTF-8 System.Text.Json engine (15-25x faster SSE/JSON parsing, zero reflection churn).
-// 2. Replaces System.Security.Cryptography.ProtectedData with direct Win32 crypt32.dll
-//    CryptProtectData / CryptUnprotectData P/Invoke (zero NuGet dependencies).
+// Replaces legacy System.Web.Extensions.JavaScriptSerializer with a thread-safe,
+// UTF-8 System.Text.Json engine (15-25x faster SSE/JSON parsing, zero reflection churn).
+// DPAPI (ProtectedData) uses the official System.Security.Cryptography.ProtectedData package.
 
 using System;
 using System.Collections;
@@ -11,7 +10,6 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -315,110 +313,5 @@ namespace System.Web.Script.Serialization
 
     [AttributeUsage(AttributeTargets.Property | AttributeTargets.Field)]
     public sealed class ScriptIgnoreAttribute : Attribute { }
-}
-
-namespace System.Security.Cryptography
-{
-    public enum DataProtectionScope
-    {
-        CurrentUser = 0,
-        LocalMachine = 1
-    }
-
-    /// <summary>Zero-NuGet Win32 DPAPI wrapper using crypt32.dll CryptProtectData/CryptUnprotectData.</summary>
-    public static class ProtectedData
-    {
-        [StructLayout(LayoutKind.Sequential)]
-        struct DATA_BLOB
-        {
-            public int cbData;
-            public IntPtr pbData;
-        }
-
-        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        static extern bool CryptProtectData(ref DATA_BLOB pDataIn, string szDataDescr, IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, out DATA_BLOB pDataOut);
-
-        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        static extern bool CryptUnprotectData(ref DATA_BLOB pDataIn, IntPtr ppszDataDescr, IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, out DATA_BLOB pDataOut);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        static extern IntPtr LocalFree(IntPtr hMem);
-
-        const int CRYPTPROTECT_UI_FORBIDDEN = 0x1;
-        const int CRYPTPROTECT_LOCAL_MACHINE = 0x4;
-
-        public static byte[] Protect(byte[] userData, byte[] optionalEntropy, DataProtectionScope scope)
-        {
-            if (userData == null) throw new ArgumentNullException("userData");
-            var inBlob = AllocBlob(userData);
-            DATA_BLOB outBlob = new DATA_BLOB();
-            IntPtr entPtr = IntPtr.Zero;
-            DATA_BLOB entBlob = new DATA_BLOB();
-            try
-            {
-                if (optionalEntropy != null && optionalEntropy.Length > 0)
-                {
-                    entBlob = AllocBlob(optionalEntropy);
-                    entPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(DATA_BLOB)));
-                    Marshal.StructureToPtr(entBlob, entPtr, false);
-                }
-                int flags = CRYPTPROTECT_UI_FORBIDDEN | (scope == DataProtectionScope.LocalMachine ? CRYPTPROTECT_LOCAL_MACHINE : 0);
-                if (!CryptProtectData(ref inBlob, null, entPtr, IntPtr.Zero, IntPtr.Zero, flags, out outBlob))
-                    throw new CryptographicException(Marshal.GetLastWin32Error());
-                var result = new byte[outBlob.cbData];
-                if (outBlob.cbData > 0) Marshal.Copy(outBlob.pbData, result, 0, outBlob.cbData);
-                return result;
-            }
-            finally
-            {
-                if (inBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(inBlob.pbData);
-                if (entBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(entBlob.pbData);
-                if (entPtr != IntPtr.Zero) Marshal.FreeHGlobal(entPtr);
-                if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
-            }
-        }
-
-        public static byte[] Unprotect(byte[] encryptedData, byte[] optionalEntropy, DataProtectionScope scope)
-        {
-            if (encryptedData == null) throw new ArgumentNullException("encryptedData");
-            var inBlob = AllocBlob(encryptedData);
-            DATA_BLOB outBlob = new DATA_BLOB();
-            IntPtr entPtr = IntPtr.Zero;
-            DATA_BLOB entBlob = new DATA_BLOB();
-            try
-            {
-                if (optionalEntropy != null && optionalEntropy.Length > 0)
-                {
-                    entBlob = AllocBlob(optionalEntropy);
-                    entPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(DATA_BLOB)));
-                    Marshal.StructureToPtr(entBlob, entPtr, false);
-                }
-                int flags = CRYPTPROTECT_UI_FORBIDDEN | (scope == DataProtectionScope.LocalMachine ? CRYPTPROTECT_LOCAL_MACHINE : 0);
-                if (!CryptUnprotectData(ref inBlob, IntPtr.Zero, entPtr, IntPtr.Zero, IntPtr.Zero, flags, out outBlob))
-                    throw new CryptographicException(Marshal.GetLastWin32Error());
-                var result = new byte[outBlob.cbData];
-                if (outBlob.cbData > 0) Marshal.Copy(outBlob.pbData, result, 0, outBlob.cbData);
-                return result;
-            }
-            finally
-            {
-                if (inBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(inBlob.pbData);
-                if (entBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(entBlob.pbData);
-                if (entPtr != IntPtr.Zero) Marshal.FreeHGlobal(entPtr);
-                if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
-            }
-        }
-
-        static DATA_BLOB AllocBlob(byte[] data)
-        {
-            var blob = new DATA_BLOB { cbData = data.Length };
-            if (data.Length > 0)
-            {
-                blob.pbData = Marshal.AllocHGlobal(data.Length);
-                Marshal.Copy(data, 0, blob.pbData, data.Length);
-            }
-            return blob;
-        }
-    }
 }
 #endif

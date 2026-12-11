@@ -64,7 +64,11 @@ jobs:
             -c Release -r win-x64 --self-contained true `
             -o Windows/MicroCodeNative/out-net8 `
             -p:BuildInfoFile=out-ci\obj\BuildInfo.g.cs `
+            -p:Version=2.5.50 `
+            -p:FileVersion=2.5.50.0 `
+            -p:InformationalVersion=2.5.50 `
             -p:PublishReadyToRun=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path Windows/MicroCodeNative/out-net8/microcode_core.dll)) {
             throw "microcode_core.dll missing from .NET 8 publish output"
           }
@@ -89,3 +93,4 @@ jobs:
             Write-Host "Using PROTOC=$protoc"
           }
           cargo check --manifest-path backend/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

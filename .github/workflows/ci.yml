@@ -736,18 +736,23 @@ jobs:
         working-directory: Windows/MicroCodeNative
         env:
           MICROCODE_REQUIRE_RUST_CORE: "1"
-        # Full matrix includes suites that depend on runner Python/git/network; parity suite above is strict.
-        continue-on-error: true
         run: call tests\run-tests.cmd
 
       - name: Publish .NET 8 LTS ReadyToRun + TieredPGO + DATAS GC (win-x64)
         shell: pwsh
         run: |
+          $v = $env:MICROCODE_VERSION
+          $core = ($v -split '[-+]')[0]
+          $fv = if ($core -match '^\d+\.\d+\.\d+$') { "$core.0" } elseif ($core -match '^\d+\.\d+\.\d+\.\d+$') { $core } else { '0.0.0.0' }
           dotnet publish Windows/MicroCodeNative/MicroCode.csproj `
             -c Release -r win-x64 --self-contained true `
             -o Windows/MicroCodeNative/out-ci `
             -p:BuildInfoFile=out-fw48\obj\BuildInfo.g.cs `
+            -p:Version=$v `
+            -p:FileVersion=$fv `
+            -p:InformationalVersion=$v `
             -p:PublishReadyToRun=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package (sign if configured, installer, zip, checksums, install smoke test)
         shell: pwsh
