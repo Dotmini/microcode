@@ -11,7 +11,7 @@ namespace MicroCode.Views
     /// <summary>One tool step of the current turn, reduced to what the claim check needs.</summary>
     public class ClaimEvidence
     {
-        public bool Executed, Mutated, ExportedPdf, Ok;
+        public bool Executed, Mutated, ExportedPdf, ExportedDocx, Ok;
     }
 
     public static class ClaimCheck
@@ -31,6 +31,7 @@ namespace MicroCode.Views
             "has been created", "have been created", "has been fixed", "file has been",
             "แก้ไขไฟล์", "แก้ไฟล์", "สร้างไฟล์", "เขียนไฟล์", "อัปเดตไฟล์", "ได้ทำการแก้ไข", "แก้ไขเรียบร้อย", "แก้ไขแล้ว", "สร้างเรียบร้อย" };
         static readonly string[] Exported = { "exported the pdf", "pdf has been", "pdf exported", "export pdf สำเร็จ", "ส่งออก pdf", "สร้าง pdf", "export เป็น pdf" };
+        static readonly string[] ExportedWord = { "exported the docx", "docx has been", "docx exported", "word document exported", "export docx สำเร็จ", "ส่งออก docx", "สร้าง docx", "ส่งออก word", "สร้างไฟล์ word" };
 
         /// <summary>Answer text without reasoning blocks.</summary>
         public static string Visible(string text)
@@ -66,6 +67,8 @@ namespace MicroCode.Views
                 return "the answer says files were changed, but no file was written or edited in this turn";
             if (Has(lower, Exported) && !evidence.Any(e => e.ExportedPdf && e.Ok))
                 return "the answer says a PDF was exported, but export_pdf did not succeed in this turn";
+            if (Has(lower, ExportedWord) && !evidence.Any(e => e.ExportedDocx && e.Ok))
+                return "the answer says a Word/DOCX document was exported, but export_docx did not succeed in this turn";
             return null;
         }
 

@@ -176,15 +176,21 @@ namespace MicroCode.Views
                     new Dictionary<string, object> { { "path", P("string", "File path (optional)") } }),
                 Tool("define_subagent", "Define a reusable specialist sub-agent profile.",
                     new Dictionary<string, object> { { "name", P("string", "Unique sub-agent type name") }, { "description", P("string", "Purpose") }, { "system_prompt", P("string", "Instructions for the sub-agent") }, { "enable_write_tools", P("boolean", "Allow workspace edits") } }, "name", "description", "system_prompt"),
-                Tool("invoke_subagent", "Spawn a sub-agent to execute a scoped task concurrently or sequentially.",
-                    new Dictionary<string, object> { { "type_name", P("string", "Defined type or 'self'") }, { "role", P("string", "Short role title") }, { "prompt", P("string", "Actionable task prompt") }, { "wait", P("boolean", "Wait for result (default true)") } }, "role", "prompt"),
+                Tool("invoke_subagent", "Launch a specialized sub-agent (supports multi-model & acp:* routing).",
+                    new Dictionary<string, object> { { "type_name", P("string", "Defined type or archetype (architect|implementer|frontend_engineer|backend_engineer|reviewer|test_runner|research|security_auditor|bug_hunter|self)") }, { "role", P("string", "Short role title") }, { "prompt", P("string", "Actionable task prompt") }, { "model", P("string", "Optional model override or acp:<engine>") }, { "wait", P("boolean", "Wait for result (default true)") } }, "role", "prompt"),
                 Tool("manage_subagents", "List or stop active sub-agents.",
                     new Dictionary<string, object> { { "action", P("string", "list|kill|kill_all") }, { "id", P("string", "Target conversationId for kill") } }, "action"),
                 Tool("send_message", "Send a follow-up message or prompt to a running/idle sub-agent.",
                     new Dictionary<string, object> { { "recipient", P("string", "Sub-agent conversationId") }, { "message", P("string", "Message text") } }, "recipient", "message"),
                 SubAgentHarness.SwarmOrchestratorSchema(),
+                Tool("slop_check", "Run the deterministic Zero-AI-Slop UX/UI/HI quality gate across UI files in the workspace.",
+                    new Dictionary<string, object> { { "paths", P("string", "Optional comma-separated file paths (defaults to all UI files in workspace)") }, { "user_prompt", P("string", "Optional user prompt to check explicit style opt-ins") } }),
                 Tool("editor_control", "Open a file or switch IDE mode (code|agent|notebook|playground|science|remote|embedded|api|browser).",
                     new Dictionary<string, object> { { "action", P("string", "open_file|switch_mode|list_open") }, { "path", P("string", "File path for open_file") }, { "mode", P("string", "Mode name for switch_mode") } }, "action"),
+                Tool("preview_control", "Control the Live WebApp Preview dock (navigate, pin URL, reload, inspect viewport).",
+                    new Dictionary<string, object> { { "action", P("string", "open|navigate|reload|status") }, { "url", P("string", "Target localhost/http URL to pin and preview") }, { "viewport", P("string", "responsive|iphone|ipad|macbook") } }, "action"),
+                Tool("ide_browser", "Control the built-in IDE Web Browser (open URL, inspect status).",
+                    new Dictionary<string, object> { { "action", P("string", "navigate|status") }, { "url", P("string", "URL to open in IDE Browser") } }, "action"),
                 Tool("api_studio", "Execute an HTTP request for API testing.",
                     new Dictionary<string, object> { { "method", P("string", "GET|POST|PUT|DELETE|PATCH") }, { "url", P("string", "Target URL") }, { "body", P("string", "Optional JSON request body") } }, "url"),
                 Tool("database_studio", "Run a read/write SQL query against SQLite or configured database.",
@@ -210,8 +216,12 @@ namespace MicroCode.Views
                     new Dictionary<string, object> { { "path", P("string", "Directory path relative to the workspace root.") } }, "path"));
                 list.Add(Tool("rename_file", "Rename or move a file from one path to another.",
                     new Dictionary<string, object> { { "old_path", P("string", "Current file path.") }, { "new_path", P("string", "New file path.") } }, "old_path", "new_path"));
-                list.Add(Tool("computer_use", "Capture desktop screenshot or automate mouse/keyboard input on Windows.",
-                    new Dictionary<string, object> { { "action", P("string", "screenshot|click|double_click|type|key") }, { "x", P("integer", "Screen X coordinate") }, { "y", P("integer", "Screen Y coordinate") }, { "text", P("string", "Text or key combination") } }, "action"));
+                list.Add(Tool("export_pdf", "Generate an official Thai Government (Saraban) or Corporate ISO A4 PDF document from Markdown.",
+                    new Dictionary<string, object> { { "output_path", P("string", "Output .pdf path relative to workspace") }, { "template", P("string", "thai_gov_memo|thai_gov_external|thai_gov_announcement|thai_gov_report|corporate_report|corporate_memo|corporate_letter|corporate_invoice") }, { "title", P("string", "Document title / เรื่อง") }, { "organization", P("string", "Government agency or company name") }, { "doc_number", P("string", "Document reference number / ที่") }, { "date", P("string", "Document date / วันที่") }, { "recipient", P("string", "Recipient / เรียน") }, { "sender", P("string", "Signer name") }, { "sender_title", P("string", "Signer title / position") }, { "thai_numerals", P("boolean", "Convert digits to Thai numerals (๐-๙)") }, { "markdown", P("string", "Document body in Markdown (supports tables, :::kpi, :::totals)") }, { "source_path", P("string", "Optional existing .md file path to read body from") } }, "output_path"));
+                list.Add(Tool("export_docx", "Generate an official Thai Government (Saraban) or Corporate Word (.docx) document from Markdown.",
+                    new Dictionary<string, object> { { "output_path", P("string", "Output .docx path relative to workspace") }, { "template", P("string", "thai_gov_memo|thai_gov_external|thai_gov_announcement|thai_gov_report|corporate_report|corporate_memo|corporate_letter|corporate_invoice") }, { "title", P("string", "Document title / เรื่อง") }, { "organization", P("string", "Government agency or company name") }, { "doc_number", P("string", "Document reference number / ที่") }, { "date", P("string", "Document date / วันที่") }, { "recipient", P("string", "Recipient / เรียน") }, { "sender", P("string", "Signer name") }, { "sender_title", P("string", "Signer title / position") }, { "thai_numerals", P("boolean", "Convert digits to Thai numerals (๐-๙)") }, { "markdown", P("string", "Document body in Markdown (supports tables, :::kpi, :::totals)") }, { "source_path", P("string", "Optional existing .md file path to read body from") } }, "output_path"));
+                list.Add(Tool("computer_use", "Inspect Windows UI Automation tree, list windows, capture fast PNG screenshots, or perform SendInput mouse/keyboard actions.",
+                    new Dictionary<string, object> { { "action", P("string", "screenshot|windows|observe|inspect|click|double_click|right_click|scroll|drag|type|key|invoke") }, { "x", P("integer", "Screen X coordinate") }, { "y", P("integer", "Screen Y coordinate") }, { "text", P("string", "Text, key combination, or window/control filter") }, { "delta", P("integer", "Scroll delta or drag end X") }, { "to_y", P("integer", "Drag end Y") } }, "action"));
             }
             return list;
         }
@@ -395,7 +405,7 @@ namespace MicroCode.Views
             var schemas = tools ? buildSchemas() : null;
             int maxIter = IterationCap((int)Defaults.Num("agentMaxIterations", 0), ApprovalMode() == "yolo");
             if (Scope.Value != null && Scope.Value.Item2 > 0) maxIter = Scope.Value.Item2;
-            bool refreshed = false, preFinishChecked = false, claimChecked = false, continuing = false;
+            bool refreshed = false, preFinishChecked = false, uiSlopChecked = false, claimChecked = false, continuing = false;
             int recoveries = 0, overflowRecoveries = 0, continuations = 0;
             var tried = new HashSet<string> { ep.Provider + "/" + ep.Model };
             var stall = new AgentStallGuard();
@@ -530,6 +540,24 @@ namespace MicroCode.Views
                             continue;
                         }
                     }
+                    // Automatic Zero-AI-Slop UX/UI/HI pre-finish gate (check.ui_slop, macOS v2.5.50 parity)
+                    if (schemas != null && !readOnly && !uiSlopChecked)
+                    {
+                        var uiPaths = res.Steps.Where(s => s.Ok && IsEdit(s.Name) && !string.IsNullOrEmpty(s.Path) && UIQualityGate.IsUIFile(s.Path)).Select(s => s.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                        if (uiPaths.Count > 0)
+                        {
+                            uiSlopChecked = true;
+                            Say(cb.OnActivity, "Auditing UI quality (Zero-AI-Slop HI gate)…");
+                            var uiReport = await Task.Run(() => UIQualityGate.AuditWorkspacePaths(Resolve("."), uiPaths, objective), ct);
+                            if (!uiReport.Passed)
+                            {
+                                Say(cb.OnActivity, "Fixing Zero-AI-Slop HI gate findings…");
+                                msgs.Add(new Dictionary<string, object> { { "role", "assistant" }, { "content", turn.Text.Length > 0 ? turn.Text : "(done)" } });
+                                msgs.Add(new Dictionary<string, object> { { "role", "user" }, { "content", uiReport.RemediationPrompt() } });
+                                continue;
+                            }
+                        }
+                    }
                     // P1: the model decided to stop. Check once that the answer does not report results this turn has no evidence for.
                     if (schemas != null && !readOnly && !claimChecked && turn.Stop != AgentStopReason.Refusal)
                     {
@@ -541,8 +569,9 @@ namespace MicroCode.Views
                             var evidence = res.Steps.Select(st => new ClaimEvidence
                             {
                                 Executed = st.Name == "shell" || st.Name == "playground_run" || st.Name == "device_runtime" || st.Name == "cell_run",
-                                Mutated = IsEdit(st.Name) || st.Name == "cell_create" || st.Name == "cell_update" || st.Name == "cell_delete",
+                                Mutated = (IsEdit(st.Name) && !(st.Path ?? "").Replace('/', '\\').EndsWith("\\.microcode\\task.md", StringComparison.OrdinalIgnoreCase)) || st.Name == "export_pdf" || st.Name == "export_docx" || st.Name == "cell_create" || st.Name == "cell_update" || st.Name == "cell_delete",
                                 ExportedPdf = st.Name == "export_pdf",
+                                ExportedDocx = st.Name == "export_docx",
                                 Ok = st.Ok
                             }).ToList();
                             string reason = ClaimCheck.Mismatch(visible, evidence);
@@ -738,9 +767,37 @@ namespace MicroCode.Views
 
         // ── approval (ToolApprovalManager) ─────────────────────────────────────
         static readonly HashSet<string> AlwaysAllowed = new HashSet<string> { "file_read", "list_directory_tree", "get_diagnostics" };
+        static readonly HashSet<string> AllowedShellPrefixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public static void AlwaysAllow(string identity) { lock (AlwaysAllowed) AlwaysAllowed.Add(identity); }
         /// <summary>Always Allow from the approval card: per tool identity, so `skill_engine` read stays separate from run_script.</summary>
-        public static void AlwaysAllow(ToolStep step) { AlwaysAllow(string.IsNullOrEmpty(step.ApprovalKey) ? step.Name : step.ApprovalKey); }
+        public static void AlwaysAllow(ToolStep step)
+        {
+            if (step == null) return;
+            if (step.Name == "shell" && !string.IsNullOrWhiteSpace(step.Target))
+            {
+                string pfx = ShellPolicy.CommandPrefix(step.Target);
+                if (!string.IsNullOrEmpty(pfx)) { AllowShellPrefix(pfx); return; }
+            }
+            AlwaysAllow(string.IsNullOrEmpty(step.ApprovalKey) ? step.Name : step.ApprovalKey);
+        }
+        public static void AllowShellPrefix(string prefix)
+        {
+            string p = (prefix ?? "").Trim().ToLowerInvariant();
+            if (p.Length == 0) return;
+            lock (AllowedShellPrefixes) AllowedShellPrefixes.Add(p);
+        }
+        public static bool IsShellPrefixAllowed(string command)
+        {
+            if (string.IsNullOrWhiteSpace(command) || ShellPolicy.IsCritical(command)) return false;
+            string pfx = ShellPolicy.CommandPrefix(command);
+            if (string.IsNullOrEmpty(pfx)) return false;
+            lock (AllowedShellPrefixes)
+            {
+                if (AllowedShellPrefixes.Contains(pfx)) return true;
+                int sp = pfx.IndexOf(' ');
+                return sp > 0 && AllowedShellPrefixes.Contains(pfx.Substring(0, sp));
+            }
+        }
         public static bool IsAlwaysAllowed(string identity) { lock (AlwaysAllowed) return AlwaysAllowed.Contains(identity); }
 
         /// <summary>ToolApprovalManager.classifyRisk: critical (destructive shell), dangerous, moderate, safe.</summary>
@@ -755,7 +812,9 @@ namespace MicroCode.Views
             }
             switch (s.Name)
             {
-                case "shell": return ShellPolicy.IsCritical(s.Target) ? "critical" : "dangerous";
+                case "shell":
+                    if (ShellPolicy.IsCritical(s.Target)) return "critical";
+                    return ShellPolicy.IsReadOnlyCommand(s.Target) ? "safe" : "dangerous";
                 case "file_write": case "replace_in_file": case "multi_replace_in_file": case "patch_file": case "apply_patch":
                 case "rename_file": case "create_directory": case "web_fetch": case "invoke_subagent": case "define_subagent": case "api_studio": case "database_studio": case "editor_control": return "moderate";
                 case "mcp_orchestrator": return Regex.IsMatch(s.Target ?? "", "^(authenticate|restart)", RegexOptions.IgnoreCase) ? "dangerous" : "safe";
@@ -774,7 +833,7 @@ namespace MicroCode.Views
             step.ApprovalKey = ApprovalIdentity.For(step.Name, args);
             if (mode == "yolo") { step.Approval = "auto"; return true; }
             string risk = Risk(step);
-            if (mode != "safe" && (IsAlwaysAllowed(step.ApprovalKey) || (mode == "smart" && risk == "safe"))) { step.Approval = "auto"; return true; }
+            if (mode != "safe" && (IsAlwaysAllowed(step.ApprovalKey) || (step.Name == "shell" && IsShellPrefixAllowed(step.Target)) || (mode == "smart" && risk == "safe"))) { step.Approval = "auto"; return true; }
             if (cb.Approve == null) { step.Approval = "rejected"; return false; }
             var decision = cb.Approve(step, args);
             var timeout = Task.Delay(TimeSpan.FromSeconds(60), ct);
@@ -924,18 +983,68 @@ namespace MicroCode.Views
             }
         }
 
-        // ── streaming one model turn ───────────────────────────────────────────
+        // ── streaming one model turn (with Reasoning Effort + split HTTP 400 retry hardening) ──
         static async Task<Turn> StreamTurn(AIEndpoint ep, string system, List<object> msgs, List<Dictionary<string, object>> schemas, bool xml, string sessionId, AgentCallbacks cb, CancellationToken ct)
+        {
+            bool anthropic = ep.Format == "anthropic";
+            var effort = AIReasoning.SyncWithModel(ep.Model);
+            bool useThinking = anthropic && AIReasoning.SupportsAnthropicThinking(ep.Model);
+            bool useOutputConfig = anthropic && AIReasoning.SupportsAnthropicOutputConfig(ep.Model);
+            bool useMaxCompletion = !anthropic && AIReasoning.UsesMaxCompletionTokens(ep.Model);
+            string oaEffort = !anthropic && AIReasoning.SupportsOpenAIReasoningEffort(ep.Model)
+                ? AIReasoning.OpenAIReasoningEffortValue(ep.Model, effort)
+                : null;
+
+            for (int compatPass = 0; compatPass < 4; compatPass++)
+            {
+                try
+                {
+                    return await StreamTurnOnce(ep, system, msgs, schemas, xml, sessionId, cb, ct, effort, useThinking, useOutputConfig, useMaxCompletion, oaEffort);
+                }
+                catch (AIException ex)
+                {
+                    if (ex.Status != 400 || compatPass >= 3) throw;
+                    if (anthropic)
+                    {
+                        if (useOutputConfig) { useOutputConfig = false; continue; }
+                        if (useThinking) { useThinking = false; continue; }
+                    }
+                    else
+                    {
+                        if (oaEffort == "xhigh") { oaEffort = "high"; continue; }
+                        if (oaEffort != null) { oaEffort = null; continue; }
+                        if (useMaxCompletion) { useMaxCompletion = false; continue; }
+                    }
+                    throw;
+                }
+            }
+            return await StreamTurnOnce(ep, system, msgs, schemas, xml, sessionId, cb, ct, effort, false, false, false, null);
+        }
+
+        static async Task<Turn> StreamTurnOnce(
+            AIEndpoint ep, string system, List<object> msgs, List<Dictionary<string, object>> schemas, bool xml, string sessionId,
+            AgentCallbacks cb, CancellationToken ct,
+            AIReasoningEffort effort, bool useThinking, bool useOutputConfig, bool useMaxCompletion, string oaEffort)
         {
             bool anthropic = ep.Format == "anthropic";
             List<object> sendMsgs;
             string sysText = ApplyPromptLayout(system, msgs, anthropic, out sendMsgs);
             string sys = xml && schemas != null ? sysText + "\n\n" + XmlInstructions(schemas) : sysText;
+            int maxTok = MaxTokens(ep.Model);
             HttpRequestMessage req;
             if (anthropic)
             {
                 MarkAnthropicCache(sendMsgs);
-                var body = new Dictionary<string, object> { { "model", ep.Model }, { "max_tokens", MaxTokens(ep.Model) }, { "system", PromptLayout.AnthropicSystemBlocks(sys) }, { "messages", sendMsgs }, { "stream", true } };
+                var body = new Dictionary<string, object> { { "model", ep.Model }, { "max_tokens", maxTok }, { "system", PromptLayout.AnthropicSystemBlocks(sys) }, { "messages", sendMsgs }, { "stream", true } };
+                if (useThinking)
+                {
+                    int budget = Math.Min(AIReasoning.AnthropicThinkingBudget(effort), Math.Max(1024, maxTok - 2048));
+                    body["thinking"] = new Dictionary<string, object> { { "type", "enabled" }, { "budget_tokens", budget } };
+                }
+                if (useOutputConfig)
+                {
+                    body["output_config"] = new Dictionary<string, object> { { "effort", AIReasoning.AnthropicOutputConfigEffort(ep.Model, effort) } };
+                }
                 if (schemas != null && !xml)
                 {
                     var toolDefs = schemas.Select(s => new Dictionary<string, object> { { "name", s["name"] }, { "description", s["description"] }, { "input_schema", s["parameters"] } }).ToList();
@@ -943,12 +1052,15 @@ namespace MicroCode.Views
                     body["tools"] = toolDefs;
                 }
                 req = new HttpRequestMessage(HttpMethod.Post, ep.BaseUrl + "/messages") { Content = DJ.Body(body) };
+                if (useThinking) req.Headers.TryAddWithoutValidation("anthropic-beta", "interleaved-thinking-2025-05-14");
             }
             else
             {
                 var all = new List<object> { new Dictionary<string, object> { { "role", "system" }, { "content", sys } } };
                 all.AddRange(sendMsgs);
                 var body = new Dictionary<string, object> { { "model", ep.Model }, { "messages", all }, { "stream", true } };
+                if (useMaxCompletion) body["max_completion_tokens"] = maxTok;
+                if (!string.IsNullOrEmpty(oaEffort)) body["reasoning_effort"] = oaEffort;
                 if (schemas != null && !xml) body["tools"] = schemas.Select(s => new Dictionary<string, object> { { "type", "function" }, { "function", s } }).ToList();
                 // OpenAI prompt caching: a stable per-conversation routing key (only api.openai.com accepts the field)
                 if (!ep.IsCloud && (ep.BaseUrl ?? "").Contains("api.openai.com"))
@@ -1027,17 +1139,19 @@ namespace MicroCode.Views
 
         static int MaxTokens(string model)
         {
-            // AIClient.maxOutputTokens: Claude 3.x caps at 8K output; newer Claude models take the 16K default.
-            return (model ?? "").ToLowerInvariant().Contains("claude-3") ? 8192 : 16384;
+            return AIModelCapabilities.MaxOutputTokens(model);
         }
 
-        class Acc { public string Id = "", Name = "", Type = ""; public StringBuilder Args = new StringBuilder(), Text = new StringBuilder(); }
+        class Acc { public string Id = "", Name = "", Type = "", Signature = "", RedactedData = ""; public StringBuilder Args = new StringBuilder(), Text = new StringBuilder(), Think = new StringBuilder(); }
 
         static async Task<Turn> ReadOpenAI(StreamReader r, AgentCallbacks cb, CancellationToken ct, AIEndpoint ep, Action<bool> touch)
         {
             var turn = new Turn();
             var text = new StringBuilder(); var think = new StringBuilder();
             var calls = new ToolCallAccumulator();
+            string lastStreamToolName = "";
+            var lastStreamToolArgs = new StringBuilder();
+            DateTime lastStreamStatusAt = DateTime.MinValue;
             string line;
             while ((line = await r.ReadLineAsync()) != null)
             {
@@ -1070,7 +1184,24 @@ namespace MicroCode.Views
                 if (!string.IsNullOrEmpty(rc)) { think.Append(rc); Say(cb.OnThinking, rc); }
                 var tcs = DJ.Arr(delta, "tool_calls");
                 if (tcs == null) continue;
-                foreach (var item in tcs) { var tc = item as Dictionary<string, object>; if (tc != null) calls.Add(tc); }
+                foreach (var item in tcs)
+                {
+                    var tc = item as Dictionary<string, object>;
+                    if (tc != null)
+                    {
+                        calls.Add(tc);
+                        var fn = DJ.Child(tc, "function");
+                        string fnName = fn != null ? DJ.Str(fn, "name") : null;
+                        int tcIdx = (int)(DJ.Num(tc, "index") ?? 0);
+                        if (!string.IsNullOrEmpty(fnName)) lastStreamToolName = fnName;
+                        if (fn != null) { string fa = DJ.Str(fn, "arguments"); if (!string.IsNullOrEmpty(fa)) lastStreamToolArgs.Append(fa); }
+                        if ((DateTime.UtcNow - lastStreamStatusAt).TotalMilliseconds >= 250 && !string.IsNullOrEmpty(lastStreamToolName))
+                        {
+                            lastStreamStatusAt = DateTime.UtcNow;
+                            Say(cb.OnActivity, AIStreamingToolFormatter.StatusLabel(lastStreamToolName, lastStreamToolArgs.ToString(), tcIdx));
+                        }
+                    }
+                }
             }
             turn.Text = text.ToString(); turn.Thinking = think.ToString();
             var toolCalls = new List<object>();
@@ -1092,6 +1223,7 @@ namespace MicroCode.Views
             var turn = new Turn();
             var blocks = new SortedDictionary<int, Acc>();
             var think = new StringBuilder();
+            DateTime lastToolStatusAt = DateTime.MinValue;
             string line;
             while ((line = await r.ReadLineAsync()) != null)
             {
@@ -1117,8 +1249,21 @@ namespace MicroCode.Views
                 if (type == "content_block_start")
                 {
                     var b = DJ.Child(o, "content_block");
-                    var acc = new Acc { Type = DJ.Str(b, "type") ?? "text", Id = DJ.Str(b, "id") ?? "", Name = DJ.Str(b, "name") ?? "" };
+                    var acc = new Acc
+                    {
+                        Type = DJ.Str(b, "type") ?? "text",
+                        Id = DJ.Str(b, "id") ?? "",
+                        Name = DJ.Str(b, "name") ?? "",
+                        Signature = DJ.Str(b, "signature") ?? "",
+                        RedactedData = DJ.Str(b, "data") ?? ""
+                    };
                     string t0 = DJ.Str(b, "text"); if (!string.IsNullOrEmpty(t0)) { acc.Text.Append(t0); Say(cb.OnText, t0); }
+                    string th0 = DJ.Str(b, "thinking"); if (!string.IsNullOrEmpty(th0)) { acc.Think.Append(th0); think.Append(th0); Say(cb.OnThinking, th0); }
+                    if (acc.Type == "tool_use" && !string.IsNullOrEmpty(acc.Name))
+                    {
+                        lastToolStatusAt = DateTime.UtcNow;
+                        Say(cb.OnActivity, AIStreamingToolFormatter.StatusLabel(acc.Name, "", idx));
+                    }
                     blocks[idx] = acc;
                 }
                 else if (type == "content_block_delta")
@@ -1127,8 +1272,17 @@ namespace MicroCode.Views
                     Acc acc; if (!blocks.TryGetValue(idx, out acc)) blocks[idx] = acc = new Acc { Type = "text" };
                     string dt = DJ.Str(d, "type");
                     if (dt == "text_delta") { string tx = DJ.Str(d, "text") ?? ""; acc.Text.Append(tx); Say(cb.OnText, tx); }
-                    else if (dt == "input_json_delta") acc.Args.Append(DJ.Str(d, "partial_json") ?? "");
-                    else if (dt == "thinking_delta") { string th = DJ.Str(d, "thinking") ?? ""; think.Append(th); Say(cb.OnThinking, th); }
+                    else if (dt == "input_json_delta")
+                    {
+                        acc.Args.Append(DJ.Str(d, "partial_json") ?? "");
+                        if ((DateTime.UtcNow - lastToolStatusAt).TotalMilliseconds >= 250 && !string.IsNullOrEmpty(acc.Name))
+                        {
+                            lastToolStatusAt = DateTime.UtcNow;
+                            Say(cb.OnActivity, AIStreamingToolFormatter.StatusLabel(acc.Name, acc.Args.ToString(), idx));
+                        }
+                    }
+                    else if (dt == "thinking_delta") { string th = DJ.Str(d, "thinking") ?? ""; acc.Think.Append(th); think.Append(th); Say(cb.OnThinking, th); }
+                    else if (dt == "signature_delta") { acc.Signature += DJ.Str(d, "signature") ?? ""; }
                 }
                 else if (type == "error")
                 {
@@ -1143,7 +1297,18 @@ namespace MicroCode.Views
             foreach (var kv in blocks)
             {
                 var a = kv.Value;
-                if (a.Type == "tool_use")
+                if (a.Type == "thinking" && (a.Think.Length > 0 || !string.IsNullOrEmpty(a.Signature)))
+                {
+                    // Preserve exact signed thinking blocks across Anthropic tool turns
+                    var tb = new Dictionary<string, object> { { "type", "thinking" }, { "thinking", a.Think.ToString() } };
+                    if (!string.IsNullOrEmpty(a.Signature)) tb["signature"] = a.Signature;
+                    content.Add(tb);
+                }
+                else if (a.Type == "redacted_thinking" && !string.IsNullOrEmpty(a.RedactedData))
+                {
+                    content.Add(new Dictionary<string, object> { { "type", "redacted_thinking" }, { "data", a.RedactedData } });
+                }
+                else if (a.Type == "tool_use")
                 {
                     var args = ParseArgs(a.Args.Length == 0 ? "{}" : a.Args.ToString());
                     turn.Calls.Add(new Call { Id = a.Id, Name = a.Name, Args = args });
@@ -1511,11 +1676,29 @@ namespace MicroCode.Views
                 case "grep_search":
                 {
                     string root = Resolve(Arg(a, "path").Length > 0 ? Arg(a, "path") : ".");
+                    string searchDir = Directory.Exists(root) ? root : System.IO.Path.GetDirectoryName(root);
+                    string queryStr = Arg(a, "query");
+                    string incStr = Arg(a, "include");
+                    List<Dictionary<string, object>> rustHits;
+                    if (NativeCoreBridge.TryGrepWorkspace(searchDir, queryStr, string.IsNullOrEmpty(incStr) ? null : incStr, false, true, 200, out rustHits) && rustHits != null)
+                    {
+                        if (rustHits.Count == 0) return "No matches.";
+                        var rsb = new StringBuilder();
+                        foreach (var h in rustHits)
+                        {
+                            string rp = DJ.Str(h, "path") ?? "";
+                            int rln = (int)(DJ.Num(h, "line") ?? 0);
+                            string rtx = (DJ.Str(h, "text") ?? "").Trim();
+                            if (rtx.Length > 220) rtx = rtx.Substring(0, 220) + "…";
+                            rsb.AppendLine(rp + ":" + rln + ": " + rtx);
+                        }
+                        return rsb.ToString() + (rustHits.Count >= 200 ? "… (first 200 matches)" : "");
+                    }
                     Regex re;
-                    try { re = new Regex(Arg(a, "query"), RegexOptions.IgnoreCase); } catch { re = new Regex(Regex.Escape(Arg(a, "query")), RegexOptions.IgnoreCase); }
-                    var include = Arg(a, "include").Length > 0 ? Glob(Arg(a, "include")) : null;
+                    try { re = new Regex(queryStr, RegexOptions.IgnoreCase); } catch { re = new Regex(Regex.Escape(queryStr), RegexOptions.IgnoreCase); }
+                    var include = incStr.Length > 0 ? Glob(incStr) : null;
                     var sb = new StringBuilder(); int n = 0;
-                    foreach (var f in WalkFiles(Directory.Exists(root) ? root : System.IO.Path.GetDirectoryName(root), 20000))
+                    foreach (var f in WalkFiles(searchDir, 20000))
                     {
                         if (n >= 200) break;
                         ct.ThrowIfCancellationRequested();
@@ -1534,9 +1717,13 @@ namespace MicroCode.Views
                 }
                 case "file_search":
                 {
-                    var g = Glob(Arg(a, "pattern"));
+                    string pat = Arg(a, "pattern");
+                    List<string> rustFiles;
+                    if (NativeCoreBridge.TryGlobFiles(Resolve("."), pat, 300, out rustFiles) && rustFiles != null)
+                        return rustFiles.Count == 0 ? "No files match " + pat + "." : string.Join("\n", rustFiles);
+                    var g = Glob(pat);
                     var hits = WalkFiles(Resolve("."), 50000).Select(Rel).Where(r => g.IsMatch(r) || g.IsMatch("/" + r)).Take(300).ToList();
-                    return hits.Count == 0 ? "No files match " + Arg(a, "pattern") + "." : string.Join("\n", hits);
+                    return hits.Count == 0 ? "No files match " + pat + "." : string.Join("\n", hits);
                 }
                 case "read_skill": return AgentContext.ReadSkill(Arg(a, "name"));
                 case "multi_file_read":
@@ -1705,10 +1892,10 @@ namespace MicroCode.Views
                 {
                     string ws = Resolve(".");
                     string act = Arg(a, "action").ToLowerInvariant();
+                    string runId = string.IsNullOrEmpty(sessionId) ? "default" : sessionId;
                     if (act == "read") return TaskFiles.Read(ws, "task.md") ?? "(no .microcode/task.md yet)";
                     if (act == "set")
                     {
-                        // AgentPlanTool.set: plan nodes mirrored to task.md (the Rust kernel is not part of the Windows build)
                         object raw; a.TryGetValue("plan_json", out raw);
                         if (raw == null) a.TryGetValue("plan", out raw);
                         if (raw == null) a.TryGetValue("nodes", out raw);
@@ -1716,6 +1903,7 @@ namespace MicroCode.Views
                         if (nodes == null || nodes.Count == 0) return "Error: plan_json must be a non-empty array of plan nodes";
                         var ids = new List<string>();
                         foreach (var n in nodes) ids.Add(DStr(n, "id") ?? (ids.Count + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                        var kernelNodes = new List<Dictionary<string, object>>();
                         var lines = new List<string>();
                         for (int i = 0; i < nodes.Count; i++)
                         {
@@ -1728,18 +1916,52 @@ namespace MicroCode.Views
                             string verify = DStr(n, "verification"); if (string.IsNullOrEmpty(verify)) verify = "Deterministic verification";
                             string owner = DStr(n, "owner");
                             lines.Add("- [ ] **" + ids[i] + "** " + nodeTitle + (deps.Count > 0 ? " — after: " + string.Join(", ", deps) : "") + "\n  - Verify: " + verify + (string.IsNullOrEmpty(owner) ? "" : "\n  - Owner: " + owner));
+                            var kn = new Dictionary<string, object>
+                            {
+                                { "id", ids[i] },
+                                { "title", nodeTitle },
+                                { "description", DStr(n, "description") ?? "" },
+                                { "dependencies", deps.ToArray() },
+                                { "verification", verify }
+                            };
+                            if (!string.IsNullOrEmpty(owner)) kn["owner"] = owner;
+                            kernelNodes.Add(kn);
+                        }
+                        // Sync into in-process Rust durable AgentKernel when microcode_core.dll is loaded
+                        Dictionary<string, object> kRes;
+                        if (NativeCoreBridge.IsAvailable)
+                        {
+                            NativeCoreBridge.TryKernelDispatch(new Dictionary<string, object>
+                            {
+                                { "op", "create_run" }, { "run_id", runId }, { "objective", "Workspace Autonomous Task" },
+                                { "workspace", ws }, { "provider", AIConfig.Provider }, { "model", AIConfig.Model }
+                            }, out kRes);
+                            NativeCoreBridge.TryKernelDispatch(new Dictionary<string, object>
+                            {
+                                { "op", "set_plan" }, { "run_id", runId }, { "nodes", kernelNodes.ToArray() }
+                            }, out kRes);
                         }
                         string md = "# Workspace Autonomous Task\n" + AgentTaskFile.ManagedMarker + "\n\n## Active Execution Plan\n- **Plan Nodes**: " + nodes.Count + "\n- **Last Updated**: " + DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + "\n\n## Structured Tasks & Verification Targets\n" + string.Join("\n", lines) + "\n";
                         TaskFiles.Write(ws, "task.md", md); AgentStore.Notify();
-                        return "Plan accepted and mirrored to .microcode/task.md (" + nodes.Count + " nodes). Complete a node with agent_plan(action: \"complete\", node_id, evidence, success) only after a tool result proves it.";
+                        return "Plan accepted and mirrored to .microcode/task.md (" + nodes.Count + " nodes" + (NativeCoreBridge.IsAvailable ? ", Rust AgentKernel active" : "") + "). Complete a node with agent_plan(action: \"complete\", node_id, evidence, success) only after a tool result proves it.";
                     }
                     if (act == "complete")
                     {
                         string nodeId = Arg(a, "node_id"); if (nodeId.Length == 0) nodeId = Arg(a, "id");
                         if (nodeId.Length == 0) return "Error: node_id is required";
                         bool success = Arg(a, "success").ToLowerInvariant() == "true";
-                        if (success && Arg(a, "evidence").Trim().Length == 0) return "Error: verification evidence is required before completion";
-                        if (!success) return "Plan node " + nodeId + " failed verification: " + Arg(a, "evidence");
+                        string evidence = Arg(a, "evidence").Trim();
+                        if (success && evidence.Length == 0) return "Error: verification evidence is required before completion";
+                        if (NativeCoreBridge.IsAvailable)
+                        {
+                            Dictionary<string, object> kRes;
+                            NativeCoreBridge.TryKernelDispatch(new Dictionary<string, object>
+                            {
+                                { "op", "observe" }, { "run_id", runId }, { "kind", "verification" },
+                                { "node_id", nodeId }, { "summary", evidence }, { "success", success }, { "made_progress", success }
+                            }, out kRes);
+                        }
+                        if (!success) return "Plan node " + nodeId + " failed verification: " + evidence;
                         string cur = TaskFiles.Read(ws, "task.md") ?? "";
                         if (!cur.Contains("- [ ] **" + nodeId + "**")) return "Error: no open plan node **" + nodeId + "** in .microcode/task.md";
                         TaskFiles.Write(ws, "task.md", cur.Replace("- [ ] **" + nodeId + "**", "- [x] **" + nodeId + "**")); AgentStore.Notify();
@@ -1787,7 +2009,8 @@ namespace MicroCode.Views
                 }
                 case "invoke_subagent":
                 {
-                    var inst = SubAgentHarness.InvokeSubagent(Arg(a, "type_name"), Arg(a, "role"), Arg(a, "prompt"), null, Resolve("."));
+                    string subModel = Arg(a, "model");
+                    var inst = SubAgentHarness.InvokeSubagent(Arg(a, "type_name"), Arg(a, "role"), Arg(a, "prompt"), string.IsNullOrEmpty(subModel) ? null : subModel, Resolve("."));
                     bool wait = Arg(a, "wait").ToLowerInvariant() != "false";
                     if (wait)
                     {
@@ -1795,6 +2018,72 @@ namespace MicroCode.Views
                         return "Subagent " + inst.Id + " [" + inst.Status + "]:\n" + (inst.Result ?? inst.Error ?? "");
                     }
                     return "Subagent launched: " + inst.Id;
+                }
+                case "slop_check":
+                {
+                    string ws = Resolve(".");
+                    string rawPaths = Arg(a, "paths");
+                    List<string> targetPaths;
+                    if (!string.IsNullOrWhiteSpace(rawPaths))
+                        targetPaths = rawPaths.Split(new[] { ',', ';', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(p => p.Trim()).ToList();
+                    else
+                    {
+                        List<string> allFiles;
+                        if (NativeCoreBridge.TryGlobFiles(ws, "", 1000, out allFiles) && allFiles != null)
+                            targetPaths = allFiles.Where(UIQualityGate.IsUIFile).Take(30).ToList();
+                        else
+                            targetPaths = RepoMapService.EnumerateSourceFiles(ws, 400).Where(UIQualityGate.IsUIFile).Take(30).ToList();
+                    }
+                    var rep = UIQualityGate.AuditWorkspacePaths(ws, targetPaths, Arg(a, "user_prompt"));
+                    return rep.Summary();
+                }
+                case "export_pdf":
+                {
+                    string ws = Resolve(".");
+                    string result = OfficialDocumentEngine.ExportPdf(a, ws);
+                    int arrow = result.LastIndexOf("-> ", StringComparison.Ordinal);
+                    if (arrow >= 0) step.Path = result.Substring(arrow + 3).Trim();
+                    return result;
+                }
+                case "export_docx":
+                {
+                    string ws = Resolve(".");
+                    string result = OfficialDocumentEngine.ExportDocx(a, ws);
+                    int arrow = result.LastIndexOf("-> ", StringComparison.Ordinal);
+                    if (arrow >= 0) step.Path = result.Substring(arrow + 3).Trim();
+                    return result;
+                }
+                case "preview_control":
+                {
+                    string act = Arg(a, "action").ToLowerInvariant();
+                    string url = Arg(a, "url");
+                    string vp = Arg(a, "viewport");
+                    if ((act == "open" || act == "navigate") && !string.IsNullOrEmpty(url))
+                    {
+                        if (Application.Current != null) Application.Current.Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            WebAppPreview.Shared.Open(url, string.IsNullOrEmpty(vp) ? null : vp);
+                            PreviewDock.SelectStandard("web");
+                        }));
+                        return "Pinned and opened WebApp Preview -> " + url;
+                    }
+                    if (act == "reload")
+                    {
+                        if (Application.Current != null) Application.Current.Dispatcher.BeginInvoke(new Action(() => WebAppPreview.Shared.ReloadPinned()));
+                        return "Reloaded WebApp Preview.";
+                    }
+                    return "WebApp Preview current URL: " + (WebAppPreview.Shared.CurrentUrl ?? "(none)");
+                }
+                case "ide_browser":
+                {
+                    string url = Arg(a, "url");
+                    if (!string.IsNullOrEmpty(url))
+                    {
+                        IdeBrowserView.InitialUrl = url;
+                        if (Application.Current != null) Application.Current.Dispatcher.BeginInvoke(new Action(() => AppState.Shared.SwitchToMode(EditorMode.Browser)));
+                        return "Navigated IDE Browser to " + url;
+                    }
+                    return "IDE Browser ready.";
                 }
                 case "manage_subagents":
                     return SubAgentHarness.ManageSubagents(Arg(a, "action"), Arg(a, "id"));
@@ -1843,17 +2132,30 @@ namespace MicroCode.Views
                 case "computer_use":
                 {
                     string act = Arg(a, "action").ToLowerInvariant();
-                    if (act == "screenshot")
+                    if (act == "windows") return ComputerUseService.ListWindows(Arg(a, "text"));
+                    if (act == "observe" || act == "inspect") return ComputerUseService.Observe(Arg(a, "text"));
+                    if (act == "screenshot" || act == "capture")
                     {
                         string outImg = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "microcode-cu-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".png");
-                        return ComputerUseService.Screenshot(outImg) ? "Screenshot saved: " + outImg : "Screenshot failed (Windows GDI/display required)";
+                        return ComputerUseService.Screenshot(outImg) ? "Screenshot saved: " + outImg : "Screenshot failed (Windows display required or foreground blocked by security denylist)";
                     }
                     int cx = 0, cy = 0; int.TryParse(Arg(a, "x"), out cx); int.TryParse(Arg(a, "y"), out cy);
                     if (act == "click") return ComputerUseService.Click(cx, cy, "left", 1) ? "Clicked (" + cx + "," + cy + ")" : "Error clicking";
                     if (act == "double_click") return ComputerUseService.Click(cx, cy, "left", 2) ? "Double-clicked (" + cx + "," + cy + ")" : "Error clicking";
+                    if (act == "right_click") return ComputerUseService.Click(cx, cy, "right", 1) ? "Right-clicked (" + cx + "," + cy + ")" : "Error clicking";
+                    if (act == "scroll")
+                    {
+                        int delta = -360; int.TryParse(Arg(a, "delta"), out delta);
+                        return ComputerUseService.Scroll(cx, cy, delta) ? "Scrolled at (" + cx + "," + cy + ") delta=" + delta : "Error scrolling";
+                    }
+                    if (act == "drag")
+                    {
+                        int x2 = cx, y2 = cy; int.TryParse(Arg(a, "delta"), out x2); int.TryParse(Arg(a, "to_y"), out y2);
+                        return ComputerUseService.Drag(cx, cy, x2, y2) ? "Dragged (" + cx + "," + cy + ") -> (" + x2 + "," + y2 + ")" : "Error dragging";
+                    }
                     if (act == "type") return ComputerUseService.TypeText(Arg(a, "text")) ? "Typed text" : "Error typing";
-                    if (act == "key") return ComputerUseService.SendKey(Arg(a, "text")) ? "Sent key" : "Error sending key";
-                    return "Unknown computer_use action.";
+                    if (act == "key" || act == "shortcut") return ComputerUseService.SendKey(Arg(a, "text")) ? "Sent key" : "Error sending key";
+                    return "Unknown computer_use action '" + act + "'. Supported: screenshot, windows, observe, inspect, click, double_click, right_click, scroll, drag, type, key.";
                 }
             }
             if (name.StartsWith("mcp__")) return McpManager.Call(name, a);
@@ -2238,6 +2540,23 @@ namespace MicroCode.Views
         /// assignments and C-style method signatures count as definitions; other whole-word mentions are references.</summary>
         public static string FindSymbol(string symbol, string type, string root, CancellationToken ct)
         {
+            string baseDir = Directory.Exists(root) ? root : System.IO.Path.GetDirectoryName(root);
+            List<Dictionary<string, object>> rustSyms;
+            if ((string.IsNullOrEmpty(type) || string.Equals(type, "all", StringComparison.OrdinalIgnoreCase))
+                && NativeCoreBridge.TryFindSymbols(baseDir, symbol, 50, out rustSyms) && rustSyms != null && rustSyms.Count > 0)
+            {
+                var rsb = new StringBuilder();
+                rsb.Append("## Definitions of `").Append(symbol).Append("` (").Append(rustSyms.Count).Append(")\n");
+                foreach (var sy in rustSyms)
+                {
+                    string sp = DJ.Str(sy, "path") ?? "";
+                    int sln = (int)(DJ.Num(sy, "line") ?? 0);
+                    string kind = DJ.Str(sy, "kind") ?? "symbol";
+                    string name = DJ.Str(sy, "name") ?? symbol;
+                    rsb.Append(sp).Append(':').Append(sln).Append(": [").Append(kind).Append("] ").AppendLine(name);
+                }
+                return rsb.ToString();
+            }
             string s = Regex.Escape(symbol);
             string kinds;
             switch ((type ?? "all").ToLowerInvariant())

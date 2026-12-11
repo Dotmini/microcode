@@ -64,7 +64,20 @@ namespace MicroCode.Core
             if (hex.Length == 6) hex = "FF" + hex;
             return Color.FromArgb(Convert.ToByte(hex.Substring(0, 2), 16), Convert.ToByte(hex.Substring(2, 2), 16), Convert.ToByte(hex.Substring(4, 2), 16), Convert.ToByte(hex.Substring(6, 2), 16));
         }
-        public static SolidColorBrush B(Color c) { var b = new SolidColorBrush(c); b.Freeze(); return b; }
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<uint, SolidColorBrush> _brushCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<uint, SolidColorBrush>();
+
+        public static SolidColorBrush B(Color c)
+        {
+            uint key = ((uint)c.A << 24) | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
+            SolidColorBrush b;
+            if (_brushCache.TryGetValue(key, out b)) return b;
+            if (_brushCache.Count > 2048) _brushCache.Clear();
+            b = new SolidColorBrush(c);
+            b.Freeze();
+            _brushCache[key] = b;
+            return b;
+        }
         public static Color WithAlpha(Color c, double a) { return Color.FromArgb((byte)Math.Round(a * 255), c.R, c.G, c.B); }
         static Color Blend(Color c, Color target, double f)
         {

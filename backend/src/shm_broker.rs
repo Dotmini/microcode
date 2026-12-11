@@ -16,7 +16,10 @@ use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::CString;
+#[cfg(unix)]
 use std::os::unix::io::RawFd;
+#[cfg(not(unix))]
+type RawFd = i32;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tracing::{error, info, warn};
@@ -39,12 +42,14 @@ pub struct ShmVariableMetadata {
     pub created_at_ms: u64,
 }
 
-/// Handle to an active mapped memory buffer
+    /// Handle to an active mapped memory buffer
 pub struct ShmSegment {
     pub metadata: ShmVariableMetadata,
     ptr: *mut u8,
     size: usize,
     fd: RawFd,
+    #[cfg(not(unix))]
+    _backing: Vec<u8>,
     ref_count: Arc<AtomicUsize>,
     is_sealed: bool,
 }
@@ -83,21 +88,24 @@ impl ShmSegment {
             return Ok(());
         }
 
-        let ret = unsafe {
-            libc::mprotect(
-                self.ptr as *mut libc::c_void,
-                self.size,
-                libc::PROT_READ,
-            )
-        };
+        #[cfg(unix)]
+        {
+            let ret = unsafe {
+                libc::mprotect(
+                    self.ptr as *mut libc::c_void,
+                    self.size,
+                    libc::PROT_READ,
+                )
+            };
 
-        if ret != 0 {
-            let err = std::io::Error::last_os_error();
-            error!(
-                "Failed to mprotect PROT_READ on SHM '{}': {}",
-                self.metadata.shm_name, err
-            );
-            return Err(AppError::InternalError(format!("mprotect failed: {}", err)));
+            if ret != 0 {
+                let err = std::io::Error::last_os_error();
+                error!(
+                    "Failed to mprotect PROT_READ on SHM '{}': {}",
+                    self.metadata.shm_name, err
+                );
+                return Err(AppError::InternalError(format!("mprotect failed: {}", err)));
+            }
         }
 
         self.is_sealed = true;
@@ -148,6 +156,7 @@ impl ShmSegment {
 impl Drop for ShmSegment {
     fn drop(&mut self) {
         let refs = self.ref_count.fetch_sub(1, Ordering::SeqCst);
+        #[cfg(unix)]
         if refs <= 1 {
             // Last reference dropped -> Unmap buffer, close FD, and unlink POSIX SHM object so kernel never leaks segments
             if !self.ptr.is_null() {
@@ -166,6 +175,8 @@ impl Drop for ShmSegment {
                 }
             }
         }
+        #[cfg(not(unix))]
+        let _ = refs;
     }
 }
 
@@ -209,62 +220,73 @@ impl ShmBroker {
         let pid = std::process::id();
         let combined_hash = hash_val ^ ((pid as u64) << 16);
         let shm_name = format!("/mc_{:010x}_e{:x}", combined_hash & 0x0000_00ff_ffff_ffff, epoch);
-        let c_shm_name = CString::new(shm_name.clone())
-            .map_err(|e| AppError::InternalError(format!("Invalid SHM name: {}", e)))?;
+        #[cfg(unix)]
+        let (ptr, fd) = {
+            let c_shm_name = CString::new(shm_name.clone())
+                .map_err(|e| AppError::InternalError(format!("Invalid SHM name: {}", e)))?;
 
-        // 1. Unlink any prior stale/sealed segment with this name to ensure clean read/write state
-        unsafe {
-            libc::shm_unlink(c_shm_name.as_ptr());
-        }
-
-        // 2. Open or create POSIX SHM object
-        let fd = unsafe {
-            libc::shm_open(
-                c_shm_name.as_ptr(),
-                libc::O_CREAT | libc::O_RDWR,
-                0o600, // Read/Write by owner only
-            )
-        };
-
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            error!("Failed to shm_open '{}': {}", shm_name, err);
-            return Err(AppError::InternalError(format!("shm_open failed: {}", err)));
-        }
-
-        // 2. Set buffer size via ftruncate
-        let trunc_res = unsafe { libc::ftruncate(fd, aligned_size as libc::off_t) };
-        if trunc_res != 0 {
-            let err = std::io::Error::last_os_error();
+            // 1. Unlink any prior stale/sealed segment with this name to ensure clean read/write state
             unsafe {
-                libc::close(fd);
                 libc::shm_unlink(c_shm_name.as_ptr());
             }
-            error!("Failed to ftruncate SHM '{}': {}", shm_name, err);
-            return Err(AppError::InternalError(format!("ftruncate failed: {}", err)));
-        }
 
-        // 3. Memory-map with MAP_SHARED
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                aligned_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
+            // 2. Open or create POSIX SHM object
+            let fd = unsafe {
+                libc::shm_open(
+                    c_shm_name.as_ptr(),
+                    libc::O_CREAT | libc::O_RDWR,
+                    0o600, // Read/Write by owner only
+                )
+            };
+
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                error!("Failed to shm_open '{}': {}", shm_name, err);
+                return Err(AppError::InternalError(format!("shm_open failed: {}", err)));
+            }
+
+            // 2. Set buffer size via ftruncate
+            let trunc_res = unsafe { libc::ftruncate(fd, aligned_size as libc::off_t) };
+            if trunc_res != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::close(fd);
+                    libc::shm_unlink(c_shm_name.as_ptr());
+                }
+                error!("Failed to ftruncate SHM '{}': {}", shm_name, err);
+                return Err(AppError::InternalError(format!("ftruncate failed: {}", err)));
+            }
+
+            // 3. Memory-map with MAP_SHARED
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    aligned_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    0,
+                )
+            };
+
+            if ptr == libc::MAP_FAILED || ptr.is_null() {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::close(fd);
+                    libc::shm_unlink(c_shm_name.as_ptr());
+                }
+                error!("Failed to mmap SHM '{}': {}", shm_name, err);
+                return Err(AppError::InternalError(format!("mmap failed: {}", err)));
+            }
+            (ptr as *mut u8, fd)
         };
 
-        if ptr == libc::MAP_FAILED || ptr.is_null() {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                libc::close(fd);
-                libc::shm_unlink(c_shm_name.as_ptr());
-            }
-            error!("Failed to mmap SHM '{}': {}", shm_name, err);
-            return Err(AppError::InternalError(format!("mmap failed: {}", err)));
-        }
+        #[cfg(not(unix))]
+        let (mut backing, ptr, fd) = {
+            let mut buf = vec![0u8; aligned_size.max(64)];
+            let p = buf.as_mut_ptr();
+            (buf, p, -1)
+        };
 
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -284,9 +306,11 @@ impl ShmBroker {
 
         let segment = ShmSegment {
             metadata,
-            ptr: ptr as *mut u8,
+            ptr,
             size: aligned_size,
             fd,
+            #[cfg(not(unix))]
+            _backing: backing,
             ref_count: Arc::new(AtomicUsize::new(1)),
             is_sealed: false,
         };
@@ -300,6 +324,7 @@ impl ShmBroker {
             })?;
             segs.insert(key, Arc::clone(&segment_arc))
         };
+        #[cfg(unix)]
         if let Some(old_arc) = replaced {
             if let Ok(old_seg) = old_arc.read() {
                 if let Ok(c_name) = CString::new(old_seg.metadata.shm_name.clone()) {
@@ -309,6 +334,8 @@ impl ShmBroker {
                 }
             }
         }
+        #[cfg(not(unix))]
+        let _ = replaced;
 
         info!(
             "🚀 Allocated SHM segment '{}' ({} bytes, epoch {})",
@@ -350,6 +377,7 @@ impl ShmBroker {
         };
 
         if let Some(seg_arc) = segment {
+            #[cfg(unix)]
             if let Ok(seg) = seg_arc.read() {
                 if let Ok(c_name) = CString::new(seg.metadata.shm_name.clone()) {
                     unsafe {
@@ -358,6 +386,8 @@ impl ShmBroker {
                     info!("🗑️ Unlinked SHM segment '{}'", seg.metadata.shm_name);
                 }
             }
+            #[cfg(not(unix))]
+            let _ = seg_arc;
             return Ok(true);
         }
 

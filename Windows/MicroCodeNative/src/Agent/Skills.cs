@@ -20,6 +20,7 @@ namespace MicroCode.Views
         public SkillTier Tier;
         /// <summary>Catalog id: slug of `name`, else the folder name; a project skill gets a `project-` prefix instead of shadowing.</summary>
         public string Id;
+        public bool AlwaysOn;
         public SkillCatalogTier CatalogTier = SkillCatalogTier.User;
         public SkillRouteRecord Record { get { return new SkillRouteRecord { Id = Id ?? Name, Name = Name, Description = Description, Enabled = Enabled, Tier = CatalogTier }; } }
         public bool Enabled { get { return Defaults.Bool("skill_enabled_" + Path.ToLowerInvariant(), true); } set { Defaults.Set("skill_enabled_" + Path.ToLowerInvariant(), value); } }
@@ -123,6 +124,7 @@ namespace MicroCode.Views
         {
             string name = System.IO.Path.GetFileName(file) == "SKILL.md" ? System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(file)) : System.IO.Path.GetFileNameWithoutExtension(file);
             string desc = "";
+            bool alwaysOn = false;
             try
             {
                 var lines = File.ReadAllLines(file);
@@ -132,12 +134,17 @@ namespace MicroCode.Views
                     {
                         if (lines[i].StartsWith("name:")) name = lines[i].Substring(5).Trim().Trim('"');
                         else if (lines[i].StartsWith("description:")) desc = lines[i].Substring(12).Trim().Trim('"');
+                        else if (lines[i].TrimStart().StartsWith("always_on:"))
+                        {
+                            string av = lines[i].Substring(lines[i].IndexOf(':') + 1).Trim().Trim('"', '\'').ToLowerInvariant();
+                            alwaysOn = av == "true" || av == "yes" || av == "1";
+                        }
                     }
                 }
                 if (desc.Length == 0) desc = lines.Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0 && !l.StartsWith("#") && l != "---") ?? "";
             }
             catch { }
-            return new Skill { Name = name, Description = desc, Path = file };
+            return new Skill { Name = name, Description = desc, Path = file, AlwaysOn = alwaysOn };
         }
 
         public static void Import(string file)
@@ -216,9 +223,12 @@ namespace MicroCode.Views
         {
             var s = AgentContext.Find(skillName);
             if (s == null) return "Error: skill '" + skillName + "' not found.";
-            string scriptsDir = Path.GetFullPath(Path.Combine(s.Dir, "scripts"));
-            string target = Path.GetFullPath(Path.Combine(scriptsDir, (scriptRel ?? "").Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar)));
-            if (!target.StartsWith(scriptsDir, StringComparison.OrdinalIgnoreCase)) return "Error: script path must stay inside skill scripts/ folder.";
+            string scriptsDir = Path.GetFullPath(Path.Combine(s.Dir, "scripts")).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string scriptsDirWithSep = scriptsDir + Path.DirectorySeparatorChar;
+            string rel = (scriptRel ?? "").Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+            string target = Path.GetFullPath(Path.Combine(scriptsDir, rel));
+            if (!target.StartsWith(scriptsDirWithSep, StringComparison.OrdinalIgnoreCase))
+                return "Error: script path must stay inside skill scripts/ folder.";
             if (!File.Exists(target)) return "Error: script not found: " + target;
             string ext = Path.GetExtension(target).ToLowerInvariant();
             string exe = target, args = "";
@@ -238,11 +248,19 @@ namespace MicroCode.Views
                     StandardOutputEncoding = Encoding.UTF8,
                     StandardErrorEncoding = Encoding.UTF8
                 };
-                var p = Process.Start(psi);
-                string stdout = p.StandardOutput.ReadToEnd();
-                string stderr = p.StandardError.ReadToEnd();
-                p.WaitForExit(30000);
-                return "Exit " + p.ExitCode + "\n" + stdout + (stderr.Length > 0 ? "\n[stderr]\n" + stderr : "");
+                using (var p = Process.Start(psi))
+                {
+                    var errTask = System.Threading.Tasks.Task.Run(() => { try { return p.StandardError.ReadToEnd(); } catch { return ""; } });
+                    string stdout = "";
+                    try { stdout = p.StandardOutput.ReadToEnd(); } catch { }
+                    if (!p.WaitForExit(30000))
+                    {
+                        try { p.Kill(); } catch { }
+                        return "Error: script timed out after 30s and was terminated.\n" + stdout;
+                    }
+                    string stderr = errTask.Wait(2000) ? errTask.Result : "";
+                    return "Exit " + p.ExitCode + "\n" + stdout + (stderr.Length > 0 ? "\n[stderr]\n" + stderr : "");
+                }
             }
             catch (Exception ex) { return "Error running script: " + ex.Message; }
         }
@@ -294,17 +312,47 @@ namespace MicroCode.Views
             return sb.ToString();
         }
 
-        /// <summary>Progressive disclosure: the stable catalog (tier, then id, ≤ 8,000 chars) plus the full body of skills the user
-        /// invoked with `/skill-id` at the start or `$skill-id` anywhere (max 3, ≤ 16,000 chars each, with their scripts).</summary>
+        static readonly HashSet<string> CoreSkillIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "microcode-harness-core",
+            "microcode-anti-slop"
+        };
+
+        /// <summary>Progressive disclosure + always-on core skills (microcode-harness-core, microcode-anti-slop) matching macOS v2.5.50.</summary>
         public static string SkillsSection(string userPrompt)
         {
             if (SkillStore.Skills.Count == 0) SkillStore.Rescan();
             var enabled = SkillStore.Skills.Where(s => s.Enabled).ToList();
             var sb = new StringBuilder();
             var invoked = SkillCatalog.ExplicitIds(userPrompt ?? "", enabled.Select(s => s.Id ?? s.Name), 3);
+            var alwaysOnIds = enabled
+                .Where(s => s.AlwaysOn || CoreSkillIds.Contains(s.Id ?? s.Name ?? ""))
+                .Select(s => s.Id ?? s.Name)
+                .Where(id => !string.IsNullOrEmpty(id))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var combinedPinned = new HashSet<string>(invoked, StringComparer.OrdinalIgnoreCase);
+            foreach (var cid in alwaysOnIds) combinedPinned.Add(cid);
+
             List<SkillRouteRecord> listed, hidden;
-            SkillCatalog.Build(enabled.Select(s => s.Record), new HashSet<string>(invoked), SkillCatalog.DefaultBudgetChars, out listed, out hidden);
+            SkillCatalog.Build(enabled.Select(s => s.Record), combinedPinned, SkillCatalog.DefaultBudgetChars, out listed, out hidden);
             sb.Append(SkillCatalog.Render(listed, hidden));
+
+            // Auto-inject always-on core skills (capped at 6000 chars each)
+            foreach (var cid in alwaysOnIds)
+            {
+                if (invoked.Contains(cid)) continue;
+                var s = enabled.FirstOrDefault(x => string.Equals(x.Id ?? x.Name, cid, StringComparison.OrdinalIgnoreCase));
+                if (s == null) continue;
+                try
+                {
+                    string body = File.ReadAllText(s.Path);
+                    if (body.Length > 6000) body = body.Substring(0, 6000) + "\n[truncated]";
+                    sb.Append("\n\n## Core Built-in Skill (always active): " + cid + "\n" + body.Trim() + "\n");
+                }
+                catch { }
+            }
+
             foreach (var id in invoked)
             {
                 var s = enabled.First(x => (x.Id ?? x.Name) == id);

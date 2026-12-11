@@ -478,10 +478,12 @@ namespace MicroCode.Views
             d["font.reset"] = () => a.SetFontSize(16);
             d["mode.welcome"] = () => { a.ShowingWelcomeHome = !a.ShowingWelcomeHome; a.Notify("mode"); };
             d["mode.code"] = () => a.SwitchToMode(EditorMode.Code);
-            d["mode.agent"] = () => a.SwitchToMode(EditorMode.AIAgent);
+            d["mode.agent"] = () => a.SwitchToAgentWorkspace("code");
+            d["mode.work"] = () => a.SwitchToAgentWorkspace("work");
             d["mode.notebook"] = () => a.SwitchToMode(EditorMode.Notebook);
             d["mode.playground"] = () => a.SwitchToMode(EditorMode.Playground);
             d["mode.science"] = () => a.SwitchToMode(EditorMode.Science);
+            d["mode.scenario"] = () => a.SwitchToMode(EditorMode.Scenario);
             d["mode.browser"] = () => a.SwitchToMode(EditorMode.Browser);
             d["mode.remote"] = () => a.SwitchToMode(EditorMode.RemoteX);
             d["mode.embedded"] = () => a.SwitchToMode(EditorMode.Embedded);
@@ -634,8 +636,8 @@ namespace MicroCode.Views
             if (!ai)
             {
                 list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Modes", () => new List<MenuItemSpec> {
-                    R("Code Editor", "mode.code"), R("AI Agent Workspace", "mode.agent"), R("Cell Mode (Notebook)", "mode.notebook"), R("Playground Mode", "mode.playground"),
-                    R("Science Mode", "mode.science"), R("IDE Web Browser", "mode.browser"), R("Remote Explorer (SSH)", "mode.remote"), R("Embed & IoT Studio", "mode.embedded"),
+                    R("Code Editor", "mode.code"), R("AI Agent Workspace", "mode.agent"), R("Work Mode (Docs & Research)", "mode.work"), R("Cell Mode (Notebook)", "mode.notebook"), R("Playground Mode", "mode.playground"),
+                    R("Science Mode", "mode.science"), R("Scenario Studio", "mode.scenario"), R("IDE Web Browser", "mode.browser"), R("Remote Explorer (SSH)", "mode.remote"), R("Embed & IoT Studio", "mode.embedded"),
                     R("API Studio", "mode.api"), R("Extension Studio", "mode.extensions"), MenuItemSpec.Sep(),
                     C("Welcome Dashboard", "mode.welcome", () => { a.ShowingWelcomeHome = true; a.Notify("mode"); }) }));
                 list.Add(Tuple.Create<string, Func<List<MenuItemSpec>>>("Code", () => new List<MenuItemSpec> {
@@ -725,6 +727,17 @@ namespace MicroCode.Views
             if (!own)
             {
                 var lead = V.H(compact ? 4 : 6, SidebarToggle());
+                if (agentSurface)
+                {
+                    bool canBack = AgentStore.CanGoBack;
+                    bool canFwd = AgentStore.CanGoForward;
+                    var backBtn = V.Button(V.Size(V.Box(Sym.Icon("arrow.left", 10.5, canBack ? t.P(0.85) : t.S(0.35)), V.P(0), Brushes.Transparent, 5), 22, 24), () => { if (AgentStore.CanGoBack) AgentStore.GoBack(); });
+                    backBtn.ToolTip = "Previous Conversation";
+                    var fwdBtn = V.Button(V.Size(V.Box(Sym.Icon("arrow.right", 10.5, canFwd ? t.P(0.85) : t.S(0.35)), V.P(0), Brushes.Transparent, 5), 22, 24), () => { if (AgentStore.CanGoForward) AgentStore.GoForward(); });
+                    fwdBtn.ToolTip = "Next Conversation";
+                    lead.Children.Add(backBtn);
+                    lead.Children.Add(fwdBtn);
+                }
                 if (agentSurface && !_app.SidebarVisible)
                 {
                     var plus = V.Button(V.Size(V.Box(Sym.Icon("plus", 11, t.P(0.85), FontWeights.SemiBold), V.P(0), t.P(0.06), 6), 26, 26), () => _app.Notify("agent:new"));
@@ -758,11 +771,14 @@ namespace MicroCode.Views
                 row.Children.Add(V.H(tight ? 4 : 5, run, build, PreviewMenu(tight), console));
             }
 
-            // Surface toggle: Agent | Code Editor | More Mode
+            // 3-Surface Switcher (macOS v2.5.50 parity): Agent | Work | Editor | More Mode
             bool moreActive = !agentSurface && _app.Mode != EditorMode.Code;
+            bool isWork = agentSurface && _app.IsWorkMode;
+            bool isAgent = agentSurface && !_app.IsWorkMode;
             var seg = V.H(2,
-                Tab("brain", ultra ? null : "Agent", agentSurface, compact, () => _app.SwitchToMode(EditorMode.AIAgent), "Agent Mode"),
-                Tab("curlybraces", ultra ? null : (compact ? "Editor" : "Code Editor"), !agentSurface && _app.Mode == EditorMode.Code, compact, () => _app.SwitchToMode(EditorMode.Code), "Code Editor Mode"),
+                Tab("brain", ultra ? null : "Agent", isAgent, compact, () => _app.SwitchToAgentWorkspace("code"), "Agent Mode — Autonomous Coding & Engineering"),
+                Tab("briefcase", ultra ? null : "Work", isWork, compact, () => _app.SwitchToAgentWorkspace("work"), "Work Mode — Official Documents, Research & Operations"),
+                Tab("curlybraces", ultra ? null : "Editor", !agentSurface && _app.Mode == EditorMode.Code, compact, () => _app.SwitchToMode(EditorMode.Code), "Code Editor Mode"),
                 MoreModeTab(moreActive, compact, ultra));
             // the MicroCode AI edition is Agent-only: no surface / mode switcher (README §0.4)
             if (!DotminiNet.StandaloneAI) row.Children.Add(V.Box(seg, V.P(2), t.P(0.04), 6));
@@ -850,6 +866,7 @@ namespace MicroCode.Views
                 MenuItemSpec.Item("Cell Mode (Notebook)", null, () => _app.SwitchToMode(EditorMode.Notebook)),
                 MenuItemSpec.Item("SSH Remote Browser", null, () => _app.SwitchToMode(EditorMode.RemoteX)),
                 MenuItemSpec.Item("Science Mode", null, () => _app.SwitchToMode(EditorMode.Science)),
+                MenuItemSpec.Item("Scenario Studio", null, () => _app.SwitchToMode(EditorMode.Scenario)),
                 MenuItemSpec.Item("IDE Web Browser", null, () => _app.SwitchToMode(EditorMode.Browser)),
                 MenuItemSpec.Item("Embed & IoT Studio", null, () => _app.SwitchToMode(EditorMode.Embedded)),
                 MenuItemSpec.Item("API Studio", null, () => _app.SwitchToMode(EditorMode.ApiClient)),
@@ -921,15 +938,16 @@ namespace MicroCode.Views
             more.Children.Add(veryCompact && !bar.SecondaryMode ? (UIElement)Sym.Icon("square.grid.2x2", 9.5, t.Secondary) : V.T(bar.SecondaryMode ? bar.SecondaryLabel : "More", 11, bar.SecondaryMode ? FontWeights.SemiBold : FontWeights.Medium, bar.SecondaryMode ? t.Primary : t.Secondary));
             more.Children.Add(Sym.Icon("chevron.down", 7, bar.SecondaryMode ? t.Primary : t.Secondary, FontWeights.Bold));
             var moreBtn = V.Button(V.Box(more, V.P(veryCompact ? 6 : 7, 4), bar.SecondaryMode ? t.P(0.10) : Brushes.Transparent, 5), null);
-            moreBtn.ToolTip = "Walkthrough, Cells, Background Agents, Logs, Cost, Audit & Consensus";
+            moreBtn.ToolTip = "Walkthrough, Cells, Logs, Cost & Advanced Tools";
             moreBtn.MenuItems = () => new List<MenuItemSpec>
             {
                 MenuItemSpec.Item("Walkthrough Summary", "doc.text.magnifyingglass", () => { _app.SwitchToMode(EditorMode.AIAgent); AgentStore.SelectWalkthrough(); }),
                 MenuItemSpec.Item("Interactive Notebook Cells", "square.grid.2x2", () => { _app.SwitchToMode(EditorMode.AIAgent); AgentStore.SelectCells(); }),
                 MenuItemSpec.Sep(),
-                MenuItemSpec.Item("Background Worktree Agents", "arrow.triangle.branch", () => { _app.SwitchToMode(EditorMode.AIAgent); AgentStore.SelectTaskTab(7); }),
                 MenuItemSpec.Item("Token & Cost Usage", "chart.bar.xaxis", () => { _app.SwitchToMode(EditorMode.AIAgent); AgentStore.SelectTaskTab(4); }),
                 MenuItemSpec.Item("Diagnostic Logs", "terminal", () => { _app.SwitchToMode(EditorMode.AIAgent); AgentStore.SelectTaskTab(3); }),
+                MenuItemSpec.Sep(),
+                MenuItemSpec.Header("Advanced & Experimental"),
                 MenuItemSpec.Item("Audit Log (Flight Recorder)", "shield.checkered", () => { _app.SwitchToMode(EditorMode.AIAgent); AgentStore.SelectTaskTab(5); }),
                 MenuItemSpec.Item("Consensus Engine", "checkmark.shield", () => { _app.SwitchToMode(EditorMode.AIAgent); AgentStore.SelectTaskTab(6); })
             };

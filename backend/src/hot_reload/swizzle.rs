@@ -18,6 +18,11 @@ extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+unsafe fn mprotect(_addr: *mut c_void, _len: usize, _prot: i32) -> i32 {
+    -1
+}
+
 const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 const PROT_EXEC: i32 = 0x4;

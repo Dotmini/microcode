@@ -17,9 +17,6 @@ reqwest = { version = "0.11", features = ["json"] }
 # Swift/FFI Bridge
 uniffi = { version = "0.28", features = ["cli"] }
 
-# Terminal PTY
-portable-pty = "0.8"
-
 # Error Handling (Zero .unwrap() Policy)
 anyhow = "1.0"
 thiserror = "1.0"
@@ -28,13 +25,13 @@ thiserror = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-# File System
+# File System & High-Speed Search
 walkdir = "2.5"
 ignore = "0.4"
+regex = "1.10"
 
 # Utilities
 uuid = { version = "1.10", features = ["v4"] }
-crossbeam-channel = "0.5"
 
 # Note: fastembed and lancedb removed for MVP due to version conflicts
 # Using simple in-memory embeddings instead

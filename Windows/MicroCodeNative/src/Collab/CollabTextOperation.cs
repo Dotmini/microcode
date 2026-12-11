@@ -94,7 +94,8 @@ namespace MicroCode.Views
 
     public class CollabTextOperation : IEquatable<CollabTextOperation>
     {
-        static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        [ThreadStatic] static JavaScriptSerializer _js;
+        static JavaScriptSerializer Js { get { return _js ?? (_js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }); } }
 
         readonly List<CollabOTComponent> _components = new List<CollabOTComponent>();
         int _baseLength;

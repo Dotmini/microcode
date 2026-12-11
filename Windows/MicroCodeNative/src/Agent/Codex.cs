@@ -308,6 +308,10 @@ namespace MicroCode.Views
                 { "instructions", sys.Length > 0 ? sys.ToString() : "You are MicroCode AI, an expert software engineering assistant." },
                 { "input", input }, { "stream", true }, { "store", false }
             };
+            string eff = DJ.Str(chat, "reasoning_effort");
+            if (string.IsNullOrEmpty(eff)) eff = AIReasoning.OpenAIReasoningEffortValue(model, AIReasoning.Current);
+            if (!string.IsNullOrEmpty(eff))
+                body["reasoning"] = new Dictionary<string, object> { { "effort", eff }, { "summary", "auto" } };
             var tools = OpenAIChat.Tools(chat);
             if (tools.Count > 0) body["tools"] = tools.Select(t => (object)new Dictionary<string, object> { { "type", "function" }, { "name", t.Name }, { "description", t.Description }, { "parameters", t.Parameters } }).ToList();
             return body;

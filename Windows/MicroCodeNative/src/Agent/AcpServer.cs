@@ -191,6 +191,7 @@ namespace MicroCode.Views
         public CancellationToken Token;
         /// <summary>Streams agent text to the client (agent_message_chunk).</summary>
         public Action<string> EmitText;
+        public Action<string> EmitThought;
         /// <summary>Reports a tool call: (toolCallId, title, kind, status in_progress|completed|failed, output or null).</summary>
         public Action<string, string, string, string, string> EmitTool;
         /// <summary>Asks the client for permission (session/request_permission); true = allowed.</summary>
@@ -507,6 +508,7 @@ namespace MicroCode.Views
             {
                 SessionId = sid, Workspace = cwd, Mode = mode, Model = model, Prompt = promptText, History = new List<ChatMessage>(history), Token = cts.Token,
                 EmitText = t => EmitMessageChunk(sid, t),
+                EmitThought = t => EmitThoughtChunk(sid, t),
                 EmitTool = (id, title, kind, status, output) => EmitToolUpdate(sid, id, title, kind, status, output),
                 RequestPermission = (title, kind, detail) => RequestClientPermission(sid, title, kind, detail, cts.Token)
             };
@@ -552,6 +554,7 @@ namespace MicroCode.Views
             var cb = new AgentCallbacks
             {
                 OnText = t => turn.EmitText(t),
+                OnThinking = th => { if (turn.EmitThought != null) turn.EmitThought(th); },
                 OnStepStart = step =>
                 {
                     string id = "tc_" + Guid.NewGuid().ToString("N").Substring(0, 10);
@@ -668,6 +671,13 @@ namespace MicroCode.Views
             lock (_gate) { StringBuilder sb; if (_turnText.TryGetValue(sid, out sb)) sb.Append(text); }
             Write(AcpJson.D("jsonrpc", "2.0", "method", "session/update", "params", AcpJson.D("sessionId", sid, "update", AcpJson.D(
                 "sessionUpdate", "agent_message_chunk", "content", AcpJson.D("type", "text", "text", text)))));
+        }
+
+        void EmitThoughtChunk(string sid, string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            Write(AcpJson.D("jsonrpc", "2.0", "method", "session/update", "params", AcpJson.D("sessionId", sid, "update", AcpJson.D(
+                "sessionUpdate", "agent_thought_chunk", "content", AcpJson.D("type", "text", "text", text)))));
         }
 
         void EmitToolUpdate(string sid, string id, string title, string kind, string status, string output)

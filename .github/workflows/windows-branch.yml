@@ -6,14 +6,77 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    env:
+      RUST_BACKTRACE: 1
+      CARGO_TERM_COLOR: always
+      MICROCODE_VERSION: 2.5.50
+      MICROCODE_BUILD: ${{ github.run_number }}
+      MICROCODE_REQUIRE_RUST_CORE: "1"
     steps:
       - uses: actions/checkout@v4
-      - name: Build
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Rust (1.99.1)
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.99.1 --profile default
+          rustup default 1.99.1
+          cargo --version
+          rustc --version
+
+      - name: Cache Rust (Windows MSVC)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            microcode_core -> target
+            backend -> target
+          shared-key: microcode-win-x64
+          cache-on-failure: "true"
+
+      - name: Build Rust microcode_core.dll (x64 release) & run Rust unit tests
+        shell: pwsh
+        run: |
+          cargo test --manifest-path microcode_core/Cargo.toml
+          cargo build --manifest-path microcode_core/Cargo.toml --release
+          New-Item -ItemType Directory -Force -Path Windows/MicroCodeNative/native | Out-Null
+          Copy-Item microcode_core/target/release/microcode_core.dll Windows/MicroCodeNative/native/microcode_core.dll -Force
+          Get-Item Windows/MicroCodeNative/native/microcode_core.dll | Format-List Name, Length
+
+      - name: Verify Rust backend compiles on Windows MSVC
+        shell: pwsh
+        run: |
+          cargo check --manifest-path backend/Cargo.toml
+
+      - name: Build .NET Framework 4.8 (zero-SDK build.cmd) & stamp BuildInfo.g.cs
         shell: cmd
         working-directory: Windows/MicroCodeNative
-        run: call build.cmd out-ci
-      - name: Tests
+        run: call build.cmd out-ci 2.5.50
+
+      - name: Run Windows Test Suites (with live Rust microcode_core.dll)
         shell: cmd
         working-directory: Windows/MicroCodeNative
         run: call tests\run-tests.cmd
+
+      - name: Publish .NET 8 LTS ReadyToRun + TieredPGO + DATAS GC (win-x64)
+        shell: pwsh
+        run: |
+          dotnet publish Windows/MicroCodeNative/MicroCode.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -o Windows/MicroCodeNative/out-net8 `
+            -p:BuildInfoFile=out-ci\obj\BuildInfo.g.cs `
+            -p:PublishReadyToRun=true
+          if (-not (Test-Path Windows/MicroCodeNative/out-net8/microcode_core.dll)) {
+            throw "microcode_core.dll missing from .NET 8 publish output"
+          }
+          if (-not (Test-Path Windows/MicroCodeNative/out-net8/BuiltinSkills)) {
+            throw "BuiltinSkills missing from .NET 8 publish output"
+          }
+
+      - name: Package & SmokeTest (.NET 8 ReadyToRun + Rust core + Inno Setup)
+        shell: pwsh
+        run: ./Windows/MicroCodeNative/installer/package.ps1 -Version 2.5.50 -BuildDir out-net8 -DistDir dist -SmokeTest

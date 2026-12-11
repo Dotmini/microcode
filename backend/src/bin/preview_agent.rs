@@ -6,6 +6,13 @@
 //! 3. Renders SwiftUI views via ImageRenderer
 //! 4. Sends results back via shared memory
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("preview-agent is only supported on macOS/Unix.");
+}
+
+#[cfg(unix)]
+mod unix_preview_agent {
 use std::ffi::{c_void, CStr, CString};
 use std::io::{Read, Write};
 use std::os::raw::c_char;
@@ -251,7 +258,7 @@ impl PreviewAgent {
     }
 }
 
-fn main() {
+pub fn main_unix() {
     println!("🔥 MicroCode Preview Agent v1.0");
     println!("   Hot Reload Engine for SwiftUI Preview");
     println!();
@@ -265,4 +272,10 @@ fn main() {
         eprintln!("❌ Agent error: {}", e);
         std::process::exit(1);
     }
+}
+}
+
+#[cfg(unix)]
+fn main() {
+    unix_preview_agent::main_unix();
 }

@@ -1297,7 +1297,7 @@ namespace MicroCode.Views
                 var g = new Grid();
                 g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
                 g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-                g.Children.Add(V.Box(V.H(8, V.T(Path.GetFileName(_artifact), 11, FontWeights.SemiBold, t.Primary), V.Sp(), StudioUi.PillButton("Revise with Science Agent", "sparkles", false, () => Send(PaperPrompt))), V.P(12, 6), null, 0));
+                g.Children.Add(V.Box(V.H(8, V.T(Path.GetFileName(_artifact), 11, FontWeights.SemiBold, t.Primary), V.Sp(), StudioUi.PillButton("Revise with Science Agent", "pencil.line", false, () => Send(PaperPrompt))), V.P(12, 6), null, 0));
                 var prev = FilePreview.ForItem(new PreviewItem { Id = "science:" + _artifact, Path = _artifact, Title = Path.GetFileName(_artifact), Kind = FileKinds.Detect(_artifact) }, _app);
                 Grid.SetRow(prev, 1); g.Children.Add(prev);
                 return g;
@@ -1461,7 +1461,7 @@ namespace MicroCode.Views
                 V.H(8, V.Flex(jBorder), V.Flex(lBorder)),
                 V.T("Protein Sequence / FASTA", 11.5, FontWeights.SemiBold, t.Secondary),
                 _afSeq,
-                V.H(8, StudioUi.PillButton("Generate AF3 JSON", "sparkles", true, gen),
+                V.H(8, StudioUi.PillButton("Generate AF3 JSON", "atom", true, gen),
                     StudioUi.PillButton("Validate JSON", "checkmark.circle", false, val),
                     StudioUi.PillButton("Open in Editor", "doc.text", false, openAf3),
                     statusLbl),
@@ -3149,7 +3149,7 @@ namespace MicroCode.Views
                 return ps.Select(p => new MenuItemSpec { Title = p, Checked = p == _selectedPort, Action = () => { _selectedPort = p; BuildHeader(); } }).ToList();
             };
             if (string.IsNullOrEmpty(_selectedPort)) { var ps = EmbeddedHardwareService.ListSerialPorts(); if (ps.Length > 0) _selectedPort = ps[0]; }
-            var aiBtn = StudioUi.PillButton("AI", "sparkles", _showAI, () => { _showAI = !_showAI; RenderAI(); BuildHeader(); });
+            var aiBtn = StudioUi.PillButton("AI", "cpu", _showAI, () => { _showAI = !_showAI; RenderAI(); BuildHeader(); });
             _header.Child = StudioUi.Header("cpu.fill", "Embed & IoT Studio", "Sketch IDE, serial telemetry, ELF / partition inspectors, flashing and crash decoding",
                 boardBtn, portBtn, aiBtn);
         }
@@ -3592,7 +3592,7 @@ namespace MicroCode.Views
             g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            g.Children.Add(V.Box(V.H(6, Sym.Icon("sparkles", 12, t.Accent), V.T("Embedded AI", 12, FontWeights.SemiBold, t.Primary), V.Sp(), _aiBusy ? V.T("Thinking…", 10.5, FontWeights.Normal, t.Secondary) : null), V.P(12, 8), null, 0));
+            g.Children.Add(V.Box(V.H(6, Sym.Icon("cpu", 12, t.Accent), V.T("Embedded AI", 12, FontWeights.SemiBold, t.Primary), V.Sp(), _aiBusy ? V.T("Thinking…", 10.5, FontWeights.Normal, t.Secondary) : null), V.P(12, 8), null, 0));
             var qb = V.Box(quick, V.P(10, 0, 10, 6), null, 0); Grid.SetRow(qb, 1); g.Children.Add(qb);
             _aiOut.Margin = V.P(10, 0, 10, 6);
             Grid.SetRow(_aiOut, 2); g.Children.Add(_aiOut);

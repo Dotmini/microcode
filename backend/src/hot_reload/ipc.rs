@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -55,12 +56,14 @@ pub enum IPCMessage {
 }
 
 /// IPC Server (runs in Preview Agent)
+#[cfg(unix)]
 pub struct IPCServer {
     socket_path: String,
     listener: Option<UnixListener>,
     shutdown_tx: Option<broadcast::Sender<()>>,
 }
 
+#[cfg(unix)]
 impl IPCServer {
     pub fn new(socket_path: &str) -> std::io::Result<Self> {
         // Remove existing socket
@@ -102,6 +105,7 @@ impl IPCServer {
     }
 }
 
+#[cfg(unix)]
 impl Drop for IPCServer {
     fn drop(&mut self) {
         // Clean up socket file
@@ -110,10 +114,12 @@ impl Drop for IPCServer {
 }
 
 /// IPC Client (runs in IDE)
+#[cfg(unix)]
 pub struct IPCClient {
     stream: UnixStream,
 }
 
+#[cfg(unix)]
 impl IPCClient {
     pub fn connect(socket_path: &str) -> std::io::Result<Self> {
         let stream = UnixStream::connect(socket_path)?;
@@ -146,10 +152,12 @@ impl IPCClient {
 }
 
 /// Bidirectional IPC connection
+#[cfg(unix)]
 pub struct IPCConnection {
     stream: UnixStream,
 }
 
+#[cfg(unix)]
 impl IPCConnection {
     pub fn new(stream: UnixStream) -> Self {
         Self { stream }
@@ -186,14 +194,14 @@ impl IPCConnection {
 }
 
 /// Shared Memory Buffer for large data transfer
-#[cfg(feature = "shm")]
+#[cfg(all(unix, feature = "shm"))]
 pub struct SharedMemoryBuffer {
     name: String,
     size: usize,
     ptr: *mut u8,
 }
 
-#[cfg(feature = "shm")]
+#[cfg(all(unix, feature = "shm"))]
 impl SharedMemoryBuffer {
     pub fn create(name: &str, size: usize) -> std::io::Result<Self> {
         use std::fs::OpenOptions;
@@ -252,7 +260,7 @@ impl SharedMemoryBuffer {
     }
 }
 
-#[cfg(feature = "shm")]
+#[cfg(all(unix, feature = "shm"))]
 impl Drop for SharedMemoryBuffer {
     fn drop(&mut self) {
         unsafe {

@@ -1064,6 +1064,18 @@ namespace MicroCode.Views
             if (srv != null) srv.NotifyChange(path, text);
         }
 
+        public void NotifySave(string path, string text)
+        {
+            var srv = ResolveForPath(path, false);
+            if (srv != null) srv.NotifySave(path, text);
+        }
+
+        public void NotifyClose(string path)
+        {
+            var srv = ResolveForPath(path, false);
+            if (srv != null) srv.NotifyClose(path);
+        }
+
         public string Hover(string path, int line, int col)
         {
             var srv = ResolveForPath(path, true);

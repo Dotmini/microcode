@@ -40,7 +40,7 @@ namespace MicroCode.Views
             // AgentConnectionType (title, subtitle, requirementBadge, installCommand, loginCommand); Windows install commands where the
             // Mac uses brew / curl | bash
             A("claude_code", "claude", "Claude Code", "Anthropic CLI agent with hybrid reasoning", "Claude Pro / API", "claude", "npm install -g @anthropic-ai/claude-code", "claude auth login", "-p {prompt} --output-format text", true, null);
-            A("agy", "agy", "Antigravity (AGY)", "Google Antigravity CLI (Live `agy models` discovery)", "Live AGY Models", "agy", "curl -fsSL https://antigravity.google/install.sh | bash", "agy auth login", "chat -p {prompt}", false, "Runs in Git Bash or WSL on Windows.");
+            A("agy", "agy", "Antigravity (AGY)", "Google Antigravity CLI (Live `agy models` discovery)", "Live AGY Models", "agy", "curl -fsSL https://antigravity.google/install.sh | bash", "agy acp --login", "chat -p {prompt}", false, "Runs in Git Bash or WSL on Windows.");
             A("codex", "codex", "OpenAI Codex", "OpenAI Codex CLI & flagship coding models", "ChatGPT Plus / API", "codex", "npm install -g @openai/codex", "codex login", "exec {prompt}", false, null);
             A("gemini_cli", "gemini", "Google Gemini CLI", "Official `@google/gemini-cli` autonomous agent", "Free Tier / Google AI", "gemini", "npm install -g @google/gemini-cli", "gemini", "-p {prompt}", false, null);
             A("opencode", "opencode", "OpenCode", "Open-source coding agent & local models", "Free & Local Models", "opencode", "npm install -g opencode-ai@latest", "opencode auth login", "run {prompt}", false, null);
@@ -49,7 +49,7 @@ namespace MicroCode.Views
             A("goose", "goose", "Block Goose (ACP)", "Block Goose native ACP v1 agent (`goose acp`)", "ACP v1 Native", "goose", "winget install --id Block.Goose --exact", "goose configure", "run --text {prompt}", false, null);
             A("cline", "cline", "Cline CLI", "Cline autonomous coding CLI (`cline`)", "Any Provider / 9Router", "cline", "npm install -g cline", "cline auth", "-p {prompt}", false, null);
             A("qwen", "qwen", "Alibaba Qwen Code", "Alibaba Qwen3-Coder terminal agent (`qwen`)", "Qwen OAuth / Free Quota", "qwen", "npm install -g @qwen-code/qwen-code", "qwen", "-p {prompt}", false, null);
-            A("aider", "aider", "Aider Architect", "Aider AI pair programming architect (`aider`)", "Git-Native Architect", "aider", "pipx install aider-chat", "aider --version", "--message {prompt} --yes --no-auto-commits", false, null);
+            A("aider", "aider", "Aider Architect", "Aider AI pair programming architect (`aider`)", "Git-Native Architect", "aider", "pipx install aider-chat", "aider --help", "--message {prompt} --yes --no-auto-commits", false, null);
         }
 
         public static AgentConnectionType Find(string id) { return All.FirstOrDefault(a => a.Id == id || a.AcpId == id); }
@@ -160,7 +160,7 @@ namespace MicroCode.Views
             var a = _wizard;
             var info = Info(a);
             bool installed = info != null && info.Available;
-            SetHeader("sparkles", "Connect " + a.Title, a.Subtitle);
+            SetHeader("link.badge.plus", "Connect " + a.Title, a.Subtitle);
             Func<string, UIElement> step = s => V.T(s, 10.5, FontWeights.Bold, t.Secondary);
             Func<string, UIElement> mono = s => V.Self(V.Box(V.H(6, V.Mono("$", 11, FontWeights.Bold, t.Secondary), V.Shrink(V.Mono(s, 11, FontWeights.Normal, t.Primary))), V.P(10, 7), t.P(0.05), 6, t.P(0.1), 1), Cross.Stretch);
             var col = V.VLead(12);
@@ -309,7 +309,7 @@ namespace MicroCode.Views
             var col = V.VLead(10);
             col.Align = Cross.Stretch;
             col.Children.Add(V.Self(V.H(8, V.Flex(SectionTitle("Autonomous & External Coding Agents", "Configure binary paths and launch flags, or launch the 1-Click Wizard to install and sign in.")),
-                Pill("1-Click Install & Login Wizard…", "sparkles", t.Accent, Brushes.White, () => { AgentConnectionsWindow.Show(_app); })), Cross.Stretch));
+                Pill("1-Click Install & Login Wizard…", "link.badge.plus", t.Accent, Brushes.White, () => { AgentConnectionsWindow.Show(_app); })), Cross.Stretch));
             string active = AgentConnectionCatalog.ActiveAgent;
             col.Children.Add(V.Self(Card(V.H(10, Sym.Icon("cpu", 14, t.Accent), V.VLead(2, V.H(6, V.T("MicroCode Native", 12.5, FontWeights.SemiBold, t.Primary), active.Length == 0 ? V.Box(V.T("ACTIVE", 8.5, FontWeights.Bold, t.SysGreen), V.P(5, 1), t.Op(t.SysGreen, 0.12), 4) : null),
                 V.T("Internal MicroCore Engine", 10.5, FontWeights.Normal, t.Secondary)), V.Sp(),

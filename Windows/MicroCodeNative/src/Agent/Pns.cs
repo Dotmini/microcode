@@ -183,7 +183,8 @@ namespace MicroCode.Views
 
     public static class PnsJson
     {
-        static readonly JavaScriptSerializer S = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 256 };
+        [ThreadStatic] static JavaScriptSerializer _s;
+        static JavaScriptSerializer S { get { return _s ?? (_s = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 256 }); } }
         public static string Write(object o) { return S.Serialize(o); }
         /// <summary>null for empty or malformed JSON.</summary>
         public static T Read<T>(string json) where T : class
@@ -563,6 +564,11 @@ namespace MicroCode.Views
             if (incoming == current) return current;
             if (baseText == current) return incoming;
             if (baseText == incoming) return current;
+            // Fast in-process Rust 3-way merge (0ms, zero temp files, zero git.exe spawn)
+            string nativeMerged;
+            bool hasConflicts;
+            if (NativeCoreBridge.TryMerge3(baseText, current, incoming, true, out nativeMerged, out hasConflicts) && !hasConflicts && nativeMerged != null)
+                return nativeMerged;
             string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "pns-merge-" + Guid.NewGuid().ToString("N").Substring(0, 10));
             Directory.CreateDirectory(dir);
             try
@@ -709,7 +715,12 @@ namespace MicroCode.Views
         {
             get
             {
-                if (_shared == null) { _shared = new PnsOrchestrator(System.IO.Path.Combine(TaskFiles.Home, "pns")); _shared.StartHeartbeat(); }
+                if (_shared == null)
+                {
+                    _shared = new PnsOrchestrator(System.IO.Path.Combine(TaskFiles.Home, "pns"));
+                    // Match macOS v2.5.48 (-79.9% idle RAM): never run the 6s autonomic heartbeat in idle GUI mode
+                    if (IsDaemonProcess) _shared.StartHeartbeat();
+                }
                 return _shared;
             }
         }

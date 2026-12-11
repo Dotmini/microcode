@@ -316,19 +316,40 @@ namespace MicroCode.Views
                 "clientCapabilities", AcpJson.D("fs", AcpJson.D("readTextFile", true, "writeTextFile", true), "terminal", true)));
         }
 
+        /// <summary>ACPMCPBridgeBuilder: exposes MicroCode's local MCP server to external ACP agents when active.</summary>
+        public static object[] LocalMcpServersBridge()
+        {
+            try
+            {
+                if (LocalBridge.Running && !string.IsNullOrEmpty(LocalBridge.BridgeToken))
+                {
+                    return new object[]
+                    {
+                        AcpJson.D(
+                            "name", "microcode",
+                            "type", "http",
+                            "url", "http://127.0.0.1:18888/v1/mcp",
+                            "headers", new object[] { AcpJson.D("name", "Authorization", "value", "Bearer " + LocalBridge.BridgeToken) })
+                    };
+                }
+            }
+            catch { }
+            return new object[0];
+        }
+
         public static Dictionary<string, object> SessionNew(int id, string cwd)
         {
-            return AcpJson.D("jsonrpc", "2.0", "id", id, "method", "session/new", "params", AcpJson.D("cwd", cwd, "mcpServers", new object[0]));
+            return AcpJson.D("jsonrpc", "2.0", "id", id, "method", "session/new", "params", AcpJson.D("cwd", cwd, "mcpServers", LocalMcpServersBridge()));
         }
 
         public static Dictionary<string, object> SessionResume(int id, string sessionId, string cwd)
         {
-            return AcpJson.D("jsonrpc", "2.0", "id", id, "method", "session/resume", "params", AcpJson.D("sessionId", sessionId, "cwd", cwd, "mcpServers", new object[0]));
+            return AcpJson.D("jsonrpc", "2.0", "id", id, "method", "session/resume", "params", AcpJson.D("sessionId", sessionId, "cwd", cwd, "mcpServers", LocalMcpServersBridge()));
         }
 
         public static Dictionary<string, object> SessionLoad(int id, string sessionId, string cwd)
         {
-            return AcpJson.D("jsonrpc", "2.0", "id", id, "method", "session/load", "params", AcpJson.D("sessionId", sessionId, "cwd", cwd, "mcpServers", new object[0]));
+            return AcpJson.D("jsonrpc", "2.0", "id", id, "method", "session/load", "params", AcpJson.D("sessionId", sessionId, "cwd", cwd, "mcpServers", LocalMcpServersBridge()));
         }
 
         public static Dictionary<string, object> SessionPrompt(int id, string sessionId, string text)

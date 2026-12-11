@@ -58,6 +58,8 @@ namespace MicroCode.Views
         readonly ItemsControl _ic = new ItemsControl();
         readonly ObservableCollection<TranscriptItem> _items = new ObservableCollection<TranscriptItem>();
         readonly Dictionary<string, UIElement> _cache = new Dictionary<string, UIElement>();
+        readonly LinkedList<string> _lru = new LinkedList<string>();
+        const int MaxCachedRows = 48;
         readonly DispatcherTimer _trailing;
         readonly Btn _latest;
         ScrollViewer _sv;
@@ -67,7 +69,7 @@ namespace MicroCode.Views
         {
             var t = Theme.Current;
             VirtualizingPanel.SetIsVirtualizing(_ic, true);
-            VirtualizingPanel.SetVirtualizationMode(_ic, VirtualizationMode.Standard);
+            VirtualizingPanel.SetVirtualizationMode(_ic, VirtualizationMode.Recycling);
             VirtualizingPanel.SetScrollUnit(_ic, ScrollUnit.Pixel);
             VirtualizingPanel.SetCacheLengthUnit(_ic, VirtualizationCacheLengthUnit.Page);
             VirtualizingPanel.SetCacheLength(_ic, new VirtualizationCacheLength(1, 1));
@@ -118,7 +120,17 @@ namespace MicroCode.Views
             if (_cache.TryGetValue(item.CacheKey, out el)) return el;
             try { el = item.Build != null ? item.Build() : null; }
             catch (Exception ex) { el = V.T("Could not render this message: " + ex.Message, 11, FontWeights.Normal, Theme.Current.SysRed); }
-            if (el != null) _cache[item.CacheKey] = el;
+            if (el != null)
+            {
+                _cache[item.CacheKey] = el;
+                _lru.AddLast(item.CacheKey);
+                while (_cache.Count > MaxCachedRows && _lru.First != null)
+                {
+                    string oldest = _lru.First.Value;
+                    _lru.RemoveFirst();
+                    if (oldest != item.CacheKey) _cache.Remove(oldest);
+                }
+            }
             return el;
         }
 
@@ -153,6 +165,7 @@ namespace MicroCode.Views
         {
             _items.Clear();
             _cache.Clear();
+            _lru.Clear();
             Tracker.Reset();
             UpdateLatest();
         }

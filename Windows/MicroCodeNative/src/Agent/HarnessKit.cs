@@ -512,6 +512,27 @@ namespace MicroCode.Views
             if (DestructiveReason(c) != null) return true;
             return Regex.IsMatch(c, @"rm\s+-rf|rmdir\s+/s|rd\s+/s|del\s+/s|del\s+/q|format\s+[a-z]:|\bdrop\s+(table|database)|git\s+push\s+.*--force|reg\s+delete|shutdown|remove-item.*-recurse");
         }
+
+        /// <summary>Extracts a safe reusable shell command prefix (e.g. "git status", "npm test", "cargo check", "dotnet build").</summary>
+        public static string CommandPrefix(string command)
+        {
+            string c = (command ?? "").Trim();
+            if (c.Length == 0) return "";
+            // Strip leading cd ... && prefix
+            int amp = c.IndexOf("&&", StringComparison.Ordinal);
+            if (amp > 0 && c.Substring(0, amp).Trim().StartsWith("cd ", StringComparison.OrdinalIgnoreCase))
+                c = c.Substring(amp + 2).Trim();
+            var tokens = Regex.Split(c, @"\s+");
+            if (tokens.Length == 0) return "";
+            string first = tokens[0].ToLowerInvariant();
+            if (tokens.Length >= 2 && (first == "git" || first == "npm" || first == "pnpm" || first == "yarn" || first == "cargo" || first == "dotnet" || first == "python" || first == "python3" || first == "pytest" || first == "go" || first == "flutter" || first == "dart" || first == "docker" || first == "kubectl" || first == "npx"))
+            {
+                string second = tokens[1];
+                if (!second.StartsWith("-") && !second.Contains("/") && !second.Contains("\\"))
+                    return first + " " + second.ToLowerInvariant();
+            }
+            return first;
+        }
     }
 
     // ── approval identity (ToolApprovalManager.approvalIdentity) ───────────────

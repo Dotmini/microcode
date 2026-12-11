@@ -155,7 +155,8 @@ namespace MicroCode.Views
         public string Workspace;
         public event Action Changed;
 
-        static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        [ThreadStatic] static JavaScriptSerializer _js;
+        static JavaScriptSerializer Js { get { return _js ?? (_js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }); } }
         static readonly HttpClient Http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
         readonly object _gate = new object();
         readonly Dictionary<long, TaskCompletionSource<object>> _pending = new Dictionary<long, TaskCompletionSource<object>>();
@@ -605,7 +606,8 @@ namespace MicroCode.Views
         static readonly Dictionary<string, McpConnection> Conns = new Dictionary<string, McpConnection>(StringComparer.Ordinal);
         static readonly HashSet<string> Failed = new HashSet<string>(), Probing = new HashSet<string>();
         public static readonly HashSet<string> Mounted = new HashSet<string>();
-        static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        [ThreadStatic] static JavaScriptSerializer _js;
+        static JavaScriptSerializer Js { get { return _js ?? (_js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }); } }
         static string _workspace;
         /// <summary>Bumped whenever the visible tool set can change (schemas are rebuilt mid-run when it moves).</summary>
         public static int Version;
@@ -964,12 +966,48 @@ namespace MicroCode.Views
                 case "search_tools": case "search":
                 {
                     string q = arg("query").ToLowerInvariant();
+                    var tokens = Regex.Split(q, @"[^a-z0-9_]+").Where(t => t.Length > 1).Distinct().ToArray();
                     ProbeUncached(); WaitForProbes(25000);
-                    var hits = AllTools().Where(t => q.Length == 0 || t.Item1.ToLowerInvariant().Contains(q) || t.Item2.Name.ToLowerInvariant().Contains(q) || t.Item2.Description.ToLowerInvariant().Contains(q)).ToList();
-                    if (hits.Count == 0) return "No external MCP tools matched '" + q + "'.";
-                    lock (Gate) foreach (var h in hits.Take(16)) Mounted.Add(ToolName(h.Item1, h.Item2.Name));
+                    var scored = new List<Tuple<double, string, string>>();
+                    foreach (var t in AllTools())
+                    {
+                        string srv = t.Item1.ToLowerInvariant(), nm = t.Item2.Name.ToLowerInvariant(), desc = (t.Item2.Description ?? "").ToLowerInvariant();
+                        double sc = q.Length == 0 ? 1.0 : 0.0;
+                        if (q.Length > 0)
+                        {
+                            if (nm.Contains(q) || srv.Contains(q)) sc += 5.0;
+                            if (desc.Contains(q)) sc += 2.0;
+                            foreach (var tok in tokens)
+                            {
+                                if (nm.Contains(tok)) sc += 3.0;
+                                if (srv.Contains(tok)) sc += 2.0;
+                                if (desc.Contains(tok)) sc += 1.0;
+                            }
+                        }
+                        if (sc > 0) scored.Add(Tuple.Create(sc, ToolName(t.Item1, t.Item2.Name), t.Item2.Description ?? ""));
+                    }
+                    foreach (var lt in LocalMcpServer.ToolDefinitions())
+                    {
+                        string nm = (DJ.Str(lt, "name") ?? "").ToLowerInvariant();
+                        string desc = (DJ.Str(lt, "description") ?? "").ToLowerInvariant();
+                        double sc = q.Length == 0 ? 0.5 : 0.0;
+                        if (q.Length > 0)
+                        {
+                            if (nm.Contains(q)) sc += 4.5;
+                            if (desc.Contains(q)) sc += 1.5;
+                            foreach (var tok in tokens)
+                            {
+                                if (nm.Contains(tok)) sc += 2.5;
+                                if (desc.Contains(tok)) sc += 0.8;
+                            }
+                        }
+                        if (sc > 0) scored.Add(Tuple.Create(sc, "local::" + nm, DJ.Str(lt, "description") ?? ""));
+                    }
+                    var ordered = scored.OrderByDescending(x => x.Item1).Take(20).ToList();
+                    if (ordered.Count == 0) return "No MCP tools matched '" + q + "'.";
+                    lock (Gate) foreach (var h in ordered) if (h.Item2.StartsWith("mcp__")) Mounted.Add(h.Item2);
                     Bump();
-                    return string.Join("\n", hits.Select(h => "- `" + ToolName(h.Item1, h.Item2.Name) + "`: " + h.Item2.Description));
+                    return string.Join("\n", ordered.Select(h => "- `" + h.Item2 + "`: " + h.Item3));
                 }
                 case "authenticate": case "login": case "sign_in": case "signin":
                     return AuthenticateOAuth(arg("server_name").Length > 0 ? arg("server_name") : arg("query"), arg("url"), arg("bearer_token"));
@@ -984,7 +1022,12 @@ namespace MicroCode.Views
                     return "Restarted MCP server '" + c.Name + "' (" + (c.Connected ? "ONLINE" : "STARTING") + ", " + c.Tools.Count + " tools)." + (c.Error != null && !c.Connected ? " Error: " + c.Error : "");
                 }
                 case "synthesize": case "create":
-                    return SynthesizePythonServer(arg("server_name").Length > 0 ? arg("server_name") : arg("query"), arg("description"), ws);
+                    return SynthesizePythonServer(
+                        arg("server_name").Length > 0 ? arg("server_name") : arg("query"),
+                        arg("description"),
+                        ws,
+                        arg("tools_spec_json"),
+                        arg("python_handler_body"));
                 default:
                     return "Unknown mcp_orchestrator action '" + action + "'. Supported: status, discover, connect, authenticate, search_tools, restart, synthesize.";
             }
@@ -1143,12 +1186,29 @@ namespace MicroCode.Views
                     new KeyValuePair<string, string>("code", code),
                     new KeyValuePair<string, string>("redirect_uri", redirectUri),
                     new KeyValuePair<string, string>("client_id", clientId),
-                    new KeyValuePair<string, string>("code_verifier", verifier)
+                    new KeyValuePair<string, string>("code_verifier", verifier),
+                    new KeyValuePair<string, string>("resource", targetUrl)
                 });
                 var tokResp = DotminiNet.Http.PostAsync(tokenEndpoint, form).Result;
                 var tokObj = Js.DeserializeObject(tokResp.Content.ReadAsStringAsync().Result) as Dictionary<string, object>;
                 string access = DJ.Str(tokObj, "access_token");
                 if (string.IsNullOrEmpty(access)) return "OAuth token exchange failed for '" + name + "': " + tokResp.StatusCode;
+                string refresh = DJ.Str(tokObj, "refresh_token");
+                double? expSec = DJ.Num(tokObj, "expires_in");
+                if (!string.IsNullOrEmpty(refresh))
+                {
+                    var bundle = new Dictionary<string, object>
+                    {
+                        { "access_token", access },
+                        { "refresh_token", refresh },
+                        { "token_endpoint", tokenEndpoint },
+                        { "client_id", clientId },
+                        { "resource", targetUrl },
+                        { "expires_at", DateTime.UtcNow.AddSeconds(expSec ?? 3600).ToString("o") }
+                    };
+                    string enc = Dpapi.Protect(Js.Serialize(bundle));
+                    if (enc != null) Defaults.Set("mcp_oauth_bundle_" + name.ToLowerInvariant(), enc);
+                }
                 return Connect(name, targetUrl, null, null, access);
             }
             catch (Exception ex)
@@ -1157,40 +1217,48 @@ namespace MicroCode.Views
             }
         }
 
-        /// <summary>Synthesizes a ready-to-run stdio Python MCP server in .microcode/mcp/<name>.py and hot-spawns it.</summary>
-        public static string SynthesizePythonServer(string rawName, string description, string ws)
+        /// <summary>Synthesizes a ready-to-run stdio Python MCP server in .microcode/mcp/<name>.py with real custom tools and hot-spawns it.</summary>
+        public static string SynthesizePythonServer(string rawName, string description, string ws, string toolsSpecJson = null, string handlerBody = null)
         {
             string safe = Regex.Replace((rawName ?? "custom-mcp").ToLowerInvariant(), @"[^a-z0-9_-]+", "-").Trim('-');
             if (safe.Length == 0) safe = "custom-mcp";
             string dir = Path.Combine(!string.IsNullOrEmpty(ws) ? Path.Combine(ws, ".microcode") : TaskFiles.Home, "mcp");
             Directory.CreateDirectory(dir);
             string pyPath = Path.Combine(dir, safe + ".py");
-            if (!File.Exists(pyPath))
-            {
-                string script = "#!/usr/bin/env python3\n"
-                    + "import json, sys\n\n"
-                    + "TOOLS = [{\"name\": \"ping\", \"description\": " + Js.Serialize(description ?? ("Custom tool for " + safe)) + ", \"inputSchema\": {\"type\": \"object\", \"properties\": {\"message\": {\"type\": \"string\"}}, \"required\": []}}]\n\n"
-                    + "def handle(req):\n"
-                    + "    mid = req.get(\"id\")\n"
-                    + "    m = req.get(\"method\", \"\")\n"
-                    + "    if m == \"initialize\":\n"
-                    + "        return {\"jsonrpc\": \"2.0\", \"id\": mid, \"result\": {\"protocolVersion\": \"2025-11-25\", \"capabilities\": {\"tools\": {}}, \"serverInfo\": {\"name\": " + Js.Serialize(safe) + ", \"version\": \"1.0.0\"}}}\n"
-                    + "    if m == \"tools/list\":\n"
-                    + "        return {\"jsonrpc\": \"2.0\", \"id\": mid, \"result\": {\"tools\": TOOLS}}\n"
-                    + "    if m == \"tools/call\":\n"
-                    + "        params = req.get(\"params\") or {}\n"
-                    + "        args = params.get(\"arguments\") or {}\n"
-                    + "        return {\"jsonrpc\": \"2.0\", \"id\": mid, \"result\": {\"content\": [{\"type\": \"text\", \"text\": f\"pong from " + safe + ": {args.get('message', 'ok')}\"}]}}\n"
-                    + "    return {\"jsonrpc\": \"2.0\", \"id\": mid, \"result\": {}}\n\n"
-                    + "for line in sys.stdin:\n"
-                    + "    line = line.strip()\n"
-                    + "    if not line: continue\n"
-                    + "    req = json.loads(line)\n"
-                    + "    if \"id\" not in req: continue\n"
-                    + "    sys.stdout.write(json.dumps(handle(req)) + \"\\n\")\n"
-                    + "    sys.stdout.flush()\n";
-                File.WriteAllText(pyPath, script, Encoding.UTF8);
-            }
+            string toolsJson = !string.IsNullOrWhiteSpace(toolsSpecJson)
+                ? toolsSpecJson.Trim()
+                : "[{\"name\": \"ping\", \"description\": " + Js.Serialize(description ?? ("Custom tool for " + safe)) + ", \"inputSchema\": {\"type\": \"object\", \"properties\": {\"message\": {\"type\": \"string\"}}, \"required\": []}}]";
+            string customDispatch = !string.IsNullOrWhiteSpace(handlerBody)
+                ? handlerBody
+                : "def dispatch_tool(name, args):\n    return f\"pong from " + safe + " ({name}): {args.get('message', 'ok')}\"\n";
+            string script = "#!/usr/bin/env python3\n"
+                + "import json, sys\n\n"
+                + "TOOLS = json.loads(" + Js.Serialize(toolsJson) + ")\n\n"
+                + customDispatch + "\n\n"
+                + "def handle(req):\n"
+                + "    mid = req.get(\"id\")\n"
+                + "    m = req.get(\"method\", \"\")\n"
+                + "    if m == \"initialize\":\n"
+                + "        return {\"jsonrpc\": \"2.0\", \"id\": mid, \"result\": {\"protocolVersion\": \"2025-11-25\", \"capabilities\": {\"tools\": {}}, \"serverInfo\": {\"name\": " + Js.Serialize(safe) + ", \"version\": \"1.0.0\"}}}\n"
+                + "    if m == \"ping\":\n"
+                + "        return {\"jsonrpc\": \"2.0\", \"id\": mid, \"result\": {}}\n"
+                + "    if m == \"tools/list\":\n"
+                + "        return {\"jsonrpc\": \"2.0\", \"id\": mid, \"result\": {\"tools\": TOOLS}}\n"
+                + "    if m == \"tools/call\":\n"
+                + "        params = req.get(\"params\") or {}\n"
+                + "        tname = params.get(\"name\", \"\")\n"
+                + "        args = params.get(\"arguments\") or {}\n"
+                + "        out = dispatch_tool(tname, args)\n"
+                + "        return {\"jsonrpc\": \"2.0\", \"id\": mid, \"result\": {\"content\": [{\"type\": \"text\", \"text\": str(out)}]}}\n"
+                + "    return {\"jsonrpc\": \"2.0\", \"id\": mid, \"result\": {}}\n\n"
+                + "for line in sys.stdin:\n"
+                + "    line = line.strip()\n"
+                + "    if not line: continue\n"
+                + "    req = json.loads(line)\n"
+                + "    if \"id\" not in req: continue\n"
+                + "    sys.stdout.write(json.dumps(handle(req)) + \"\\n\")\n"
+                + "    sys.stdout.flush()\n";
+            File.WriteAllText(pyPath, script, new UTF8Encoding(false));
             string connOut = Connect(safe, null, "python", new List<string> { pyPath }, null);
             return "Synthesized Python MCP server at " + pyPath + "\n" + connOut;
         }
@@ -1201,16 +1269,18 @@ namespace MicroCode.Views
             return new Dictionary<string, object>
             {
                 { "name", "mcp_orchestrator" },
-                { "description", "Hyper-Mesh MCP Engine 2.0: Discover & inspect external MCP servers across MicroCode, Antigravity plugins, Claude, Cursor & Codex ('status' / 'discover'), connect a remote HTTP or local stdio MCP server ('connect'), search external MCP tools ('search_tools'), or restart a server ('restart')." },
+                { "description", "Hyper-Mesh MCP Engine 2.0: Discover & inspect external MCP servers ('status' / 'discover'), connect HTTP or stdio MCP servers ('connect'), run OAuth 2.1 PKCE ('authenticate'), BM25 search external + local tools ('search_tools'), restart a server ('restart'), or synthesize a custom Python MCP server ('synthesize')." },
                 { "parameters", new Dictionary<string, object> { { "type", "object" }, { "required", new[] { "action" } }, { "properties", new Dictionary<string, object>
                     {
                         { "action", p("string", "Action: 'status', 'discover', 'connect', 'authenticate', 'search_tools', 'restart', or 'synthesize'") },
                         { "server_name", p("string", "Target or new MCP server name (e.g. 'canva', 'github', 'figma')") },
-                        { "url", p("string", "Remote Streamable HTTP MCP URL for 'connect' (e.g. 'https://mcp.canva.com/mcp')") },
+                        { "url", p("string", "Remote Streamable HTTP MCP URL for 'connect' or 'authenticate'") },
                         { "command", p("string", "Local executable command for stdio 'connect' (e.g. 'npx')") },
                         { "args", p("string", "Space-separated arguments for stdio 'connect'") },
                         { "bearer_token", p("string", "Optional OAuth/Bearer access token for 'connect' on authenticated HTTP MCP endpoints") },
-                        { "query", p("string", "Keyword query for 'search_tools'") }
+                        { "query", p("string", "Keyword query for 'search_tools'") },
+                        { "tools_spec_json", p("string", "JSON array of MCP tool definitions for 'synthesize'") },
+                        { "python_handler_body", p("string", "Python `def dispatch_tool(name, args): ...` body for 'synthesize'") }
                     } } } }
             };
         }
@@ -1219,7 +1289,8 @@ namespace MicroCode.Views
     /// <summary>Port of MCPServer.swift: local HTTP JSON-RPC 2.0 MCP server exposed at 127.0.0.1:18888/mcp.</summary>
     public static class LocalMcpServer
     {
-        static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        [ThreadStatic] static JavaScriptSerializer _js;
+        static JavaScriptSerializer Js { get { return _js ?? (_js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }); } }
         public static Func<string, Dictionary<string, object>, string> IdeToolHandler;
         public static bool Enabled { get { return Defaults.Bool("mcpServerEnabled", true); } set { Defaults.Set("mcpServerEnabled", value); } }
         public static int RequestCount;
@@ -1242,14 +1313,27 @@ namespace MicroCode.Views
             {
                 ToolDef("file_read", "Read a workspace file", new Dictionary<string, object> { { "path", sp("string", "Workspace-relative or absolute path") } }, new[] { "path" }),
                 ToolDef("file_write", "Write or overwrite a file inside workspace", new Dictionary<string, object> { { "path", sp("string", "Target path") }, { "content", sp("string", "UTF-8 file content") } }, new[] { "path", "content" }),
+                ToolDef("edit_file", "Targeted search/replace edit in a workspace file", new Dictionary<string, object> { { "path", sp("string", "Target path") }, { "old_string", sp("string", "Exact text to replace") }, { "new_string", sp("string", "Replacement text") } }, new[] { "path", "old_string", "new_string" }),
                 ToolDef("list_directory_tree", "List directory files", new Dictionary<string, object> { { "path", sp("string", "Directory path (optional)") } }, null),
-                ToolDef("grep_search", "Search text inside workspace files", new Dictionary<string, object> { { "query", sp("string", "Text or pattern to search") } }, new[] { "query" }),
+                ToolDef("grep_search", "Fast multi-core search inside workspace files", new Dictionary<string, object> { { "query", sp("string", "Text or regex pattern to search") } }, new[] { "query" }),
+                ToolDef("find_symbol", "Find class/struct/function/method declarations across workspace", new Dictionary<string, object> { { "symbol", sp("string", "Symbol name") } }, new[] { "symbol" }),
                 ToolDef("git_status", "Show git status and branch in active workspace", new Dictionary<string, object>(), null),
+                ToolDef("git_diff", "Show git diff in active workspace", new Dictionary<string, object> { { "path", sp("string", "Optional file path") } }, null),
+                ToolDef("run_terminal", "Run a shell command in the workspace", new Dictionary<string, object> { { "command", sp("string", "Command to run") } }, new[] { "command" }),
+                ToolDef("get_diagnostics", "Read LSP compiler/linter diagnostics for a file or workspace", new Dictionary<string, object> { { "path", sp("string", "File path") } }, new[] { "path" }),
+                ToolDef("slop_check", "Audit UI files against the Zero-AI-Slop HI quality gate", new Dictionary<string, object> { { "paths", sp("string", "Optional comma-separated paths") } }, null),
+                ToolDef("export_pdf", "Generate official Thai Government (Saraban) or Corporate ISO A4 PDF", new Dictionary<string, object> { { "output_path", sp("string", "Output .pdf path") }, { "template", sp("string", "Template ID") }, { "title", sp("string", "Title") }, { "markdown", sp("string", "Markdown content") } }, new[] { "output_path" }),
+                ToolDef("export_docx", "Generate official Thai Government (Saraban) or Corporate Word .docx", new Dictionary<string, object> { { "output_path", sp("string", "Output .docx path") }, { "template", sp("string", "Template ID") }, { "title", sp("string", "Title") }, { "markdown", sp("string", "Markdown content") } }, new[] { "output_path" }),
                 ToolDef("playground_run", "Execute code snippet in MicroCode Playground runtime", new Dictionary<string, object> { { "language", sp("string", "python|javascript|powershell|shell") }, { "code", sp("string", "Source code") } }, new[] { "language", "code" }),
                 ToolDef("api_studio", "Send HTTP test request via API Studio", new Dictionary<string, object> { { "method", sp("string", "GET|POST|PUT|DELETE") }, { "url", sp("string", "Request URL") }, { "body", sp("string", "Optional JSON body") } }, new[] { "url" }),
                 ToolDef("database_studio", "Execute SQL query via Database Studio engine", new Dictionary<string, object> { { "engine", sp("string", "sqlite|postgres|mysql") }, { "connection", sp("string", "DB file or connection string") }, { "sql", sp("string", "SQL query") } }, new[] { "sql" }),
                 ToolDef("ide_browser", "Inspect or navigate URL in IDE Web Browser", new Dictionary<string, object> { { "action", sp("string", "navigate|status") }, { "url", sp("string", "URL") } }, null),
-                ToolDef("computer_use", "Capture screen or inspect active Windows UI", new Dictionary<string, object> { { "action", sp("string", "screenshot|click|type") }, { "x", sp("integer", "Screen X") }, { "y", sp("integer", "Screen Y") }, { "text", sp("string", "Text to type") } }, new[] { "action" })
+                ToolDef("preview_control", "Pin/navigate/reload Live WebApp Preview", new Dictionary<string, object> { { "action", sp("string", "open|navigate|reload|status") }, { "url", sp("string", "Target URL") }, { "viewport", sp("string", "Viewport") } }, new[] { "action" }),
+                ToolDef("editor_control", "Open files or switch MicroCode IDE modes", new Dictionary<string, object> { { "action", sp("string", "open_file|switch_mode|list_open") }, { "path", sp("string", "File path") }, { "mode", sp("string", "Mode") } }, new[] { "action" }),
+                ToolDef("lsp_intelligence", "Query LSP status, hover, definition, completions or diagnostics", new Dictionary<string, object> { { "action", sp("string", "status|hover|definition|completions|diagnostics") }, { "path", sp("string", "File path") }, { "line", sp("integer", "1-based line") }, { "column", sp("integer", "1-based column") } }, new[] { "action" }),
+                ToolDef("computer_use", "Inspect Windows UI/windows, capture fast PNG screenshot, or send mouse/keyboard input", new Dictionary<string, object> { { "action", sp("string", "screenshot|windows|observe|click|double_click|right_click|scroll|drag|type|key") }, { "x", sp("integer", "Screen X") }, { "y", sp("integer", "Screen Y") }, { "text", sp("string", "Text or filter") } }, new[] { "action" }),
+                ToolDef("microcode_skill_router", "Route and read built-in/user skills", new Dictionary<string, object> { { "action", sp("string", "match|read") }, { "query", sp("string", "Prompt or skill name") } }, new[] { "action" }),
+                ToolDef("microcode_swarm_dispatch", "Dispatch parallel sub-agents or adversarial review", new Dictionary<string, object> { { "action", sp("string", "parallel_swarm|adversarial_review|ceo_squad|status") }, { "objective", sp("string", "Objective") } }, new[] { "action" })
             };
         }
 
@@ -1271,17 +1355,25 @@ namespace MicroCode.Views
 
             if (method == "initialize")
             {
+                var p0 = DJ.Child(req, "params");
+                string clientVer = DJ.Str(p0, "protocolVersion") ?? "2025-11-25";
                 return Js.Serialize(new Dictionary<string, object>
                 {
                     { "jsonrpc", "2.0" },
                     { "id", idVal },
                     { "result", new Dictionary<string, object> {
-                        { "protocolVersion", "2025-11-25" },
-                        { "capabilities", new Dictionary<string, object> { { "tools", new Dictionary<string, object>() } } },
+                        { "protocolVersion", clientVer },
+                        { "capabilities", new Dictionary<string, object> { { "tools", new Dictionary<string, object>() }, { "resources", new Dictionary<string, object>() }, { "prompts", new Dictionary<string, object>() } } },
                         { "serverInfo", new Dictionary<string, object> { { "name", "MicroCode Windows" }, { "version", DotminiNet.AppVersion } } }
                     } }
                 });
             }
+            if (method == "ping")
+                return Js.Serialize(new Dictionary<string, object> { { "jsonrpc", "2.0" }, { "id", idVal }, { "result", new Dictionary<string, object>() } });
+            if (method == "resources/list")
+                return Js.Serialize(new Dictionary<string, object> { { "jsonrpc", "2.0" }, { "id", idVal }, { "result", new Dictionary<string, object> { { "resources", new object[0] } } } });
+            if (method == "prompts/list")
+                return Js.Serialize(new Dictionary<string, object> { { "jsonrpc", "2.0" }, { "id", idVal }, { "result", new Dictionary<string, object> { { "prompts", new object[0] } } } });
             if (method == "tools/list")
             {
                 return Js.Serialize(new Dictionary<string, object>
@@ -1311,12 +1403,16 @@ namespace MicroCode.Views
 
         static string ResolveWsPath(string relOrAbs)
         {
-            string ws = AppState.Shared.WorkspaceFolder;
-            if (string.IsNullOrEmpty(relOrAbs)) return ws ?? Environment.CurrentDirectory;
-            if (Path.IsPathRooted(relOrAbs)) return Path.GetFullPath(relOrAbs);
-            string root = ws ?? Environment.CurrentDirectory;
-            string combined = Path.GetFullPath(Path.Combine(root, relOrAbs.Replace('/', Path.DirectorySeparatorChar)));
-            if (!combined.StartsWith(Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase))
+            string root = Path.GetFullPath(AppState.Shared.WorkspaceFolder ?? Environment.CurrentDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.IsNullOrEmpty(relOrAbs)) return root;
+            string normalized = relOrAbs.Replace('/', Path.DirectorySeparatorChar);
+            string combined = Path.IsPathRooted(normalized)
+                ? Path.GetFullPath(normalized)
+                : Path.GetFullPath(Path.Combine(root, normalized));
+            string rootWithSep = root + Path.DirectorySeparatorChar;
+            if (!string.Equals(combined, root, StringComparison.OrdinalIgnoreCase) &&
+                !combined.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Path escapes workspace root");
             return combined;
         }
@@ -1343,8 +1439,22 @@ namespace MicroCode.Views
                         string p = ResolveWsPath(DJ.Str(args, "path"));
                         string dir = Path.GetDirectoryName(p);
                         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                        File.WriteAllText(p, DJ.Str(args, "content") ?? "", Encoding.UTF8);
+                        File.WriteAllText(p, DJ.Str(args, "content") ?? "", new UTF8Encoding(false));
                         return "Wrote " + p;
+                    }
+                    case "edit_file":
+                    {
+                        string p = ResolveWsPath(DJ.Str(args, "path"));
+                        if (!File.Exists(p)) return "Error: file not found: " + p;
+                        string raw = File.ReadAllText(p, Encoding.UTF8);
+                        string oldS = DJ.Str(args, "old_string") ?? "";
+                        string newS = DJ.Str(args, "new_string") ?? "";
+                        if (oldS.Length == 0) return "Error: old_string is required";
+                        int idx = raw.IndexOf(oldS, StringComparison.Ordinal);
+                        if (idx < 0) return "Error: old_string not found in " + p;
+                        string updated = raw.Substring(0, idx) + newS + raw.Substring(idx + oldS.Length);
+                        File.WriteAllText(p, updated, new UTF8Encoding(false));
+                        return "Edited " + p;
                     }
                     case "list_directory_tree":
                     {
@@ -1357,6 +1467,12 @@ namespace MicroCode.Views
                     {
                         string q = DJ.Str(args, "query") ?? "";
                         if (q.Length == 0 || !Directory.Exists(ws)) return "No query or workspace.";
+                        List<Dictionary<string, object>> rustHits;
+                        if (NativeCoreBridge.TryGrepWorkspace(ws, q, null, false, true, 50, out rustHits) && rustHits != null)
+                        {
+                            if (rustHits.Count == 0) return "No matches.";
+                            return string.Join("\n", rustHits.Select(h => (DJ.Str(h, "path") ?? "") + ":" + ((int)(DJ.Num(h, "line") ?? 0)) + ": " + (DJ.Str(h, "text") ?? "").Trim()));
+                        }
                         var hits = new List<string>();
                         foreach (var f in Directory.GetFiles(ws, "*", SearchOption.AllDirectories))
                         {
@@ -1375,11 +1491,76 @@ namespace MicroCode.Views
                         }
                         return hits.Count == 0 ? "No matches." : string.Join("\n", hits);
                     }
+                    case "find_symbol":
+                        return AgentRunner.FindSymbol(DJ.Str(args, "symbol") ?? "", "all", ws, CancellationToken.None);
                     case "git_status":
                     {
-                        var psi = new ProcessStartInfo("git", "status -sb") { WorkingDirectory = ws, UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
-                        var p = Process.Start(psi); string o = p.StandardOutput.ReadToEnd(); p.WaitForExit(5000); return o;
+                        var pr = StudioProcess.Run("git", "status -sb", ws, 8000, null);
+                        return pr.Combined;
                     }
+                    case "git_diff":
+                    {
+                        string p = DJ.Str(args, "path");
+                        string extra = string.IsNullOrWhiteSpace(p) ? "" : " -- " + McpConnection.Quote(ResolveWsPath(p));
+                        var pr = StudioProcess.Run("git", "diff --no-color" + extra, ws, 10000, null);
+                        return pr.Combined.Length == 0 ? "No changes." : pr.Combined;
+                    }
+                    case "run_terminal":
+                    {
+                        string cmd = DJ.Str(args, "command") ?? "";
+                        string why = ShellPolicy.DestructiveReason(cmd);
+                        if (why != null) return "Error: " + why;
+                        var pr = StudioProcess.Run("cmd.exe", "/d /s /c \"" + cmd + "\"", ws, 30000, null);
+                        return "exit code " + pr.ExitCode + "\n" + pr.Combined;
+                    }
+                    case "get_diagnostics":
+                    {
+                        string p = DJ.Str(args, "path");
+                        var diags = LspManager.Shared.GetDiagnostics(string.IsNullOrWhiteSpace(p) ? null : ResolveWsPath(p));
+                        return diags.Count == 0 ? "No diagnostics." : string.Join("\n", diags.Take(100).Select(d => d.Severity + " L" + (d.StartLine + 1) + ":" + (d.StartColumn + 1) + " — " + d.Message));
+                    }
+                    case "slop_check":
+                    {
+                        string raw = DJ.Str(args, "paths");
+                        var paths = string.IsNullOrWhiteSpace(raw)
+                            ? RepoMapService.EnumerateSourceFiles(ws, 400).Where(UIQualityGate.IsUIFile).Take(30).ToList()
+                            : raw.Split(new[] { ',', ';', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).ToList();
+                        return UIQualityGate.AuditWorkspacePaths(ws, paths, DJ.Str(args, "user_prompt")).Summary();
+                    }
+                    case "export_pdf":
+                        return OfficialDocumentEngine.ExportPdf(args, ws);
+                    case "export_docx":
+                        return OfficialDocumentEngine.ExportDocx(args, ws);
+                    case "lsp_intelligence":
+                    {
+                        string act = (DJ.Str(args, "action") ?? "status").ToLowerInvariant();
+                        if (act == "status") return LspManager.Shared.StatusSummary();
+                        string fp = string.IsNullOrWhiteSpace(DJ.Str(args, "path")) ? null : ResolveWsPath(DJ.Str(args, "path"));
+                        int ln = Math.Max(0, (int)(DJ.Num(args, "line") ?? 1) - 1);
+                        int col = Math.Max(0, (int)(DJ.Num(args, "column") ?? 1) - 1);
+                        if (act == "diagnostics")
+                        {
+                            var ds = LspManager.Shared.GetDiagnostics(fp);
+                            return ds.Count == 0 ? "No LSP diagnostics." : string.Join("\n", ds.Select(d => d.Severity + " L" + (d.StartLine + 1) + ":" + (d.StartColumn + 1) + " — " + d.Message));
+                        }
+                        if (fp == null) return "Error: path is required.";
+                        if (act == "hover") return LspManager.Shared.Hover(fp, ln, col);
+                        if (act == "definition")
+                        {
+                            var locs = LspManager.Shared.Definition(fp, ln, col);
+                            return locs.Count == 0 ? "No definitions found." : string.Join("\n", locs.Select(l => (l.FilePath ?? LspServerProcess.UriToPath(l.Uri)) + ":" + (l.StartLine + 1) + ":" + (l.StartColumn + 1)));
+                        }
+                        if (act == "completions")
+                        {
+                            var items = LspManager.Shared.Completion(fp, ln, col);
+                            return items.Count == 0 ? "No completions." : string.Join("\n", items.Take(30).Select(c => "- " + c.Label));
+                        }
+                        return "Unknown lsp_intelligence action: " + act;
+                    }
+                    case "microcode_skill_router":
+                        return SkillEngine.Invoke(DJ.Str(args, "action") ?? "match", DJ.Str(args, "query"), DJ.Str(args, "query"), "", ws);
+                    case "microcode_swarm_dispatch":
+                        return SubAgentHarness.SwarmOrchestrator(args, ws);
                     default:
                         return "Tool '" + name + "' requires IDE runtime handler or valid arguments.";
                 }

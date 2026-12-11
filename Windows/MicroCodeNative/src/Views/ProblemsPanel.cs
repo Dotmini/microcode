@@ -290,7 +290,7 @@ namespace MicroCode.Views
             var bar = V.H(6, tabs, V.Sp(), V.Box(right, V.P(0, 0, 10, 0), null, 0));
             var content = V.VLead(16); content.Align = Cross.Stretch;
             if (_report == null)
-                content.Children.Add(V.Vs(12, Sym.Icon("wand.and.stars", 26, t.Secondary), V.T("Ready to analyze code", 12, FontWeights.Medium, t.Secondary)));
+                content.Children.Add(V.Vs(12, Sym.Icon("checkmark.shield", 26, t.Secondary), V.T("Ready to analyze code", 12, FontWeights.Medium, t.Secondary)));
             else if (_tab == 0) Overview(content);
             else Details(content);
             var scroller = new ScrollViewer { Content = V.Box(content, V.P(16), null, 0), VerticalScrollBarVisibility = ScrollBarVisibility.Auto };

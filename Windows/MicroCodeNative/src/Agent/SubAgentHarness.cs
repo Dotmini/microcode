@@ -124,6 +124,11 @@ namespace MicroCode.Views
             DefineSubagent("research", "Read-only codebase and documentation explorer.", "You are a read-only Research subagent. Gather exact symbols, file paths, and facts.", false);
             DefineSubagent("security_auditor", "Red-team security and concurrency critic.", "You are a Red-Team Security & Concurrency Critic. Inspect recent changes for race conditions, injection, leaks and broken invariants. Do not modify files.", false);
             DefineSubagent("bug_hunter", "Red-team edge-case and regression hunter.", "You are a Red-Team Edge-Case & Regression Hunter. Look for compile errors, missing imports, null handling flaws and UI state bugs. Do not modify files.", false);
+            DefineSubagent("frontend_engineer", "UI/UX & Human Interface specialist enforcing Zero-AI-Slop institutional design.", "You are the Frontend & Human Interface Engineer. Build restrained, crisp, zero-AI-slop interfaces (no unsolicited purple/neon gradients, no sparkle icons, no emoji chrome, full focus-visible a11y, tabular-nums on numeric tables). Always audit with `slop_check` before finishing.", true);
+            DefineSubagent("backend_engineer", "Systems, API, database, and concurrency engineer.", "You are the Backend & Systems Engineer. Design reliable, low-latency APIs, data models, and safe concurrency with full error handling and tests.", true);
+            DefineSubagent("test_runner", "Verification, regression testing, and quality engineer.", "You are the Test & Verification Engineer. Write targeted unit/integration tests, run them deterministically, and report exact pass/fail evidence.", true);
+            DefineSubagent("mobile_device_controller", "Android emulator and responsive mobile viewport specialist.", "You are the Mobile Device & Preview Engineer. Inspect and validate mobile layouts, responsive viewports, and Android emulator flows.", true);
+            DefineSubagent("autonomous_loop", "General-purpose autonomous engineering subagent.", "You are an autonomous MicroCode engineering subagent. Inspect, implement, and verify thoroughly.", true);
         }
 
         static void RaiseChanged() { var h = Changed; if (h != null) { try { h(); } catch { } } }
@@ -552,10 +557,47 @@ namespace MicroCode.Views
                     string bb = ReadBlackboardSummary();
                     return GetSubagentStatusSummary() + (bb.Length == 0 ? "" : "\n\n## Shared Swarm Blackboard\n" + bb);
                 }
-                case "ceo_squad": case "ceo": case "executive_squad": case "acp_dream_team": case "dream_team": case "arena_race": case "best_of_n": case "arena":
-                    return "swarm_orchestrator action '" + action + "' is not available on Windows yet. Supported: parallel_swarm, adversarial_review, post_fact, read_blackboard, status.";
+                case "ceo_squad": case "ceo": case "executive_squad":
+                {
+                    string obj = DJ.Str(args, "objective") ?? DJ.Str(args, "focus") ?? DJ.Str(args, "prompt") ?? "Execute full-stack engineering task";
+                    var squad = new List<KeyValuePair<string, KeyValuePair<string, string>>>
+                    {
+                        Task3("architect", "Principal Architect", "Analyze workspace architecture and produce an exact implementation blueprint for: " + obj),
+                        Task3("frontend_engineer", "UI/HI Engineer", "Review/design zero-AI-slop UX/UI requirements and edge cases for: " + obj),
+                        Task3("security_auditor", "Security & Risk Auditor", "Identify security boundaries, failure modes, and verification checks for: " + obj)
+                    };
+                    return "## CEO Executive Squad Report\n" + RunParallelSwarm(squad, workspace);
+                }
+                case "acp_dream_team": case "dream_team":
+                {
+                    string obj = DJ.Str(args, "objective") ?? DJ.Str(args, "focus") ?? DJ.Str(args, "prompt") ?? "Collaborate across ACP specialists";
+                    var engines = AcpEcosystemDiscovery.Engines.Where(e => e.Available).Take(3).ToList();
+                    var tasks = new List<KeyValuePair<string, KeyValuePair<string, string>>>();
+                    if (engines.Count > 0)
+                    {
+                        foreach (var eng in engines)
+                            tasks.Add(Task3("acp:" + eng.Id, eng.Name + " Specialist", "Provide your independent analysis & solution for: " + obj));
+                    }
+                    else
+                    {
+                        tasks.Add(Task3("architect", "Architect", "Analyze and propose solution for: " + obj));
+                        tasks.Add(Task3("reviewer", "Reviewer", "Critique tradeoffs and verification plan for: " + obj));
+                    }
+                    return "## ACP Dream Team Synthesis\n" + RunParallelSwarm(tasks, workspace);
+                }
+                case "arena_race": case "best_of_n": case "arena":
+                {
+                    string obj = DJ.Str(args, "objective") ?? DJ.Str(args, "focus") ?? DJ.Str(args, "prompt") ?? "Solve problem cleanly";
+                    var contenders = new List<KeyValuePair<string, KeyValuePair<string, string>>>
+                    {
+                        Task3("architect", "Candidate A (Minimalist)", "Propose the cleanest minimal-change solution for: " + obj),
+                        Task3("backend_engineer", "Candidate B (Performance)", "Propose the highest-performance architecture for: " + obj),
+                        Task3("security_auditor", "Judge & Critic", "Evaluate edge cases, failure modes, and acceptance criteria for: " + obj)
+                    };
+                    return "## Best-of-N Arena Results\n" + RunParallelSwarm(contenders, workspace);
+                }
                 default:
-                    return "Unknown swarm_orchestrator action '" + action + "'. Supported: parallel_swarm, adversarial_review, post_fact, read_blackboard, status.";
+                    return "Unknown swarm_orchestrator action '" + action + "'. Supported: parallel_swarm, adversarial_review, ceo_squad, acp_dream_team, arena_race, post_fact, read_blackboard, status.";
             }
         }
 
@@ -572,7 +614,8 @@ namespace MicroCode.Views
                         { "type", "object" },
                         { "properties", new Dictionary<string, object>
                             {
-                                { "action", p("string", "parallel_swarm | adversarial_review | post_fact | read_blackboard | status") },
+                                { "action", p("string", "parallel_swarm | adversarial_review | ceo_squad | acp_dream_team | arena_race | post_fact | read_blackboard | status") },
+                                { "objective", p("string", "Objective for ceo_squad / acp_dream_team / arena_race") },
                                 { "tasks_json", p("string", "JSON array of parallel tasks: [{\"type_name\":\"research\",\"role\":\"Explorer\",\"prompt\":\"...\"}] (parallel_swarm)") },
                                 { "focus", p("string", "Focus area for adversarial_review") },
                                 { "key", p("string", "Blackboard fact key (post_fact)") },

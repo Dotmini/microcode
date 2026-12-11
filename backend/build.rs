@@ -1,6 +1,7 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Compile the Objective-C++ bridge for Micro-VM
-    if std::path::Path::new("src/vm/bridge.mm").exists() {
+    // Compile the Objective-C++ bridge for Micro-VM (macOS Apple Virtualization.framework only)
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "macos" && std::path::Path::new("src/vm/bridge.mm").exists() {
         cc::Build::new()
             .file("src/vm/bridge.mm")
             .flag("-fobjc-arc") // Enable ARC

@@ -219,6 +219,21 @@ impl PreviewHost {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
+    pub unsafe fn load(&mut self, _dylib_path: &str) -> Result<RenderFn> {
+        Err(AppError::ExecutionError(
+            "Native SwiftUI dylib preview is macOS-only".into(),
+        ))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn unload(&mut self) {
+        self.current_handle = None;
+        if let Some(path) = self.current_dylib_path.take() {
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
     /// Compile and reload code, returning render result
     pub fn hot_reload(&mut self, source_code: &str, language: &str) -> RenderResult {
         let compile_start = std::time::Instant::now();

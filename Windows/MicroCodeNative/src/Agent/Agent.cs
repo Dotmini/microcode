@@ -65,7 +65,7 @@ namespace MicroCode.Views
                 if (WalkthroughMode) return "Walkthrough";
                 if (CellMode) return "Cells";
                 if (TaskMode)
-                    switch (TaskTab) { case 1: return "Spec"; case 2: return "Walkthrough"; case 3: return "Logs"; case 4: return "Cost"; case 5: return "Audit"; case 6: return "Verify"; case 7: return "Background"; }
+                    switch (TaskTab) { case 1: return "Spec"; case 2: return "Walkthrough"; case 3: return "Logs"; case 4: return "Cost"; case 5: return "Audit"; case 6: return "Verify"; }
                 return "More";
             }
         }
@@ -79,7 +79,38 @@ namespace MicroCode.Views
         public static AgentView CurrentView;
         public static readonly AgentBarState Bar = new AgentBarState();
         public static event Action Changed;
+        static readonly List<string> _navHistory = new List<string>();
+        static int _navIndex = -1;
         static string FilePath { get { return Path.Combine(Defaults.Dir, "chats.json"); } }
+
+        public static bool CanGoBack { get { return _navIndex > 0; } }
+        public static bool CanGoForward { get { return _navIndex >= 0 && _navIndex + 1 < _navHistory.Count; } }
+
+        static void RecordNav(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return;
+            if (_navIndex >= 0 && _navIndex < _navHistory.Count && _navHistory[_navIndex] == id) return;
+            if (_navIndex + 1 < _navHistory.Count) _navHistory.RemoveRange(_navIndex + 1, _navHistory.Count - (_navIndex + 1));
+            _navHistory.Add(id);
+            if (_navHistory.Count > 64) _navHistory.RemoveAt(0);
+            _navIndex = _navHistory.Count - 1;
+        }
+
+        public static void GoBack()
+        {
+            if (!CanGoBack) return;
+            _navIndex--;
+            string id = _navHistory[_navIndex];
+            if (Sessions.Any(s => s.Id == id)) { ActiveId = id; ClearModes(); Notify(); }
+        }
+
+        public static void GoForward()
+        {
+            if (!CanGoForward) return;
+            _navIndex++;
+            string id = _navHistory[_navIndex];
+            if (Sessions.Any(s => s.Id == id)) { ActiveId = id; ClearModes(); Notify(); }
+        }
 
         public static void Load()
         {
@@ -95,13 +126,40 @@ namespace MicroCode.Views
                 foreach (var m in s.Messages) { m.Time = Local(m.Time); foreach (var st in m.Steps) st.Time = Local(st.Time); }
             }
             ActiveId = Sessions.OrderByDescending(s => s.Updated).Select(s => s.Id).FirstOrDefault();
+            RecordNav(ActiveId);
         }
 
         static DateTime Local(DateTime d) { return d.Kind == DateTimeKind.Utc ? d.ToLocalTime() : d; }
 
+        static readonly object _saveGate = new object();
+        static int _saveScheduled;
+
         public static void Save()
         {
-            try { Defaults.WriteAtomic(FilePath, new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(Sessions)); } catch { }
+            // Serialize a snapshot off the UI thread to prevent multi-hundred-ms UI freezes
+            if (System.Threading.Interlocked.Exchange(ref _saveScheduled, 1) != 0) return;
+            List<ChatSession> snap;
+            lock (_saveGate) snap = Sessions.ToList();
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    string json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(snap);
+                    lock (_saveGate) Defaults.WriteAtomic(FilePath, json);
+                }
+                catch { }
+                finally { System.Threading.Interlocked.Exchange(ref _saveScheduled, 0); }
+            });
+        }
+
+        public static void SaveSync()
+        {
+            try
+            {
+                lock (_saveGate)
+                    Defaults.WriteAtomic(FilePath, new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(Sessions));
+            }
+            catch { }
         }
 
         public static void Notify() { if (Changed != null) Changed(); AppState.Shared.Notify("agentBar"); }
@@ -117,6 +175,7 @@ namespace MicroCode.Views
             var s = new ChatSession { ProjectPath = projectPath, ProjectName = projectPath != null ? Path.GetFileName(projectPath.TrimEnd('\\')) : null };
             Sessions.Insert(0, s);
             ActiveId = s.Id;
+            RecordNav(ActiveId);
             if (resetModes) ClearModes();
             Save(); Notify();
             return s;
@@ -128,6 +187,7 @@ namespace MicroCode.Views
             if (target != null)
             {
                 ActiveId = target.Id;
+                RecordNav(ActiveId);
                 if (!string.IsNullOrEmpty(target.ProjectPath) && Directory.Exists(target.ProjectPath) && !RunningElsewhere(target.ProjectPath))
                 {
                     AppState.Shared.OpenWorkspace(target.ProjectPath);
@@ -163,7 +223,6 @@ namespace MicroCode.Views
             {
                 case "Walkthrough": SelectWalkthrough(); break;
                 case "Cells": SelectCells(); break;
-                case "Background": SelectTaskTab(7); break;
                 case "Cost": SelectTaskTab(4); break;
                 case "Logs": SelectTaskTab(3); break;
                 case "Audit": SelectTaskTab(5); break;
@@ -230,7 +289,7 @@ namespace MicroCode.Views
                     bool active = s.Id == AgentStore.ActiveId;
                     // projectChatRow: a spinner while that chat runs (several can run at once), otherwise the age
                     UIElement trailing = ChatRuns.IsRunning(s.Id) ? (UIElement)new Spinner(11, t.Secondary) { ToolTip = "Running" } : V.T(Ago(s.Updated), 10.5, FontWeights.Normal, t.Secondary);
-                    var row = V.Button(V.Box(V.H(6, V.Flex(V.T(s.Name, 12, active ? FontWeights.Medium : FontWeights.Normal, active ? t.Primary : t.P(0.8))), trailing), V.P(28, 5, 10, 5), active ? t.P(0.10) : Brushes.Transparent, 6), () => { AgentStore.ActiveId = session.Id; AgentStore.Notify(); });
+                    var row = V.Button(V.Box(V.H(6, V.Flex(V.T(s.Name, 12, active ? FontWeights.Medium : FontWeights.Normal, active ? t.Primary : t.P(0.8))), trailing), V.P(28, 5, 10, 5), active ? t.P(0.10) : Brushes.Transparent, 6), () => { AgentStore.SwitchChat(session.Id, session.ProjectPath); });
                     if (!active) row.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.05) : Brushes.Transparent;
                     row.MenuItems = null;
                     row.MouseRightButtonUp += (o, e) =>
@@ -353,7 +412,7 @@ namespace MicroCode.Views
         TextBox _input;
         TextBlock _placeholder;
         StackPanel _sendHost;
-        Action _renderModel, _renderScope;
+        Action _renderModel, _renderEffort, _renderScope;
 
         readonly List<string> _attachments = new List<string>();
         bool _planRevision;
@@ -395,12 +454,13 @@ namespace MicroCode.Views
             ChatRuns.Changed += runsChanged;
             Unloaded += delegate { ChatRuns.Changed -= runsChanged; };
             Loaded += delegate { ChatRuns.Changed -= runsChanged; ChatRuns.Changed += runsChanged; RenderTranscript(); };
-            app.Changed += w => { if (w == "workspace" || w == "agentBar") { RenderTranscript(); if (_renderModel != null) _renderModel(); if (_renderScope != null) _renderScope(); ApplyMode(); } };
-            Action refreshModel = () => { if (_renderModel != null) _renderModel(); };
+            app.Changed += w => { if (w == "workspace" || w == "agentBar" || w == "mode") { RenderTranscript(); if (_renderModel != null) _renderModel(); if (_renderEffort != null) _renderEffort(); if (_renderScope != null) _renderScope(); UpdatePlaceholder(); ApplyMode(); } };
+            Action refreshModel = () => { if (_renderModel != null) _renderModel(); if (_renderEffort != null) _renderEffort(); };
             DotminiAuth.Changed += refreshModel;
             DotminiCloud.Changed += refreshModel;
             DotminiPlatformKey.Changed += refreshModel;
-            Unloaded += delegate { DotminiAuth.Changed -= refreshModel; DotminiCloud.Changed -= refreshModel; DotminiPlatformKey.Changed -= refreshModel; };
+            AIReasoning.Changed += refreshModel;
+            Unloaded += delegate { DotminiAuth.Changed -= refreshModel; DotminiCloud.Changed -= refreshModel; DotminiPlatformKey.Changed -= refreshModel; AIReasoning.Changed -= refreshModel; };
             if (AIConfig.Mode == "cloud") DotminiCloud.EnsureFresh();
             RenderTranscript();
             ApplyMode();
@@ -475,10 +535,11 @@ namespace MicroCode.Views
             bool narrow = ActualWidth > 0 && ActualWidth < 920 || _app.AgenticContextVisible || AgentStore.Bar.PlanMode;
             _placeholder.Text = _planRevision ? "Describe what to change in the plan…"
                 : AgentStore.Bar.PlanMode ? "Plan mode — describe the task; the agent researches and drafts a plan for your review"
+                : _app.IsWorkMode ? "Draft official Thai Gov / Corporate PDF & DOCX, analyze reports, or organize knowledge…"
                 : narrow ? "Ask anything, @ to mention, / for commands" : "Ask anything, @ to mention, / for commands — paste (Ctrl+V) or drop files";
         }
 
-        /// <summary>centeredEmptyStateView: project pill + composer, vertically centred, maxWidth 880.</summary>
+        /// <summary>centeredEmptyStateView: project pill + Work Mode starter chips + composer, vertically centred, maxWidth 880.</summary>
         UIElement EmptyState()
         {
             var t = Theme.Current;
@@ -492,7 +553,36 @@ namespace MicroCode.Views
                 items.Add(MenuItemSpec.Item("Open Folder…", "folder.badge.plus", _app.OpenFolderDialog));
                 return items;
             };
-            var col = V.VLead(8, V.Box(pill, V.P(2, 0, 0, 0), null, 0), V.Self(Detach(_composer), Cross.Stretch));
+            var col = V.VLead(10);
+            if (_app.IsWorkMode)
+            {
+                var titleRow = V.H(8, Sym.Icon("briefcase", 16, t.Accent), V.T("MicroCode Work", 18, FontWeights.SemiBold, t.Primary));
+                var subRow = V.T("Official Thai Government Saraban PDF/DOCX, Corporate Executive Reports, Research & Knowledge Synthesis", 12, FontWeights.Normal, t.Secondary);
+                var chips = new WrapPanel { Margin = new Thickness(0, 2, 0, 2) };
+                var starters = new[]
+                {
+                    new[] { "doc.text", "บันทึกข้อความราชการ (Saraban PDF/DOCX)", "ช่วยร่างบันทึกข้อความราชการตามระเบียบงานสารบรรณ (template: thai_gov_memo) พร้อมส่งออกทั้ง .docx และ .pdf" },
+                    new[] { "chart.bar.xaxis", "รายงานผู้บริหาร (Corporate Report)", "สร้างรายงานสรุปผู้บริหารแบบองค์กร (template: corporate_report) พร้อมตาราง KPI และส่งออก PDF/DOCX" },
+                    new[] { "doc.text.magnifyingglass", "สรุปและวิเคราะห์เอกสารในโฟลเดอร์", "วิเคราะห์เอกสารทั้งหมดใน workspace นี้และสรุปประเด็นสำคัญ ความเสี่ยง และข้อเสนอแนะเชิงปฏิบัติ" },
+                    new[] { "checklist", "วางแผนโครงการและเอกสารข้อเสนอ", "ร่างเอกสารข้อเสนอโครงการ (Proposal) พร้อมแผนดำเนินงาน งบประมาณ และตารางส่งมอบงาน" }
+                };
+                foreach (var st in starters)
+                {
+                    var promptText = st[2];
+                    var cb = V.Button(V.Box(V.H(5, Sym.Icon(st[0], 10.5, t.Secondary), V.T(st[1], 11, FontWeights.Medium, t.P(0.9))), V.P(9, 5), t.P(0.04), 7, t.P(0.08), 0.8), () =>
+                    {
+                        _input.Text = promptText;
+                        _input.CaretIndex = _input.Text.Length;
+                        _input.Focus();
+                    });
+                    cb.Margin = new Thickness(0, 0, 6, 6);
+                    chips.Children.Add(cb);
+                }
+                col.Children.Add(V.VLead(4, titleRow, subRow));
+                col.Children.Add(V.Self(chips, Cross.Stretch));
+            }
+            col.Children.Add(V.Box(pill, V.P(2, 0, 0, 0), null, 0));
+            col.Children.Add(V.Self(Detach(_composer), Cross.Stretch));
             col.MaxWidth = 880;
             col.Margin = new Thickness(28, 0, 28, 0);
             var g = new Grid();
@@ -570,8 +660,8 @@ namespace MicroCode.Views
                 }
                 else
                 {
-                    modelRow.Children.Add(Sym.Icon(AIConfig.Mode == "local" ? "desktopcomputer" : AIConfig.Mode == "cloud" ? "sparkles" : "key", 11, t.Primary));
-                    var name = V.T(AIConfig.BadgeTitle + " · " + AIConfig.ModelDisplayName, 11, FontWeights.Medium, t.Primary);
+                    modelRow.Children.Add(Sym.Icon(AIConfig.Mode == "local" ? "desktopcomputer" : AIConfig.Mode == "cloud" ? "globe" : "key", 11, t.Primary));
+                    var name = V.T(ModelPickerLabelFormatter.CompactBadgeLabel(AIConfig.BadgeTitle, AIConfig.ModelDisplayName), 11, FontWeights.Medium, t.Primary);
                     name.TextTrimming = TextTrimming.CharacterEllipsis;
                     modelRow.Children.Add(V.Shrink(name));
                     model.ToolTip = AIConfig.BadgeTitle + " · " + AIConfig.Model;
@@ -583,6 +673,41 @@ namespace MicroCode.Views
             {
                 if (!AIConfig.IsConfigured) { SettingsWindow.Show(_app, AIConfig.Mode == "cloud" ? 6 : 2); if (_renderModel != null) _renderModel(); return; }
                 MacMenu.Show(model, ModelMenu(), false);
+            };
+
+            // Reasoning Effort Pill (Low | Med | High | Max) — macOS v2.5.49 parity
+            var effortRow = V.H(3);
+            var effortBtn = V.Button(V.Box(effortRow, V.P(6, 3), t.P(0.05), 5), null);
+            _renderEffort = () =>
+            {
+                effortRow.Children.Clear();
+                string mId = AIConfig.Model ?? "";
+                bool show = AIConfig.IsConfigured && AIReasoning.SupportsReasoningEffort(mId);
+                effortBtn.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+                if (!show) return;
+                var cur = AIReasoning.SyncWithModel(mId);
+                effortRow.Children.Add(Sym.Icon("gauge.medium", 9.5, cur == AIReasoningEffort.High || cur == AIReasoningEffort.Max ? t.Accent : t.Secondary));
+                effortRow.Children.Add(V.T(AIReasoning.Label(cur), 10, FontWeights.Medium, t.P(0.88)));
+                effortRow.Children.Add(Sym.Icon("chevron.down", 7, t.S(0.75)));
+                effortBtn.ToolTip = "Reasoning Effort (" + AIReasoning.Label(cur) + ") — Adjust thinking budget for " + mId;
+            };
+            _renderEffort();
+            effortBtn.MenuItems = () =>
+            {
+                string mId = AIConfig.Model ?? "";
+                var cur = AIReasoning.SyncWithModel(mId);
+                var items = new List<MenuItemSpec> { MenuItemSpec.Header("Reasoning Effort") };
+                foreach (var lvl in AIReasoning.AllowedLevels(mId))
+                {
+                    var lv = lvl;
+                    items.Add(new MenuItemSpec
+                    {
+                        Title = AIReasoning.Label(lv) + " — " + (lv == AIReasoningEffort.Low ? "Fastest response" : lv == AIReasoningEffort.Medium ? "Balanced reasoning" : lv == AIReasoningEffort.High ? "Deep multi-step reasoning" : "Maximum thinking budget"),
+                        Checked = cur == lv,
+                        Action = () => { AIReasoning.Current = lv; if (_renderEffort != null) _renderEffort(); }
+                    });
+                }
+                return items;
             };
 
             // scopeLockMenuPill
@@ -631,7 +756,7 @@ namespace MicroCode.Views
             {
                 string cur = Defaults.Str("agentPersona", "main");
                 Func<string, string, string, MenuItemSpec> m = (key, title, icon) => new MenuItemSpec { Title = title, Icon = icon, Checked = cur == key, Action = () => { Defaults.Set("agentPersona", key); renderSub(); } };
-                return new List<MenuItemSpec> { m("main", "Agent (Main)", "sparkles"), m("explorer", "Explorer — read-only codebase research", "magnifyingglass"), m("planner", "Planner — drafts a plan for review", "list.bullet.clipboard"), m("reviewer", "Reviewer — senior code review", "checkmark.shield") };
+                return new List<MenuItemSpec> { m("main", "Agent (Main)", "terminal"), m("explorer", "Explorer — read-only codebase research", "magnifyingglass"), m("planner", "Planner — drafts a plan for review", "list.bullet.clipboard"), m("reviewer", "Reviewer — senior code review", "checkmark.shield") };
             };
             // voiceInputButton → Windows Voice Typing (Win+H), which also dictates Thai
             var mic = V.Button(V.Size(V.Box(Sym.Icon("mic", 12, t.Secondary, FontWeights.Medium), V.P(0), t.P(0.05), 13), 26, 26), () => { _input.Focus(); Dispatcher.BeginInvoke(new Action(VoiceTyping), DispatcherPriority.Input); });
@@ -678,7 +803,7 @@ namespace MicroCode.Views
             CollabService.Shared.Integrations.Changed += teamChanged;
             Unloaded += delegate { CollabService.Shared.Tasks.Changed -= teamChanged; CollabService.Shared.Integrations.Changed -= teamChanged; };
             renderTeam();
-            var bottom = V.H(5, plus, model, scope, env, team, V.Sp(4), approval, sub, mic, _sendHost);
+            var bottom = V.H(5, plus, model, effortBtn, scope, env, team, V.Sp(4), approval, sub, mic, _sendHost);
             var stack = V.VLead(6, V.Self(_attachBar, Cross.Stretch), V.Self(V.Box(field, V.P(2, 2, 2, 0), null, 0), Cross.Stretch), V.Self(V.Box(bottom, V.P(0, 2, 0, 0), null, 0), Cross.Stretch));
             var card = V.Box(stack, V.P(12, 9), Theme.B(Theme.WithAlpha(Colors.White, 0.04)), 14, t.P(0.10), 1);
             _input.GotKeyboardFocus += delegate { card.BorderBrush = t.P(0.24); };
@@ -828,7 +953,7 @@ namespace MicroCode.Views
             cloud.Add(MenuItemSpec.Sep());
             cloud.Add(MenuItemSpec.Item("Refresh Live Models", "arrow.clockwise", () => { var _ = DotminiCloud.Refresh(true); }));
             cloud.Add(MenuItemSpec.Item("Dotmini Cloud Settings…", "gearshape", () => { Defaults.Set("ai_key_mode", "cloud"); settings(2); }));
-            root.Add(new MenuItemSpec { Title = "Dotmini Cloud", Icon = "sparkles", Checked = mode == "cloud", Children = cloud });
+            root.Add(new MenuItemSpec { Title = "Dotmini Cloud", Icon = "globe", Checked = mode == "cloud", Children = cloud });
 
             root.Add(MenuItemSpec.Sep());
             root.Add(MenuItemSpec.Item("Rescan Local Engines & Cloud APIs", "arrow.triangle.2.circlepath", () => { ScanLocal(); var _ = DotminiCloud.Refresh(true); }));
@@ -1047,7 +1172,7 @@ namespace MicroCode.Views
             new[] { "test", "Write unit tests for selected code", "checkmark.seal", "" }, new[] { "refactor", "Refactor selected code", "hammer", "" },
             new[] { "review", "Perform a comprehensive senior code review", "checkmark.shield", "" }, new[] { "learn", "Save a persistent rule into .microcode/rules.md", "bookmark", "arg" },
             new[] { "arx", "Export, import, or apply patch from a Portable .ARX Agent Capsule", "shippingbox.fill", "" }, new[] { "compare", "Compare responses from 2 AI models side-by-side", "rectangle.split.2x1", "" },
-            new[] { "squad", "Configure or launch multi-agent specialist team", "square.stack.3d.up", "" }, new[] { "pns", "Open PNS 24/7 Neural System Console or dispatch a 24/7 marathon mission", "point.3.connected.trianglepath.dotted", "" },
+            new[] { "squad", "Configure or launch multi-agent specialist team", "square.stack.3d.up", "" },
             new[] { "search", "Search workspace for query", "magnifyingglass", "arg" }, new[] { "terminal", "Include last terminal output", "terminal", "" },
             new[] { "help", "Show list of all slash commands", "info.circle", "" }, new[] { "plan", "Toggle plan mode", "list.bullet.clipboard", "" },
             new[] { "task", "Show/manage tasks", "checklist", "" }
@@ -1378,14 +1503,6 @@ namespace MicroCode.Views
                 case "review": return run("Perform a comprehensive senior code review" + (arg.Length > 0 ? " of " + arg : " of the current changes (use `git diff` / `git status` via shell)") + ". Report correctness bugs, security issues, performance problems and maintainability concerns, most severe first, with file:line references.");
                 case "search": return arg.Length == 0 ? false : run("Search the workspace for `" + arg + "` (grep_search / file_search) and summarise where and how it is used.");
                 case "compact": ClearComposer(); Compact(); return true;
-                case "pns":
-                    // macOS: open the PNS 24/7 console and dispatch the argument as a marathon mission (safe worktree branch policy)
-                    ClearComposer();
-                    if (arg.Length > 0 && _app.WorkspaceFolder == null) { LocalReply("/pns " + arg, "Open a project folder first — PNS missions run in isolated git worktrees of the open project."); return true; }
-                    if (arg.Length > 0 && !AIConfig.IsConfigured) { LocalReply("/pns " + arg, AIClient.NotConnectedText()); return true; }
-                    AgentStore.SelectTaskTab(7);
-                    if (arg.Length > 0) { var dispatch = PnsOrchestrator.Shared.DispatchMission(arg, _app.WorkspaceFolder, Pns.PolicyIsolated, null, true); }
-                    return true;
                 case "arx":
                 {
                     ClearComposer();
@@ -1482,23 +1599,43 @@ namespace MicroCode.Views
             if (s == null || s.Messages.Count < 2 || _running) return;
             if (!AIConfig.IsConfigured) { LocalReply("/compact", AIClient.NotConnectedText()); return; }
             var history = s.Messages.ToList();
-            history.Add(new ChatMessage { Role = "user", Content = "Summarize our conversation so far into a compact brief that preserves every decision, file path, open task and important detail needed to continue the work. Use headings and bullets." });
+            history.Add(new ChatMessage
+            {
+                Role = "user",
+                Content = "Compact this entire conversation into a crisp 5-section handoff brief using EXACT headings:\n" +
+                          "## 1. Objective & Scope\n## 2. Files Modified & Verified\n## 3. Key Architectural Decisions\n## 4. Errors & Fixes\n## 5. Next Steps & Constraints\n" +
+                          "Preserve every exact file path, command, symbol name, and constraint."
+            });
             var sb = new StringBuilder();
             var run = ChatRuns.For(s.Id);
             run.Cts = new CancellationTokenSource();
             run.Workspace = _app.WorkspaceFolder;
             var compactToken = run.Cts.Token;
             ChatRuns.SetRunning(s.Id, true);
-            AIClient.Stream(history, "You compress chat history for an AI coding agent.", d => { lock (sb) sb.Append(d); }, compactToken).ContinueWith(tk => Dispatcher.BeginInvoke(new Action(() =>
+            AIClient.Stream(history, "You compress coding agent transcripts into structured 5-section engineering handoffs.", d => { lock (sb) sb.Append(d); }, compactToken).ContinueWith(tk => Dispatcher.BeginInvoke(new Action(() =>
             {
                 run.Cts = null;
                 ChatRuns.SetRunning(s.Id, false);
                 if (tk.IsCanceled || compactToken.IsCancellationRequested) return;
                 string summary; lock (sb) summary = sb.ToString().Trim();
-                if (tk.IsFaulted || summary.Length == 0) { LocalReply("/compact", "Could not compact: " + (tk.IsFaulted ? AIException.Describe(tk.Exception, AIConfig.Mode == "cloud") : "empty summary")); return; }
+                // Deterministic extractive fallback when LLM summary fails or is empty (ConversationCompactionEngine parity)
+                if (tk.IsFaulted || summary.Length < 40)
+                {
+                    var ext = new StringBuilder();
+                    ext.AppendLine("## 1. Objective & Scope");
+                    var firstUser = s.Messages.FirstOrDefault(m => m.Role == "user");
+                    ext.AppendLine(firstUser != null ? firstUser.Content.Substring(0, Math.Min(400, firstUser.Content.Length)) : "(none)");
+                    ext.AppendLine("\n## 2. Files Touched");
+                    var touched = s.Messages.SelectMany(m => m.Steps).Where(st => !string.IsNullOrEmpty(st.Target)).Select(st => st.Name + ": " + st.Target).Distinct().Take(25).ToList();
+                    ext.AppendLine(touched.Count > 0 ? string.Join("\n", touched.Select(x => "- " + x)) : "- (none)");
+                    ext.AppendLine("\n## 3. Recent Exchanges");
+                    foreach (var m in s.Messages.Skip(Math.Max(0, s.Messages.Count - 4)))
+                        ext.AppendLine("- **" + m.Role + "**: " + (m.Content ?? "").Replace("\n", " ").Substring(0, Math.Min(240, (m.Content ?? "").Length)));
+                    summary = ext.ToString().Trim();
+                }
                 int n = s.Messages.Count;
                 s.Messages.Clear();
-                s.Messages.Add(new ChatMessage { Role = "assistant", Content = "**Conversation compacted** (" + n + " messages → summary)\n\n" + summary });
+                s.Messages.Add(new ChatMessage { Role = "assistant", Content = "**Conversation compacted** (" + n + " messages → structured brief)\n\n" + summary });
                 AgentStore.Save(); AgentStore.Notify();
             })));
         }
@@ -1509,7 +1646,8 @@ namespace MicroCode.Views
         string SystemPrompt(string ws, bool plan, bool tools, string userPrompt)
         {
             // stable cacheable prefix + per-request context (AgentPrompt; AgentRunner moves the context into <turn_context>)
-            return AgentPrompt.Build(ws, plan, tools, userPrompt, Defaults.Str("agentPersona", "main"));
+            string persona = _app.IsWorkMode ? "work" : Defaults.Str("agentPersona", "main");
+            return AgentPrompt.Build(ws, plan, tools, userPrompt, persona);
         }
 
         void Start(string text, List<string> files, bool? planOverride, Action<ChatMessage> onReply = null)
@@ -1523,14 +1661,60 @@ namespace MicroCode.Views
         {
             if (s.Messages.Count == 0) s.Name = text.Length > 0 ? (text.Length > 48 ? text.Substring(0, 48) + "…" : text) : Path.GetFileName(files.FirstOrDefault() ?? "Attachment");
             string ws = _app.WorkspaceFolder;
-            // @mentions → file context + Strict Scope allow-list
+            // Context Bridge @mentions: @file:path, @git, @diff, @diagnostics, @symbol:name, @rules + raw workspace @path
             var mentioned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var extraContext = new StringBuilder();
             if (ws != null)
+            {
+                string wsRoot = Path.GetFullPath(ws).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 foreach (Match mm in MentionRe.Matches(text))
                 {
-                    string p = Path.GetFullPath(Path.Combine(ws, mm.Groups[1].Value.Trim('.', ',', ';', ')').Replace('/', '\\')));
-                    if (File.Exists(p) && p.StartsWith(ws, StringComparison.OrdinalIgnoreCase)) { mentioned.Add(p); if (!files.Any(f => string.Equals(f, p, StringComparison.OrdinalIgnoreCase))) files.Add(p); }
+                    string tok = mm.Groups[1].Value.Trim('.', ',', ';', ')');
+                    string tl = tok.ToLowerInvariant();
+                    if (tl == "git")
+                    {
+                        string gs = GitPanel.Git(ws, "status --short");
+                        if (!string.IsNullOrWhiteSpace(gs)) extraContext.AppendLine("\n[@git status]\n" + (gs.Length > 3000 ? gs.Substring(0, 3000) : gs));
+                    }
+                    else if (tl == "diff")
+                    {
+                        string gd = GitPanel.Git(ws, "diff --stat");
+                        if (!string.IsNullOrWhiteSpace(gd)) extraContext.AppendLine("\n[@diff]\n" + (gd.Length > 4000 ? gd.Substring(0, 4000) : gd));
+                    }
+                    else if (tl == "diagnostics")
+                    {
+                        var diags = LspManager.Shared.AllDiagnostics();
+                        if (diags.Count > 0) extraContext.AppendLine("\n[@diagnostics]\n" + string.Join("\n", diags.Take(40).Select(d => d.FilePath + ":" + d.StartLine + " [" + d.Severity + "] " + d.Message)));
+                    }
+                    else if (tl == "rules")
+                    {
+                        string rulesTxt = RulesEngine.PromptSection(ws, 1200);
+                        if (!string.IsNullOrWhiteSpace(rulesTxt)) extraContext.AppendLine("\n[@rules]\n" + (rulesTxt.Length > 4000 ? rulesTxt.Substring(0, 4000) : rulesTxt));
+                    }
+                    else if (tl.StartsWith("symbol:") && tok.Length > 7)
+                    {
+                        string symQ = tok.Substring(7);
+                        List<Dictionary<string, object>> hits;
+                        if (NativeCoreBridge.TryFindSymbols(ws, symQ, 20, out hits) && hits != null && hits.Count > 0)
+                            extraContext.AppendLine("\n[@symbol:" + symQ + "]\n" + string.Join("\n", hits.Select(h => (DJ.Str(h, "path") ?? "") + ":" + ((int)(DJ.Num(h, "line") ?? 0)) + " [" + (DJ.Str(h, "kind") ?? "symbol") + "] " + (DJ.Str(h, "name") ?? ""))));
+                    }
+                    else
+                    {
+                        string rel = tl.StartsWith("file:") ? tok.Substring(5) : tok;
+                        try
+                        {
+                            string p = Path.GetFullPath(Path.Combine(ws, rel.Replace('/', '\\')));
+                            if (File.Exists(p) && p.StartsWith(wsRoot, StringComparison.OrdinalIgnoreCase))
+                            {
+                                mentioned.Add(p);
+                                if (!files.Any(f => string.Equals(f, p, StringComparison.OrdinalIgnoreCase))) files.Add(p);
+                            }
+                        }
+                        catch { }
+                    }
                 }
+            }
+            if (extraContext.Length > 0) text = text + "\n\n<context_bridge>" + extraContext.ToString().Trim() + "\n</context_bridge>";
             ScopeLock.Mentioned = mentioned;
             var userMsg = new ChatMessage { Role = "user", Content = text, Attachments = files };
             s.Messages.Add(userMsg);
@@ -2275,7 +2459,8 @@ namespace MicroCode.Views
             readonly HashSet<ToolStep> _done = new HashSet<ToolStep>();
             readonly Dictionary<StringBuilder, int> _rendered = new Dictionary<StringBuilder, int>();
             string _activityText = "Thinking…";
-            bool _dirty = true, _scheduled, _stopped, _toolRunning;
+            static readonly Regex ToolCallStripRe = new Regex(@"<tool_call>[\s\S]*?(</tool_call>|$)", RegexOptions.Compiled);
+            bool _dirty = true, _scheduled, _stopped, _toolRunning, _thinkOpen;
             int _utf8, _steps;
             DateTime _lastFlush = DateTime.MinValue;
             DateTime? _thinkEnded;
@@ -2297,7 +2482,17 @@ namespace MicroCode.Views
                 _thinkBox.MaxHeight = 220;
                 var chev = Sym.Icon("chevron.right", 8.5, t.S(0.6), FontWeights.SemiBold);
                 var head = V.Button(V.H(5, _thinkHead, chev), null);
-                head.Click += delegate { bool open = _thinkBox.Visibility != Visibility.Visible; _thinkBox.Visibility = open ? Visibility.Visible : Visibility.Collapsed; chev.Glyph.Text = Sym.GlyphText(open ? "chevron.down" : "chevron.right"); };
+                head.Click += delegate
+                {
+                    _thinkOpen = _thinkBox.Visibility != Visibility.Visible;
+                    _thinkBox.Visibility = _thinkOpen ? Visibility.Visible : Visibility.Collapsed;
+                    chev.Glyph.Text = Sym.GlyphText(_thinkOpen ? "chevron.down" : "chevron.right");
+                    if (_thinkOpen)
+                    {
+                        string tNow; lock (_lock) tNow = _thinking.ToString();
+                        _thinkBody.Text = tNow.Length > 6000 ? "…" + tNow.Substring(tNow.Length - 6000) : tNow;
+                    }
+                };
                 _thinkWrap = V.VLead(6, head, V.Self(_thinkBox, Cross.Stretch));
                 _thinkWrap.Visibility = Visibility.Collapsed;
                 _activity = V.T(_activityText, 12, FontWeights.Medium, t.Secondary);
@@ -2395,8 +2590,23 @@ namespace MicroCode.Views
                     _thinkWrap.Visibility = Visibility.Visible;
                     if (_thinkEnded == null && snapshot.Count > 0) _thinkEnded = DateTime.Now; // the answer started
                     int secs = (int)Math.Round(((_thinkEnded ?? DateTime.Now) - _started).TotalSeconds);
-                    _thinkHead.Text = _thinkEnded != null ? "Thought for " + Math.Max(1, secs) + "s" : "Thinking… " + secs + "s";
-                    _thinkBody.Text = think.Length > 6000 ? "…" + think.Substring(think.Length - 6000) : think;
+                    string liveSnippet = "";
+                    if (!_thinkOpen)
+                    {
+                        string[] tLines = think.Replace("\r", "").Split('\n');
+                        for (int li = tLines.Length - 1; li >= 0; li--)
+                        {
+                            string cand = tLines[li].Trim();
+                            if (cand.Length > 0)
+                            {
+                                liveSnippet = " · " + (cand.Length > 84 ? cand.Substring(0, 81) + "…" : cand);
+                                break;
+                            }
+                        }
+                    }
+                    _thinkHead.Text = (_thinkEnded != null ? "Thought for " + Math.Max(1, secs) + "s" : "Thinking… " + secs + "s") + liveSnippet;
+                    if (_thinkOpen)
+                        _thinkBody.Text = think.Length > 6000 ? "…" + think.Substring(think.Length - 6000) : think;
                     bool stillThinking = _thinkEnded == null;
                     lock (_lock) stillThinking = stillThinking && !_stopped;
                     if (stillThinking && !_thinkTimer.IsEnabled) _thinkTimer.Start();
@@ -2413,17 +2623,23 @@ namespace MicroCode.Views
                         UIElement el;
                         int len;
                         if (_shown.TryGetValue(sb, out el) && _rendered.TryGetValue(sb, out len) && len == text.Length && !(closed && el is TextBlock)) continue;
-                        string clean = Regex.Replace(AgentBlocks.StripThoughts(text), @"<tool_call>[\s\S]*?(</tool_call>|$)", "").Trim();
-                        UIElement fresh;
-                        if (closed)
+                        string clean = ToolCallStripRe.Replace(AgentBlocks.StripThoughts(text), "").Trim();
+                        if (!closed && el is TextBlock)
                         {
-                            var host = V.VLead(12); host.Align = Cross.Stretch;
-                            _v.AddText(host, clean);
-                            fresh = host;
+                            ((TextBlock)el).Text = clean;
                         }
-                        else fresh = V.Wrap(V.T(clean, Defaults.Num("agentFontSize", 16), FontWeights.Normal, t.Primary), TextAlignment.Left);
-                        if (el != null && el is TextBlock && fresh is TextBlock) ((TextBlock)el).Text = ((TextBlock)fresh).Text;
-                        else Replace(el, fresh, sb);
+                        else
+                        {
+                            UIElement fresh;
+                            if (closed)
+                            {
+                                var host = V.VLead(12); host.Align = Cross.Stretch;
+                                _v.AddText(host, clean);
+                                fresh = host;
+                            }
+                            else fresh = V.Wrap(V.T(clean, Defaults.Num("agentFontSize", 16), FontWeights.Normal, t.Primary), TextAlignment.Left);
+                            Replace(el, fresh, sb);
+                        }
                         _rendered[sb] = text.Length;
                         if (clean.Length > 0) _dots.Visibility = Visibility.Visible;
                     }

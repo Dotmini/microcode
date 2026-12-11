@@ -7,4 +7,6 @@ pub mod host;
 pub mod ipc;
 
 pub use host::PreviewHost;
-pub use ipc::{PreviewMessage, PreviewServer};
+pub use ipc::PreviewMessage;
+#[cfg(unix)]
+pub use ipc::PreviewServer;

@@ -195,7 +195,45 @@ namespace MicroCode.Views
         UIElement IssuesContent()
         {
             var t = Theme.Current;
-            return V.Vs(8, V.Sp(), Sym.Icon("checkmark.circle.fill", 22, t.Op(t.SysGreen, 0.75)), V.T("No Issues", 12, FontWeights.Medium, t.Secondary), V.Sp());
+            var problems = ProblemStore.All(_app);
+            if (problems.Count == 0)
+                return V.Vs(8, V.Sp(), Sym.Icon("checkmark.circle.fill", 22, t.Op(t.SysGreen, 0.75)), V.T("No Issues", 12, FontWeights.Medium, t.Secondary), V.Sp());
+
+            int errs = problems.Count(p => p.IsError);
+            int warns = problems.Count - errs;
+            var list = V.VLead(3); list.Align = Cross.Stretch;
+            list.Children.Add(V.Box(V.H(6,
+                Sym.Icon("xmark.circle.fill", 10, t.SysRed), V.T(errs + " errors", 10.5, FontWeights.SemiBold, t.Primary),
+                Sym.Icon("exclamationmark.triangle.fill", 10, t.SysOrange), V.T(warns + " warnings", 10.5, FontWeights.Medium, t.Secondary),
+                V.Sp(),
+                V.Button(V.Box(V.T("Refresh", 9.5, FontWeights.Medium, t.Secondary), V.P(6, 2), t.P(0.06), 4), Render)),
+                V.P(10, 6), t.PanelBackground, 0));
+
+            foreach (var p in problems.Take(150))
+            {
+                var item = p;
+                Brush sevBrush = item.IsError ? t.SysRed : t.SysOrange;
+                string sevIcon = item.IsError ? "xmark.circle.fill" : "exclamationmark.triangle.fill";
+                var msgTxt = V.T(item.Message, 11, FontWeights.Normal, t.Primary);
+                msgTxt.TextTrimming = TextTrimming.CharacterEllipsis;
+                var locTxt = V.Mono(item.FileName + ":" + item.Line, 9.5, FontWeights.Normal, t.Secondary);
+                var row = V.Button(V.Box(V.H(6,
+                    V.Self(Sym.Icon(sevIcon, 10.5, sevBrush), Cross.Start),
+                    V.Flex(V.VLead(1, msgTxt, locTxt))),
+                    V.P(8, 5), Brushes.Transparent, 5), () =>
+                    {
+                        if (!string.IsNullOrEmpty(item.FilePath) && File.Exists(item.FilePath))
+                        {
+                            _app.LoadFile(item.FilePath);
+                            var win = Window.GetWindow(this) as MainWindow;
+                            if (win != null) win.GoToLine(item.Line);
+                        }
+                    });
+                row.ToolTip = item.FilePath + ":" + item.Line + "\n" + item.Message;
+                row.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.06) : Brushes.Transparent;
+                list.Children.Add(V.Self(row, Cross.Stretch));
+            }
+            return new ScrollViewer { Content = V.Box(list, V.P(6, 4), null, 0), VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         }
 
         // MARK: - Search in Workspace (ripgrep equivalent)
@@ -311,6 +349,21 @@ namespace MicroCode.Views
             Task.Factory.StartNew(() =>
             {
                 var res = new List<Tuple<string, int, int, string>>();
+                List<Dictionary<string, object>> nativeHits;
+                if (NativeCoreBridge.TryGrepWorkspace(ws, q, null, cs, rx, 2000, out nativeHits) && nativeHits != null)
+                {
+                    foreach (var d in nativeHits)
+                    {
+                        if (cts.IsCancellationRequested) break;
+                        string rel = DJ.Str(d, "file") ?? "";
+                        string full = Path.Combine(ws, rel.Replace('/', Path.DirectorySeparatorChar));
+                        int line = (int)(DJ.Num(d, "line") ?? 1);
+                        int col = (int)(DJ.Num(d, "column") ?? 1);
+                        string txt = DJ.Str(d, "text") ?? "";
+                        res.Add(Tuple.Create(full, line, col, txt.Length > 200 ? txt.Substring(0, 200) : txt));
+                    }
+                    return res;
+                }
                 Regex re = null;
                 try { re = new Regex(rx ? q : Regex.Escape(q), cs ? RegexOptions.None : RegexOptions.IgnoreCase); } catch { return res; }
                 var stack = new Stack<string>(); stack.Push(ws);
@@ -422,6 +475,16 @@ namespace MicroCode.Views
 
         public GitPanel(AppState app) { _app = app; Refresh(); }
 
+        int _gitGen;
+        void RunGitAsync(string ws, string args, Action<string> onDone)
+        {
+            System.Threading.Tasks.Task.Run(() => GitResult(ws, args)).ContinueWith(t =>
+            {
+                string res = t.IsFaulted ? (t.Exception != null ? t.Exception.GetBaseException().Message : "Git error") : t.Result;
+                Dispatcher.BeginInvoke(new Action(() => { if (onDone != null) onDone(res); }));
+            });
+        }
+
         void Refresh()
         {
             var t = Theme.Current;
@@ -431,9 +494,26 @@ namespace MicroCode.Views
                 Child = V.Vs(8, V.Sp(), Sym.Icon("arrow.triangle.branch", 22, t.Secondary), V.T(ws == null ? "No Workspace Open" : "Not a Git repository", 11.5, FontWeights.Medium, t.Secondary), V.Sp());
                 return;
             }
-            string branch = Git(ws, "rev-parse --abbrev-ref HEAD").Trim();
-            if (branch.Length == 0) branch = "HEAD";
-            var lines = Git(ws, "status --porcelain").Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            int gen = System.Threading.Interlocked.Increment(ref _gitGen);
+            int subTab = _subTab;
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                string branch = Git(ws, "rev-parse --abbrev-ref HEAD").Trim();
+                if (branch.Length == 0) branch = "HEAD";
+                var lines = Git(ws, "status --porcelain").Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                string[] logLines = subTab == 1 ? Git(ws, "log -n 25 --pretty=format:\"%h|%cr|%an|%s\"").Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries) : new string[0];
+                string[] brLines = subTab == 2 ? Git(ws, "branch --format=\"%(refname:short)\"").Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries) : new string[0];
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (gen != _gitGen) return;
+                    RenderGitState(ws, branch, lines, logLines, brLines);
+                }));
+            });
+        }
+
+        void RenderGitState(string ws, string branch, string[] lines, string[] logLines, string[] brLines)
+        {
+            var t = Theme.Current;
             var conflicts = new List<string>();
             foreach (var l in lines)
             {
@@ -444,9 +524,9 @@ namespace MicroCode.Views
             }
 
             var list = V.VLead(4); list.Align = Cross.Stretch;
-            // Header + Pull/Push/Fetch/Refresh actions
-            var pullBtn = V.Button(V.Box(V.T("Pull", 10, FontWeights.Medium, t.Primary), V.P(6, 2), t.P(0.08), 4), () => { _statusNote = GitResult(ws, "pull"); Refresh(); });
-            var pushBtn = V.Button(V.Box(V.T("Push", 10, FontWeights.Medium, t.Primary), V.P(6, 2), t.P(0.08), 4), () => { _statusNote = GitResult(ws, "push"); Refresh(); });
+            // Header + Pull/Push/Fetch/Refresh actions (non-blocking)
+            var pullBtn = V.Button(V.Box(V.T("Pull", 10, FontWeights.Medium, t.Primary), V.P(6, 2), t.P(0.08), 4), () => RunGitAsync(ws, "pull", res => { _statusNote = res; Refresh(); }));
+            var pushBtn = V.Button(V.Box(V.T("Push", 10, FontWeights.Medium, t.Primary), V.P(6, 2), t.P(0.08), 4), () => RunGitAsync(ws, "push", res => { _statusNote = res; Refresh(); }));
             list.Children.Add(V.Box(V.H(5, Sym.Icon("arrow.triangle.branch", 11, t.Accent), V.Shrink(V.T(branch, 11.5, FontWeights.SemiBold, t.Primary)), V.Sp(), pullBtn, pushBtn,
                 V.Button(Sym.Icon("arrow.clockwise", 10.5, t.Secondary), Refresh)), V.P(10, 7), null, 0));
 
@@ -469,10 +549,13 @@ namespace MicroCode.Views
                 var commitBtn = V.Button(V.Box(V.T("Commit All", 10.5, FontWeights.SemiBold, Brushes.White), V.P(8, 4), t.Accent, 5), () =>
                 {
                     if (string.IsNullOrWhiteSpace(_commitMsg)) { _statusNote = "Enter a commit message."; Refresh(); return; }
-                    Git(ws, "add -A");
-                    _statusNote = GitResult(ws, "commit -m \"" + _commitMsg.Replace("\"", "\\\"") + "\"");
+                    string msg = _commitMsg;
                     _commitMsg = "";
-                    Refresh();
+                    System.Threading.Tasks.Task.Run(() =>
+                    {
+                        Git(ws, "add -A");
+                        return GitResult(ws, "commit -m \"" + msg.Replace("\"", "\\\"") + "\"");
+                    }).ContinueWith(rt => Dispatcher.BeginInvoke(new Action(() => { _statusNote = rt.IsFaulted ? "Commit failed" : rt.Result; Refresh(); })));
                 });
                 list.Children.Add(V.Box(V.H(5, V.Flex(msgBox), commitBtn), V.P(10, 4), null, 0));
 
@@ -507,7 +590,6 @@ namespace MicroCode.Views
             }
             else if (_subTab == 1)
             {
-                var logLines = Git(ws, "log -n 25 --pretty=format:\"%h|%cr|%an|%s\"").Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
                 foreach (var ll in logLines)
                 {
                     var parts = ll.Split(new[] { '|' }, 4);
@@ -516,21 +598,20 @@ namespace MicroCode.Views
                     list.Children.Add(V.Button(V.Box(V.VLead(2,
                         V.H(6, V.Mono(h, 10, FontWeights.Bold, t.Accent), V.Shrink(V.T(subj, 11.5, FontWeights.Medium, t.Primary))),
                         V.T(auth + " · " + relT, 10, FontWeights.Normal, t.Secondary)), V.P(10, 5), _selectedCommitHash == h ? t.P(0.08) : Brushes.Transparent, 5),
-                        () => { _selectedCommitHash = h; _selectedCommitDiff = Git(ws, "show --stat " + h); Refresh(); }));
+                        () => { _selectedCommitHash = h; RunGitAsync(ws, "show --stat " + h, d => { _selectedCommitDiff = d; Refresh(); }); }));
                 }
                 if (_selectedCommitDiff.Length > 0)
                     list.Children.Add(V.Box(V.Wrap(V.Mono(_selectedCommitDiff, 10, FontWeights.Normal, t.Secondary), TextAlignment.Left), V.P(10, 8), t.P(0.04), 6));
             }
             else
             {
-                var brLines = Git(ws, "branch --format=\"%(refname:short)\"").Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
                 foreach (var bLine in brLines)
                 {
                     string bName = bLine.Trim();
                     if (bName.Length == 0) continue;
                     bool isCur = bName == branch;
                     list.Children.Add(V.Button(V.Box(V.H(6, Sym.Icon("arrow.triangle.branch", 10.5, isCur ? t.SysGreen : t.Secondary), V.T(bName, 11.5, isCur ? FontWeights.SemiBold : FontWeights.Normal, isCur ? t.SysGreen : t.Primary)), V.P(10, 4), null, 0),
-                        () => { if (!isCur) { _statusNote = GitResult(ws, "checkout \"" + bName + "\""); Refresh(); } }));
+                        () => { if (!isCur) RunGitAsync(ws, "checkout \"" + bName + "\"", res => { _statusNote = res; Refresh(); }); }));
                 }
             }
             Child = new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
@@ -563,10 +644,15 @@ namespace MicroCode.Views
         {
             try
             {
-                var p = Process.Start(new ProcessStartInfo("git", args) { WorkingDirectory = cwd, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 });
-                string o = p.StandardOutput.ReadToEnd() + "\n" + p.StandardError.ReadToEnd();
-                p.WaitForExit(15000);
-                return o.Trim();
+                using (var p = Process.Start(new ProcessStartInfo("git", args) { WorkingDirectory = cwd, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 }))
+                {
+                    var errTask = System.Threading.Tasks.Task.Run(() => { try { return p.StandardError.ReadToEnd(); } catch { return ""; } });
+                    string stdout = "";
+                    try { stdout = p.StandardOutput.ReadToEnd(); } catch { }
+                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return "git timed out"; }
+                    string stderr = errTask.Wait(2000) ? errTask.Result : "";
+                    return (stdout + "\n" + stderr).Trim();
+                }
             }
             catch (Exception ex) { return ex.Message; }
         }
@@ -575,10 +661,15 @@ namespace MicroCode.Views
         {
             try
             {
-                var p = Process.Start(new ProcessStartInfo("git", args) { WorkingDirectory = cwd, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true, StandardOutputEncoding = System.Text.Encoding.UTF8 });
-                string o = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(5000);
-                return o;
+                using (var p = Process.Start(new ProcessStartInfo("git", args) { WorkingDirectory = cwd, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 }))
+                {
+                    var errTask = System.Threading.Tasks.Task.Run(() => { try { return p.StandardError.ReadToEnd(); } catch { return ""; } });
+                    string stdout = "";
+                    try { stdout = p.StandardOutput.ReadToEnd(); } catch { }
+                    if (!p.WaitForExit(5000)) { try { p.Kill(); } catch { } return ""; }
+                    errTask.Wait(500);
+                    return stdout;
+                }
             }
             catch { return ""; }
         }

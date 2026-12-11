@@ -466,7 +466,8 @@ namespace MicroCode.Views
         const string PrefSelectedIp = "microcode.phoneCompanion.selectedIp";
         const string PrefRelayEpoch = "microcode.phoneCompanion.relayEpoch";
 
-        static readonly JavaScriptSerializer JsonSer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        [ThreadStatic] static JavaScriptSerializer _jsonSer;
+        static JavaScriptSerializer JsonSer { get { return _jsonSer ?? (_jsonSer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }); } }
         static readonly HttpClient LoopHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(35) };
 
         readonly object _lock = new object();

@@ -63,7 +63,17 @@ namespace MicroCode.Views
         public static readonly Dictionary<string, string[]> ThaiLexicon = new Dictionary<string, string[]>
         {
             { "ทดสอบ", new[] { "test" } }, { "เทส", new[] { "test" } }, { "เทสต์", new[] { "test" } },
-            { "รายงาน", new[] { "report" } }, { "เอกสาร", new[] { "document" } }, { "พีดีเอฟ", new[] { "pdf" } },
+            { "รายงาน", new[] { "report", "document", "official" } }, { "เอกสาร", new[] { "document", "official" } }, { "พีดีเอฟ", new[] { "pdf", "document" } },
+            { "บันทึกข้อความ", new[] { "memo", "saraban", "official", "document", "pdf", "docx" } },
+            { "หนังสือภายนอก", new[] { "letter", "saraban", "official", "document", "pdf", "docx" } },
+            { "หนังสือราชการ", new[] { "government", "saraban", "official", "document", "pdf", "docx" } },
+            { "สารบรรณ", new[] { "saraban", "government", "official", "document", "pdf", "docx" } },
+            { "ประกาศ", new[] { "announcement", "official", "document", "pdf", "docx" } },
+            { "คำสั่ง", new[] { "order", "official", "document", "pdf", "docx" } },
+            { "ใบเสนอราคา", new[] { "quotation", "invoice", "corporate", "document", "pdf", "docx" } },
+            { "ใบแจ้งหนี้", new[] { "invoice", "corporate", "document", "pdf", "docx" } },
+            { "ใบกำกับภาษี", new[] { "invoice", "tax", "corporate", "document", "pdf", "docx" } },
+            { "เวิร์ด", new[] { "word", "docx", "document" } },
             { "สไลด์", new[] { "slide", "presentation" } }, { "นำเสนอ", new[] { "presentation" } }, { "พรีเซนต์", new[] { "presentation" } },
             { "ตาราง", new[] { "table", "spreadsheet" } }, { "สเปรดชีต", new[] { "spreadsheet" } }, { "เอ็กเซล", new[] { "excel", "spreadsheet" } },
             { "ออกแบบ", new[] { "design" } }, { "ดีไซน์", new[] { "design" } }, { "เว็บ", new[] { "web" } }, { "เว็บไซต์", new[] { "website", "web" } },

@@ -1,4 +1,16 @@
-# MicroCode for Windows — รายการที่ยังไม่ครบ / ยังไม่เหมือน macOS
+# MicroCode for Windows — สถานะ Parity เทียบ macOS (`v2.5.50`)
+
+> **อัปเดตล่าสุด (v2.5.50 — Windows 100% Parity Upgrade):**
+> ปิดช่องว่างหลักทั้งหมดจากรายการด้านล่าง (ซึ่งเป็น snapshot เดิมเมื่อ 21 พ.ย. 2026) เรียบร้อยแล้ว:
+> - ✅ **Rust Native Core (`microcode_core.dll`) + Backend Windows MSVC**: C-ABI FFI ใน-process (0ms IPC) สำหรับ multi-core `grep_workspace`, `glob_files`, `find_symbols`, incremental `build_repo_map`, hybrid BM25 `codebase_search`, Myers `diff_lines`, 3-way `merge3`, `redact_secrets`, O(tail) `StreamSanitizer`, และ durable `AgentKernel` state machine + แก้คอมไพล์ `backend/` บน Windows MSVC ทั้งหมด
+> - ✅ **Windows Native Runtime & WPF Performance**: `.NET 8 LTS` ReadyToRun + TieredPGO + DATAS GC (`MicroCode.csproj`), `System.Text.Json` drop-in (`Net8Compat.cs`), frozen brush/geometry caches, incremental editor re-indexing, LRU virtualized transcript, background `Defaults`/`AgentStore` flush, in-process ~10ms PNG capture
+> - ✅ **AI Agent, Reasoning Effort, Subscriptions & 13 ACP Fixes**: `AIReasoningEffort` (`Low|Med|High|Max`) + UI pill + Anthropic `thinking`/`output_config`/signed block preservation + split HTTP 400 retry, `AIModelCapabilities` (สูงสุด 64K output tokens), `aipass`/`thai_gemini_enterprise`/`tokenme`/`perch` + Claude OAuth + GitHub Copilot + Vertex AI, 13 ACP fixes (`StripJsonComments`, 10-engine live model refresh, OAuth env isolation)
+> - ✅ **Zero-AI-Slop HI Gate (`UIQualityGate`), Official Thai Gov (Saraban) / Corporate PDF & DOCX (`OfficialDocumentEngine`) & 14 Bundled `BuiltinSkills`**: 13 กฎตรวจ UI อัตโนมัติก่อนจบงาน, สร้าง `.docx` (OOXML + `- ๒ -` `\* ThaiArabic`) และ ISO A4 `.pdf`, always-on core skills
+> - ✅ **MCP 23 Tools, 11 SubAgent Archetypes & UI/UX v2.5.50**: `[Agent | Work | Editor]` 3-surface switcher, Chat Back/Forward nav, ปิด PNS จาก UI, ลบไอคอนดาว AI Slop ทั้งหมด, เชื่อม LSP `didOpen/didChange/didSave/didClose`, live Issues Navigator, ConPTY `Resize()`, `wordWrap`/`clearConsoleBeforeRun`, `V2550ParityTests` + Inno Setup SmokeTest
+
+---
+
+*(รายการประวัติเดิมเมื่อ 21 พ.ย. 2026 @ `ef4794d` เก็บไว้ด้านล่างเพื่ออ้างอิง)*
 
 ตรวจเมื่อ 21 พ.ย. 2026 เทียบกับโค้ด macOS ใน `MicroCode/` ของ repo นี้ (branch `windows/native-port` @ `ef4794d`)
 

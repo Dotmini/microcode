@@ -250,7 +250,7 @@ namespace MicroCode.Views
                 catch (UriFormatException) { _logo = null; }
                 catch (NotSupportedException) { _logo = null; }
             }
-            if (_logo == null) return Sym.Icon("sparkles", size, Theme.Current.Primary);
+            if (_logo == null) return Sym.Icon("terminal", size, Theme.Current.Primary);
             var img = new System.Windows.Controls.Image { Source = _logo, Width = size, Height = size, VerticalAlignment = VerticalAlignment.Center };
             RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
             return img;

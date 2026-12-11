@@ -511,9 +511,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Self-terminate if the parent (the MicroCode app) goes away. Covers the
-/// non-graceful paths the Swift side can't: app crash, force-quit, SIGKILL —
-/// after which we'd be re-parented to launchd (PID 1) and spin forever.
+/// Self-terminate if the parent (the MicroCode app) goes away.
+#[cfg(unix)]
 fn spawn_parent_watchdog() {
     // The launcher passes its PID; treat absence as "no watchdog requested".
     let want_ppid: Option<i32> = std::env::var("MICROCODE_PARENT_PID")
@@ -538,6 +537,42 @@ fn spawn_parent_watchdog() {
                 eprintln!(
                     "[watchdog] parent gone (ppid={ppid}, start={start_ppid}); exiting to avoid orphaned CPU spin"
                 );
+                std::process::exit(0);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+fn spawn_parent_watchdog() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+    let Some(want_pid) = std::env::var("MICROCODE_PARENT_PID")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&p| p > 0)
+    else {
+        return;
+    };
+
+    tokio::spawn(async move {
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, want_pid) };
+        if handle.is_null() {
+            return;
+        }
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let status = unsafe { WaitForSingleObject(handle, 0) };
+            if status != WAIT_TIMEOUT {
+                unsafe { CloseHandle(handle) };
+                eprintln!("[watchdog] parent PID {want_pid} exited; shutting down backend");
                 std::process::exit(0);
             }
         }
@@ -2031,21 +2066,24 @@ mod handlers {
 
     /// Stop the preview agent process
     pub async fn preview_stop_agent() -> impl IntoResponse {
-        use std::io::Write;
-        use std::os::unix::net::UnixStream;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::net::UnixStream;
 
-        let socket_path = "/tmp/microcode_preview.sock";
+            let socket_path = "/tmp/microcode_preview.sock";
 
-        // Send shutdown message
-        if let Ok(mut stream) = UnixStream::connect(socket_path) {
-            let msg = r#"{"type":"Shutdown"}"#;
-            let len = msg.len() as u32;
-            let _ = stream.write_all(&len.to_le_bytes());
-            let _ = stream.write_all(msg.as_bytes());
+            // Send shutdown message
+            if let Ok(mut stream) = UnixStream::connect(socket_path) {
+                let msg = r#"{"type":"Shutdown"}"#;
+                let len = msg.len() as u32;
+                let _ = stream.write_all(&len.to_le_bytes());
+                let _ = stream.write_all(msg.as_bytes());
+            }
+
+            // Remove socket file
+            let _ = std::fs::remove_file(socket_path);
         }
-
-        // Remove socket file
-        let _ = std::fs::remove_file(socket_path);
 
         Json(serde_json::json!({
             "success": true,

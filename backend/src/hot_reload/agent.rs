@@ -27,6 +27,20 @@ const RTLD_NOW: i32 = 0x2;
 #[cfg(unix)]
 const RTLD_LOCAL: i32 = 0x4;
 
+#[cfg(not(unix))]
+const RTLD_NOW: i32 = 0x2;
+#[cfg(not(unix))]
+const RTLD_LOCAL: i32 = 0x4;
+
+#[cfg(not(unix))]
+unsafe fn dlopen(_filename: *const c_char, _flags: i32) -> *mut c_void { std::ptr::null_mut() }
+#[cfg(not(unix))]
+unsafe fn dlsym(_handle: *mut c_void, _symbol: *const c_char) -> *mut c_void { std::ptr::null_mut() }
+#[cfg(not(unix))]
+unsafe fn dlclose(_handle: *mut c_void) -> i32 { 0 }
+#[cfg(not(unix))]
+unsafe fn dlerror() -> *const c_char { b"Dynamic hot-reload is Unix-only\0".as_ptr() as *const c_char }
+
 /// Loaded module with version tracking
 pub struct LoadedModule {
     /// Handle from dlopen

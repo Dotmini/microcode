@@ -102,12 +102,49 @@ namespace MicroCode.Views
         }
     }
 
+    /// <summary>Port of macOS Sources/MicroCodeAgentKit/LiveServerURLExtractor.swift: extracts real dev-server URLs
+    /// while ignoring HTTP_PROXY/HTTPS_PROXY/curl noise and reserved MicroCode/Ollama ports.</summary>
+    public static class LiveServerURLExtractor
+    {
+        static readonly Regex AnsiRe = new Regex(@"\x1B\[[0-9;?]*[A-Za-z]", RegexOptions.Compiled);
+        static readonly Regex UrlRe = new Regex(@"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})(/[^\s'""<>]*)?", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        static readonly Regex BannerPortRe = new Regex(@"(?:listening|serving|running|started|ready)\s+(?:on|at)\s+(?:https?://[^\s:]+:|port\s+|:\s*)(\d{2,5})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        static readonly Regex ProxyNoiseRe = new Regex(@"\b(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy)\s*=", RegexOptions.Compiled);
+        static readonly Regex ErrorNoiseRe = new Regex(@"(?:\bcurl:\s*\(\d+\)|\bconnection\s+refused\b|\bfailed\s+to\s+connect\b|\bECONNREFUSED\b|\bERR_CONNECTION_REFUSED\b)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        public static bool IsReservedPort(int port)
+        {
+            return (port >= 8470 && port <= 8515) || port == 18888 || port == 11434 || port <= 0 || port > 65535;
+        }
+
+        public static string Extract(string rawLine)
+        {
+            if (string.IsNullOrEmpty(rawLine)) return null;
+            string line = AnsiRe.Replace(rawLine, "").Trim();
+            if (line.Length == 0 || ProxyNoiseRe.IsMatch(line) || ErrorNoiseRe.IsMatch(line)) return null;
+            var m = UrlRe.Match(line);
+            if (m.Success)
+            {
+                int port;
+                if (int.TryParse(m.Groups[1].Value, out port) && !IsReservedPort(port))
+                    return "http://localhost:" + port + (m.Groups[2].Success ? m.Groups[2].Value : "/");
+            }
+            var bm = BannerPortRe.Match(line);
+            if (bm.Success)
+            {
+                int port;
+                if (int.TryParse(bm.Groups[1].Value, out port) && !IsReservedPort(port))
+                    return "http://localhost:" + port + "/";
+            }
+            return null;
+        }
+    }
+
     /// <summary>Runs the workspace dev server (package.json "dev"/"start"/"serve") and watches its output for the local URL.</summary>
     public class DevServer
     {
         public static DevServer Current;
-        static readonly Regex UrlRe = new Regex(@"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})(/[^\s'""]*)?", RegexOptions.IgnoreCase);
-        static readonly Regex AnsiRe = new Regex(@"\x1B\[[0-9;?]*[A-Za-z]");
+        static readonly Regex AnsiRe = new Regex(@"\x1B\[[0-9;?]*[A-Za-z]", RegexOptions.Compiled);
 
         Process _p;
         readonly StringBuilder _log = new StringBuilder();
@@ -173,9 +210,9 @@ namespace MicroCode.Views
             string line = AnsiRe.Replace(raw, "");
             Append(line + "\n");
             if (Url != null) return;
-            var m = UrlRe.Match(line);
-            if (!m.Success) return;
-            Url = "http://localhost:" + m.Groups[1].Value + (m.Groups[2].Success ? m.Groups[2].Value : "/");
+            string extracted = LiveServerURLExtractor.Extract(line);
+            if (extracted == null) return;
+            Url = extracted;
             if (UrlFound != null) UrlFound(Url);
         }
 

@@ -539,7 +539,7 @@ namespace MicroCode.Views
             }
             else
             {
-                row.Children.Add(Sym.Icon(AIConfig.Mode == "local" ? "desktopcomputer" : AIConfig.Mode == "cloud" ? "sparkles" : "key", compact ? 10.5 : 11.5, t.Primary));
+                row.Children.Add(Sym.Icon(AIConfig.Mode == "local" ? "desktopcomputer" : AIConfig.Mode == "cloud" ? "globe" : "key", compact ? 10.5 : 11.5, t.Primary));
                 row.Children.Add(V.Shrink(V.T(AIConfig.ModelDisplayName, compact ? 10 : 11, FontWeights.Medium, minimal ? t.Secondary : t.P(0.9))));
             }
             row.Children.Add(Sym.Icon("chevron.down", 7.5, t.S(0.8), FontWeights.SemiBold));
@@ -892,7 +892,7 @@ namespace MicroCode.Views
             if (_messages.Count == 0)
             {
                 var col = V.VLead(14); col.Align = Cross.Stretch; col.Margin = new Thickness(12, 18, 12, 0);
-                var intro = V.VLead(5, V.H(6, Sym.Icon("sparkles", 12, t.Secondary, FontWeights.Medium), V.T(_agentMode ? "Notebook Agent" : "Notebook Assistant", 13, FontWeights.SemiBold, t.Primary)),
+                var intro = V.VLead(5, V.H(6, Sym.Icon("terminal", 12, t.Secondary, FontWeights.Medium), V.T(_agentMode ? "Notebook Agent" : "Notebook Assistant", 13, FontWeights.SemiBold, t.Primary)),
                     V.Self(V.Wrap(V.T(_agentMode ? "Inspects, edits, creates, and executes cells across languages with full workspace tool access." : "Answers questions and drafts code blocks ready to insert into any cell.", 11.5, FontWeights.Normal, t.Secondary), TextAlignment.Left), Cross.Stretch));
                 intro.Align = Cross.Stretch; intro.Margin = new Thickness(4, 0, 4, 0);
                 col.Children.Add(intro);
@@ -932,7 +932,7 @@ namespace MicroCode.Views
                 return bubble;
             }
             var col = V.VLead(8); col.Align = Cross.Stretch;
-            var head = V.H(5, Sym.Icon(AIConfig.Mode == "local" ? "desktopcomputer" : AIConfig.Mode == "cloud" ? "sparkles" : "key", 11.5, t.Secondary), V.Shrink(V.T(m.ModelLabel.Length == 0 ? "Assistant" : m.ModelLabel, 11, FontWeights.Medium, t.Secondary)), V.T("· " + (m.IsAgentTurn ? "Agent" : "Ask"), 10.5, FontWeights.Normal, t.S(0.65)), V.Sp(4));
+            var head = V.H(5, Sym.Icon(AIConfig.Mode == "local" ? "desktopcomputer" : AIConfig.Mode == "cloud" ? "globe" : "key", 11.5, t.Secondary), V.Shrink(V.T(m.ModelLabel.Length == 0 ? "Assistant" : m.ModelLabel, 11, FontWeights.Medium, t.Secondary)), V.T("· " + (m.IsAgentTurn ? "Agent" : "Ask"), 10.5, FontWeights.Normal, t.S(0.65)), V.Sp(4));
             if (m.Content.Length > 0)
             {
                 var copyIcon = Sym.Icon("doc.on.doc", 9.5, t.Secondary);

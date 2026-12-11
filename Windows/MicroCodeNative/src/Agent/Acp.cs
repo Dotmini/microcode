@@ -376,6 +376,9 @@ namespace MicroCode.Views
             if (string.IsNullOrWhiteSpace(ws) || !Directory.Exists(ws)) return "";
             int budget = maxChars > 0 ? maxChars : 8000;
             string root = Path.GetFullPath(ws);
+            string nativeMap;
+            if (NativeCoreBridge.TryBuildRepoMap(root, 160, budget, out nativeMap) && !string.IsNullOrEmpty(nativeMap))
+                return nativeMap.TrimEnd();
             List<string> files = EnumerateSourceFiles(root, 1500);
             var sb = new StringBuilder();
             sb.AppendLine("# RepoMap (" + files.Count + " indexed files)");
@@ -415,6 +418,25 @@ namespace MicroCode.Views
             if (string.IsNullOrWhiteSpace(ws) || !Directory.Exists(ws) || string.IsNullOrWhiteSpace(query)) return hits;
             int max = limit > 0 ? limit : 20;
             string root = Path.GetFullPath(ws);
+            List<Dictionary<string, object>> nativeHits;
+            if (NativeCoreBridge.TryCodebaseSearch(root, query.Trim(), max, out nativeHits) && nativeHits != null)
+            {
+                for (int i = 0; i < nativeHits.Count; i++)
+                {
+                    var d = nativeHits[i];
+                    var hit = new CodeSearchHit
+                    {
+                        FilePath = DJ.Str(d, "file") ?? "",
+                        Line = (int)(DJ.Num(d, "line") ?? 1),
+                        Snippet = DJ.Str(d, "snippet") ?? "",
+                        Score = DJ.Num(d, "score") ?? 0
+                    };
+                    var symsArr = DJ.Arr(d, "symbols");
+                    if (symsArr != null && symsArr.Count > 0) hit.Symbol = Convert.ToString(symsArr[0]) ?? "";
+                    hits.Add(hit);
+                }
+                return hits;
+            }
             string q = query.Trim();
             string[] terms = q.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
             List<string> files = EnumerateSourceFiles(root, 1500);
@@ -666,31 +688,169 @@ namespace MicroCode.Views
             get { return Environment.OSVersion.Platform == PlatformID.Win32NT && Type.GetType("Mono.Runtime") == null; }
         }
 
+        static readonly HashSet<string> DeniedProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "consent", "CredentialUIBroker", "SecHealthUI", "1Password", "Bitwarden", "KeePassXC", "KeePass", "LogonUI"
+        };
+
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out NativeWin32.RECT lpRect);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out NativeWin32.POINT lpPoint);
+        delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        static bool IsForegroundBlocked(out string blockedProc)
+        {
+            blockedProc = null;
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero) return false;
+                uint pid;
+                GetWindowThreadProcessId(fg, out pid);
+                if (pid == 0) return false;
+                string pname = Process.GetProcessById((int)pid).ProcessName;
+                if (DeniedProcesses.Contains(pname)) { blockedProc = pname; return true; }
+            }
+            catch { }
+            return false;
+        }
+
+        public static string ListWindows(string filter)
+        {
+            if (!IsSupported) return "Windows UI enumeration requires Windows.";
+            var sb = new StringBuilder();
+            int count = 0;
+            IntPtr fg = GetForegroundWindow();
+            EnumWindows((hWnd, lp) =>
+            {
+                if (count >= 60 || !IsWindowVisible(hWnd)) return true;
+                var titleSb = new StringBuilder(256);
+                GetWindowTextW(hWnd, titleSb, 256);
+                string title = titleSb.ToString().Trim();
+                if (title.Length == 0) return true;
+                uint pid; GetWindowThreadProcessId(hWnd, out pid);
+                string proc = "";
+                try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                if (DeniedProcesses.Contains(proc)) return true;
+                if (!string.IsNullOrWhiteSpace(filter) &&
+                    title.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0 &&
+                    proc.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) return true;
+                NativeWin32.RECT r;
+                GetWindowRect(hWnd, out r);
+                int w = Math.Max(0, r.Right - r.Left), h = Math.Max(0, r.Bottom - r.Top);
+                if (w < 40 || h < 40) return true;
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0}] {1}{2} — \"{3}\" ({4},{5} {6}x{7})",
+                    ++count, proc, hWnd == fg ? " [ACTIVE]" : "", title, r.Left, r.Top, w, h));
+                return true;
+            }, IntPtr.Zero);
+            return count == 0 ? "No visible application windows matched." : sb.ToString().TrimEnd();
+        }
+
+        public static string Observe(string filter)
+        {
+            string blocked;
+            if (IsForegroundBlocked(out blocked))
+                return "BLOCKED: Foreground process '" + blocked + "' is on the security denylist (credentials/UAC/password manager).";
+            int sw = NativeWin32.GetSystemMetrics(NativeWin32.SM_CXSCREEN);
+            int sh = NativeWin32.GetSystemMetrics(NativeWin32.SM_CYSCREEN);
+            return "Desktop: " + sw + "x" + sh + "\nVisible Windows:\n" + ListWindows(filter);
+        }
+
         public static bool Screenshot(string outPath)
         {
             if (!IsSupported || string.IsNullOrWhiteSpace(outPath)) return false;
+            string blocked;
+            if (IsForegroundBlocked(out blocked)) return false;
             string full = Path.GetFullPath(outPath);
             Directory.CreateDirectory(Path.GetDirectoryName(full));
-
             if (full.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
             {
-                string tmpBmp = full + ".tmp.bmp";
-                if (!CaptureDesktopBmp(tmpBmp)) return false;
-                try
-                {
-                    if (ConvertBmpToPngViaPowerShell(tmpBmp, full))
-                    {
-                        try { File.Delete(tmpBmp); } catch { }
-                        return File.Exists(full);
-                    }
-                    // Fallback: keep BMP bytes if PowerShell conversion unavailable
-                    File.Copy(tmpBmp, full, true);
-                    try { File.Delete(tmpBmp); } catch { }
-                    return File.Exists(full);
-                }
-                catch { return false; }
+                // Fast ~10ms in-process GDI BitBlt -> WPF PngBitmapEncoder (eliminates powershell.exe spawn!)
+                if (CaptureDesktopPngInProcess(full)) return File.Exists(full);
             }
             return CaptureDesktopBmp(full);
+        }
+
+        static bool CaptureDesktopPngInProcess(string pngPath)
+        {
+            IntPtr hdcScreen = IntPtr.Zero, hdcMem = IntPtr.Zero, hBitmap = IntPtr.Zero, hOld = IntPtr.Zero;
+            try
+            {
+                int left = NativeWin32.GetSystemMetrics(NativeWin32.SM_XVIRTUALSCREEN);
+                int top = NativeWin32.GetSystemMetrics(NativeWin32.SM_YVIRTUALSCREEN);
+                int width = NativeWin32.GetSystemMetrics(NativeWin32.SM_CXVIRTUALSCREEN);
+                int height = NativeWin32.GetSystemMetrics(NativeWin32.SM_CYVIRTUALSCREEN);
+                if (width <= 0 || height <= 0)
+                {
+                    left = 0; top = 0;
+                    width = NativeWin32.GetSystemMetrics(NativeWin32.SM_CXSCREEN);
+                    height = NativeWin32.GetSystemMetrics(NativeWin32.SM_CYSCREEN);
+                }
+                if (width <= 0 || height <= 0) return false;
+                hdcScreen = NativeWin32.GetDC(IntPtr.Zero);
+                hdcMem = NativeWin32.CreateCompatibleDC(hdcScreen);
+                hBitmap = NativeWin32.CreateCompatibleBitmap(hdcScreen, width, height);
+                hOld = NativeWin32.SelectObject(hdcMem, hBitmap);
+                if (!NativeWin32.BitBlt(hdcMem, 0, 0, width, height, hdcScreen, left, top, NativeWin32.SRCCOPY)) return false;
+
+                var bmpSrc = System.Windows.Interop.Imaging.CreateBitmapSourceFromHBitmap(
+                    hBitmap, IntPtr.Zero, System.Windows.Int32Rect.Empty,
+                    System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
+                bmpSrc.Freeze();
+                var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bmpSrc));
+                using (var fs = new FileStream(pngPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    enc.Save(fs);
+                return true;
+            }
+            catch { return false; }
+            finally
+            {
+                if (hOld != IntPtr.Zero && hdcMem != IntPtr.Zero) NativeWin32.SelectObject(hdcMem, hOld);
+                if (hBitmap != IntPtr.Zero) NativeWin32.DeleteObject(hBitmap);
+                if (hdcMem != IntPtr.Zero) NativeWin32.DeleteDC(hdcMem);
+                if (hdcScreen != IntPtr.Zero) NativeWin32.ReleaseDC(IntPtr.Zero, hdcScreen);
+            }
+        }
+
+        public static bool Scroll(int x, int y, int delta)
+        {
+            string blocked;
+            if (!IsSupported || IsForegroundBlocked(out blocked)) return false;
+            try
+            {
+                NativeWin32.POINT prev; bool hasPrev = GetCursorPos(out prev);
+                NativeWin32.SetCursorPos(x, y);
+                NativeWin32.mouse_event(0x0800 /* MOUSEEVENTF_WHEEL */, 0, 0, (uint)(delta == 0 ? -360 : delta), UIntPtr.Zero);
+                if (hasPrev) NativeWin32.SetCursorPos(prev.X, prev.Y);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool Drag(int x1, int y1, int x2, int y2)
+        {
+            string blocked;
+            if (!IsSupported || IsForegroundBlocked(out blocked)) return false;
+            try
+            {
+                NativeWin32.POINT prev; bool hasPrev = GetCursorPos(out prev);
+                NativeWin32.SetCursorPos(x1, y1);
+                NativeWin32.mouse_event(NativeWin32.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                for (int step = 1; step <= 8; step++)
+                {
+                    NativeWin32.SetCursorPos(x1 + (x2 - x1) * step / 8, y1 + (y2 - y1) * step / 8);
+                    Thread.Sleep(12);
+                }
+                NativeWin32.mouse_event(NativeWin32.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                if (hasPrev) NativeWin32.SetCursorPos(prev.X, prev.Y);
+                return true;
+            }
+            catch { return false; }
         }
 
         static bool CaptureDesktopBmp(string bmpPath)
@@ -774,25 +934,13 @@ namespace MicroCode.Views
             }
         }
 
-        static bool ConvertBmpToPngViaPowerShell(string bmpPath, string pngPath)
-        {
-            string script = "Add-Type -AssemblyName System.Drawing; $b = [System.Drawing.Bitmap]::FromFile('" + bmpPath.Replace("'", "''") + "'); $b.Save('" + pngPath.Replace("'", "''") + "', [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose()";
-            var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -Command \"" + script.Replace("\"", "\\\"") + "\"");
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            using (var p = Process.Start(psi))
-            {
-                if (p == null) return false;
-                p.WaitForExit(10000);
-                return p.ExitCode == 0;
-            }
-        }
-
         public static bool Click(int x, int y, string button, int clicks)
         {
-            if (!IsSupported) return false;
+            string blocked;
+            if (!IsSupported || IsForegroundBlocked(out blocked)) return false;
             try
             {
+                NativeWin32.POINT prev; bool hasPrev = GetCursorPos(out prev);
                 NativeWin32.SetCursorPos(x, y);
                 uint downFlag = NativeWin32.MOUSEEVENTF_LEFTDOWN;
                 uint upFlag = NativeWin32.MOUSEEVENTF_LEFTUP;
@@ -807,6 +955,7 @@ namespace MicroCode.Views
                     NativeWin32.mouse_event(upFlag, 0, 0, 0, UIntPtr.Zero);
                     if (i + 1 < count) Thread.Sleep(40);
                 }
+                if (hasPrev) NativeWin32.SetCursorPos(prev.X, prev.Y);
                 return true;
             }
             catch { return false; }
@@ -814,7 +963,9 @@ namespace MicroCode.Views
 
         public static bool TypeText(string text)
         {
-            if (!IsSupported || string.IsNullOrEmpty(text)) return IsSupported && string.IsNullOrEmpty(text);
+            string blocked;
+            if (!IsSupported || IsForegroundBlocked(out blocked)) return false;
+            if (string.IsNullOrEmpty(text)) return true;
             try
             {
                 var inputs = new List<NativeWin32.INPUT>(text.Length * 2);
@@ -833,7 +984,8 @@ namespace MicroCode.Views
 
         public static bool SendKey(string keyCombo)
         {
-            if (!IsSupported || string.IsNullOrWhiteSpace(keyCombo)) return false;
+            string blocked;
+            if (!IsSupported || string.IsNullOrWhiteSpace(keyCombo) || IsForegroundBlocked(out blocked)) return false;
             try
             {
                 string[] parts = keyCombo.Split(new[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
@@ -937,6 +1089,12 @@ namespace MicroCode.Views
             public const uint INPUT_KEYBOARD = 1;
             public const uint KEYEVENTF_KEYUP = 0x0002;
             public const uint KEYEVENTF_UNICODE = 0x0004;
+
+            [StructLayout(LayoutKind.Sequential)]
+            public struct RECT { public int Left, Top, Right, Bottom; }
+
+            [StructLayout(LayoutKind.Sequential)]
+            public struct POINT { public int X, Y; }
 
             [StructLayout(LayoutKind.Sequential)]
             public struct BITMAPINFOHEADER

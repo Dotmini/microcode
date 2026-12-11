@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 #[repr(C)]
 struct VMConfigRef(*mut c_void);
 
+#[cfg(target_os = "macos")]
 #[link(name = "vm_bridge", kind = "static")]
 extern "C" {
     fn create_vm_config(
@@ -17,6 +18,19 @@ extern "C" {
     fn start_vm(config: *mut c_void) -> bool;
     fn stop_vm();
 }
+
+#[cfg(not(target_os = "macos"))]
+unsafe fn create_vm_config(_k: *const i8, _i: *const i8, _c: *const i8) -> *mut c_void {
+    std::ptr::null_mut()
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn configure_shared_directory(_cfg: *mut c_void, _h: *const i8, _m: *const i8) {}
+#[cfg(not(target_os = "macos"))]
+unsafe fn register_console_callback(_cb: extern "C" fn(*const i8)) {}
+#[cfg(not(target_os = "macos"))]
+unsafe fn start_vm(_cfg: *mut c_void) -> bool { false }
+#[cfg(not(target_os = "macos"))]
+unsafe fn stop_vm() {}
 
 // Rust callback wrapper
 extern "C" fn console_callback_wrapper(data: *const i8) {

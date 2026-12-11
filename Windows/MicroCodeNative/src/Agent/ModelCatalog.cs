@@ -223,7 +223,8 @@ namespace MicroCode.Views
                         _live.Remove(key); st.State = "offline"; st.LastError = null; st.Source = null; st.FetchedThisSession = false;
                         break;
                     case "noListEndpoint":
-                        _live.Remove(key); st.State = "notLive"; st.LastError = null; st.Source = null; st.FetchedThisSession = false;
+                        // Preserve curated official API models (e.g., Perplexity, MiniMax) instead of wiping to OFFLINE
+                        st.State = "curated"; st.LastSuccess = DateTime.UtcNow; st.LastError = null; st.Source = "Curated Official API"; st.FetchedThisSession = true;
                         break;
                     default:
                         st.LastError = outcome.Error ?? "Request failed";
@@ -572,7 +573,7 @@ namespace MicroCode.Views
             var seen = new HashSet<string>();
             bool any = false;
             RowsResult last = null;
-            foreach (var version in new[] { "v1beta", "v1alpha" })
+            foreach (var version in new[] { "v1beta" })
             {
                 var res = await FetchRows("https://generativelanguage.googleapis.com/" + version + "/models?pageSize=1000",
                     new Dictionary<string, string> { { "Accept", "application/json" }, { "x-goog-api-key", apiKey } }, 12, "gemini");
@@ -629,7 +630,7 @@ namespace MicroCode.Views
         {
             string l = (id ?? "").ToLowerInvariant();
             if (Regex.IsMatch(l, "^(dall-e|whisper|tts|text-embedding|omni-moderation|text-moderation|babbage|davinci|gpt-image|chatgpt-image|sora)")) return false;
-            if (l.Contains("computer-use")) return false;
+            if (l.Contains("computer-use") || l.Contains("-codex") || l.StartsWith("codex-") || l == "o1-pro" || l == "o3-pro" || l == "gpt-5-pro") return false;
             var t = NameTokens(l);
             if (t.Contains("realtime") || t.Contains("transcribe")) return false;
             return IsChatModel(l);

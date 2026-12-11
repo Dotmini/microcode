@@ -43,7 +43,11 @@ impl TerminalManager {
             pixel_height: 0,
         };
 
-        let mut cmd = CommandBuilder::new(std::env::var("SHELL").unwrap_or("bash".to_string()));
+        #[cfg(windows)]
+        let default_shell = std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".to_string());
+        #[cfg(not(windows))]
+        let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "bash".to_string());
+        let mut cmd = CommandBuilder::new(default_shell);
         cmd.env_remove("MICROCODE_LOCAL_API_TOKEN");
         let pair = pty_system.openpty(size)?;
 

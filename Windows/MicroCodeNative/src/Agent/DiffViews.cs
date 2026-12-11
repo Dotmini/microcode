@@ -81,6 +81,30 @@ namespace MicroCode.Views
 
         static List<Op> Ops(string[] a, string[] b)
         {
+            // Fast native Rust Myers path when microcode_core.dll is loaded
+            if (NativeCoreBridge.IsAvailable && (a.Length + b.Length) > 64)
+            {
+                Dictionary<string, object> nativeDiff;
+                if (NativeCoreBridge.TryDiffLines(string.Join("\n", a), string.Join("\n", b), out nativeDiff))
+                {
+                    var rawOps = DJ.Arr(nativeDiff, "ops");
+                    if (rawOps != null && rawOps.Count > 0)
+                    {
+                        var nativeList = new List<Op>(rawOps.Count);
+                        foreach (var item in rawOps)
+                        {
+                            var d = item as Dictionary<string, object>;
+                            if (d == null) continue;
+                            string kind = DJ.Str(d, "op") ?? "equal";
+                            int type = kind == "delete" ? 1 : (kind == "insert" ? 2 : 0);
+                            int oldL = (int)(DJ.Num(d, "old_line") ?? 0);
+                            int newL = (int)(DJ.Num(d, "new_line") ?? 0);
+                            nativeList.Add(new Op { Type = type, A = Math.Max(0, oldL - 1), B = Math.Max(0, newL - 1) });
+                        }
+                        if (nativeList.Count > 0) return nativeList;
+                    }
+                }
+            }
             int pre = 0;
             while (pre < a.Length && pre < b.Length && a[pre] == b[pre]) pre++;
             int suf = 0;

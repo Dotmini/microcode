@@ -1,4 +1,4 @@
-# Packages a build.cmd output folder into the Windows release assets:
+﻿# Packages a build.cmd output folder into the Windows release assets:
 #   Dotmini_MicroCode_Windows_x64_Setup.exe   per-user Inno Setup installer (no admin)
 #   Dotmini_MicroCode_Windows_x64.zip         portable MicroCode.exe + config + icon
 #   SHA256SUMS-windows.txt                    "<sha256>  <file>" for both (the in-app updater verifies against it)
@@ -31,9 +31,9 @@ elseif ($core -match '^\d+\.\d+\.\d+\.\d+$') { $numeric = $core }
 else { $numeric = '0.0.0.0' }
 Write-Host "Packaging MicroCode $Version (file version $numeric) from $build"
 
-foreach ($f in @('MicroCode.exe', 'MicroCode.exe.config')) {
-    if (-not (Test-Path (Join-Path $build $f))) { throw "missing $f in $build (run build.cmd first)" }
-}
+if (-not (Test-Path (Join-Path $build 'MicroCode.exe'))) { throw "missing MicroCode.exe in $build (run build.cmd or dotnet publish first)" }
+$hasConfig = (Test-Path (Join-Path $build 'MicroCode.exe.config')) -or (Test-Path (Join-Path $build 'MicroCode.runtimeconfig.json'))
+if (-not $hasConfig) { throw "missing MicroCode.exe.config or MicroCode.runtimeconfig.json in $build" }
 
 # ── optional code signing ──────────────────────────────────────────────────
 $sign = -not [string]::IsNullOrEmpty($env:WINDOWS_CERT_PFX_BASE64)
@@ -91,10 +91,10 @@ finally {
 $setup = Join-Path $dist $setupName
 if (-not (Test-Path $setup)) { throw "installer not produced: $setup" }
 
-# ── portable zip ───────────────────────────────────────────────────────────
+# ── portable zip (includes MicroCode.exe, microcode_core.dll, BuiltinSkills\, and .NET 8 runtime files if present) ──
 $zip = Join-Path $dist $zipName
-$files = @('MicroCode.exe', 'MicroCode.exe.config', 'MicroCode.ico') | ForEach-Object { Join-Path $build $_ } | Where-Object { Test-Path $_ }
-Compress-Archive -Path $files -DestinationPath $zip -Force
+$items = Get-ChildItem -Path $build | Where-Object { $_.Name -ne 'obj' -and $_.Extension -ne '.pdb' -and $_.Name -notlike '*Tests.exe' }
+Compress-Archive -Path ($items | ForEach-Object { $_.FullName }) -DestinationPath $zip -Force
 
 # ── checksums (LF line endings so `sha256sum -c` works too) ─────────────────
 $lines = foreach ($n in @($zipName, $setupName)) {
@@ -120,6 +120,12 @@ if ($SmokeTest) {
     }
     Install-Once 'first'
     Assert (Test-Path $exe) "MicroCode.exe installed per-user in $installDir"
+    if (Test-Path (Join-Path $build 'microcode_core.dll')) {
+        Assert (Test-Path (Join-Path $installDir 'microcode_core.dll')) 'Rust microcode_core.dll installed'
+    }
+    if (Test-Path (Join-Path $build 'BuiltinSkills')) {
+        Assert (Test-Path (Join-Path $installDir 'BuiltinSkills')) 'BuiltinSkills bundled in install dir'
+    }
     $vi = (Get-Item $exe).VersionInfo
     Assert ($vi.ProductVersion -eq $Version) "exe product version is $Version (got $($vi.ProductVersion))"
     Assert ($vi.FileVersion -eq $numeric) "exe file version is $numeric (got $($vi.FileVersion))"

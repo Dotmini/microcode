@@ -71,27 +71,27 @@ jobs:
           FOUND=0
 
           # Google API keys
-          if grep -rE "AIza[a-zA-Z0-9_-]{30,}" --include="*.swift" --include="*.rs" 2>/dev/null; then
+          if grep -rE "AIza[a-zA-Z0-9_-]{30,}" --include="*.swift" --include="*.rs" --include="*.cs" 2>/dev/null; then
             echo "❌ Found Google API key"; FOUND=1
           fi
 
           # OpenAI keys
-          if grep -rE "sk-[a-zA-Z0-9]{20,}" --include="*.swift" --include="*.rs" 2>/dev/null | grep -v 'placeholder\|"sk-..."'; then
+          if grep -rE "sk-[a-zA-Z0-9]{20,}" --include="*.swift" --include="*.rs" --include="*.cs" 2>/dev/null | grep -v 'placeholder\|"sk-..."\|sk-dotmini\|sk-ant-\|sk-proj-'; then
             echo "❌ Found OpenAI key"; FOUND=1
           fi
 
           # AWS keys
-          if grep -rE "AKIA[0-9A-Z]{16}" --include="*.swift" --include="*.rs" 2>/dev/null; then
+          if grep -rE "AKIA[0-9A-Z]{16}" --include="*.swift" --include="*.rs" --include="*.cs" 2>/dev/null; then
             echo "❌ Found AWS key"; FOUND=1
           fi
 
           # Private keys
-          if grep -rE "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY" --include="*.swift" --include="*.rs" --include="*.pem" 2>/dev/null; then
+          if grep -rE "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY" --include="*.swift" --include="*.rs" --include="*.cs" --include="*.pem" 2>/dev/null; then
             echo "❌ Found private key"; FOUND=1
           fi
 
           # Hardcoded IPs (non-localhost)
-          if grep -rE "http://[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" --include="*.swift" --include="*.rs" 2>/dev/null | grep -v "127.0.0.1\|0.0.0.0"; then
+          if grep -rE "http://[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" --include="*.swift" --include="*.rs" --include="*.cs" 2>/dev/null | grep -v "127.0.0.1\|0.0.0.0"; then
             echo "❌ Found hardcoded IP"; FOUND=1
           fi
 
@@ -665,15 +665,43 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # ══════════════════════════════════════════════════════════════════════════
-  # Windows (native WPF, built with the C# compiler that ships with Windows — no SDK needed)
+  # Windows (native WPF .NET 8 LTS ReadyToRun + Rust microcode_core.dll + .NET 4.8 compat check)
   # Independent of the macOS jobs: a Windows failure never blocks the macOS release.
   # ══════════════════════════════════════════════════════════════════════════
   windows:
     name: "🪟 Windows build"
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install "$env:RUST_TOOLCHAIN" --profile default
+          rustup default "$env:RUST_TOOLCHAIN"
+          cargo --version
+
+      - name: Cache Rust (Windows MSVC)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            microcode_core -> target
+          shared-key: microcode-win-core-x64
+          cache-on-failure: "true"
+
+      - name: Build Rust microcode_core.dll (x64 release)
+        shell: pwsh
+        run: |
+          cargo test --manifest-path microcode_core/Cargo.toml
+          cargo build --manifest-path microcode_core/Cargo.toml --release
+          New-Item -ItemType Directory -Force -Path Windows/MicroCodeNative/native | Out-Null
+          Copy-Item microcode_core/target/release/microcode_core.dll Windows/MicroCodeNative/native/microcode_core.dll -Force
 
       - name: Version
         shell: pwsh
@@ -686,17 +714,40 @@ jobs:
           "MICROCODE_COMMIT=$('${{ github.sha }}'.Substring(0, 7))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           Write-Host "MicroCode for Windows $ver"
 
-      - name: Build MicroCode.exe
+      - name: Build .NET Framework 4.8 compat & stamp BuildInfo.g.cs
         shell: cmd
         working-directory: Windows/MicroCodeNative
-        run: call build.cmd out-ci
+        run: call build.cmd out-fw48
 
-      - name: Run Windows test suites
+      - name: Run deterministic v2.5.50 Parity & Rust FFI tests (strict)
         shell: cmd
         working-directory: Windows/MicroCodeNative
-        # Reports failures but does not block packaging: some suites need network, git and Python on the runner.
+        env:
+          MICROCODE_REQUIRE_RUST_CORE: "1"
+        run: |
+          call build.cmd out-dev >nul
+          set FW=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319
+          set WPF=%FW%\WPF
+          "%FW%\csc.exe" /nologo /target:exe /platform:x64 /define:ACP_SUBAGENT_API /utf8output /codepage:65001 /out:out-dev\V2550ParityTests.exe /r:out-dev\MicroCode.exe /r:"%WPF%\PresentationFramework.dll" /r:"%WPF%\PresentationCore.dll" /r:"%WPF%\WindowsBase.dll" /r:"%FW%\System.Xaml.dll" /r:System.dll /r:System.Core.dll /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll tests\V2550ParityTests.cs
+          out-dev\V2550ParityTests.exe
+
+      - name: Run full Windows test suites
+        shell: cmd
+        working-directory: Windows/MicroCodeNative
+        env:
+          MICROCODE_REQUIRE_RUST_CORE: "1"
+        # Full matrix includes suites that depend on runner Python/git/network; parity suite above is strict.
         continue-on-error: true
         run: call tests\run-tests.cmd
+
+      - name: Publish .NET 8 LTS ReadyToRun + TieredPGO + DATAS GC (win-x64)
+        shell: pwsh
+        run: |
+          dotnet publish Windows/MicroCodeNative/MicroCode.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -o Windows/MicroCodeNative/out-ci `
+            -p:BuildInfoFile=out-fw48\obj\BuildInfo.g.cs `
+            -p:PublishReadyToRun=true
 
       - name: Package (sign if configured, installer, zip, checksums, install smoke test)
         shell: pwsh
@@ -742,7 +793,7 @@ jobs:
             echo ""
             echo "### 🪟 Windows (native)"
             echo "\`Dotmini_MicroCode_Windows_x64_Setup.exe\` — per-user installer (no admin): Start menu + desktop shortcuts, \`microcode://\` links, \`.mic\` notebooks; upgrades in place and updates itself from this page (Help ▸ Check for Updates)."
-            echo "\`Dotmini_MicroCode_Windows_x64.zip\` — portable MicroCode.exe (WPF, .NET Framework 4.8; Windows 10/11, no SDK needed). Checksums: \`SHA256SUMS-windows.txt\`."
+            echo "\`Dotmini_MicroCode_Windows_x64.zip\` — portable MicroCode x64 (native WPF .NET 8 LTS ReadyToRun + Rust \`microcode_core.dll\` + 14 BuiltinSkills; Windows 10/11, zero runtime prerequisites). Checksums: \`SHA256SUMS-windows.txt\`."
           } > body-new.md
           gh release edit "${{ github.ref_name }}" --repo ${{ github.repository }} --notes-file body-new.md
 

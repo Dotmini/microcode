@@ -53,11 +53,11 @@ set GENCS=%GEN%\BuildInfo.g.cs
 >> "%GENCS%" echo         public const string Year = "%MCYEAR%";
 >> "%GENCS%" echo     }
 >> "%GENCS%" echo }
-"%FW%\csc.exe" /nologo /target:winexe /platform:anycpu /optimize+ /utf8output /codepage:65001 /out:"%OUT%\MicroCode.exe" ^
+"%FW%\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /debug:pdbonly /define:ACP_SUBAGENT_API /utf8output /codepage:65001 /out:"%OUT%\MicroCode.exe" ^
   /win32manifest:app.manifest %ICON% ^
   /r:"%WPF%\PresentationFramework.dll" /r:"%WPF%\PresentationCore.dll" /r:"%WPF%\WindowsBase.dll" /r:"%FW%\System.Xaml.dll" ^
   /r:"%WPF%\UIAutomationProvider.dll" /r:"%WPF%\UIAutomationTypes.dll" ^
-  /r:System.dll /r:System.Core.dll /r:System.Xml.dll /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Security.dll ^
+  /r:System.dll /r:System.Core.dll /r:System.Xml.dll /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Security.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
   /r:Microsoft.VisualBasic.dll /r:Microsoft.CSharp.dll ^
   /r:"%WINDIR%\System32\WinMetadata\Windows.Data.winmd" /r:"%WINDIR%\System32\WinMetadata\Windows.Foundation.winmd" /r:"%WINDIR%\System32\WinMetadata\Windows.Storage.winmd" ^
   /r:"%FW%\System.Runtime.dll" /r:"%FW%\System.Runtime.WindowsRuntime.dll" /r:"%FW%\System.Threading.Tasks.dll" ^
@@ -65,6 +65,17 @@ set GENCS=%GEN%\BuildInfo.g.cs
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
+)
+rem Bundle all 14 macOS BuiltinSkills next to MicroCode.exe so Windows ships identical built-in skills
+if exist "..\..\MicroCode\Resources\BuiltinSkills" (
+  if not exist "%OUT%\BuiltinSkills" mkdir "%OUT%\BuiltinSkills"
+  xcopy /E /I /Y /Q "..\..\MicroCode\Resources\BuiltinSkills\*" "%OUT%\BuiltinSkills\" >nul
+)
+rem Copy Rust native acceleration core (microcode_core.dll) if built
+if exist "..\..\microcode_core\target\release\microcode_core.dll" (
+  copy /y "..\..\microcode_core\target\release\microcode_core.dll" "%OUT%\microcode_core.dll" >nul
+) else if exist "native\microcode_core.dll" (
+  copy /y "native\microcode_core.dll" "%OUT%\microcode_core.dll" >nul
 )
 (
   echo ^<?xml version="1.0" encoding="utf-8"?^>

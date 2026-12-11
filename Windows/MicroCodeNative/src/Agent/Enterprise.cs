@@ -131,15 +131,36 @@ namespace MicroCode.Views
         static AIException NotConfigured()
         {
             if (Mode == GeminiVertex)
-                return new AIException(0, "Google Gemini Enterprise (Vertex AI) service-account sign-in is not available on Windows. Use a Custom Enterprise Gateway in front of Vertex AI, or Dotmini Cloud Enterprise.", "ai");
+                return new AIException(0, "Configure Vertex AI Project ID & Region (or run `gcloud auth application-default login`), or configure a Custom Enterprise Gateway in Settings → AI & Agent → Enterprise.", "ai");
             return new AIException(0, "No Enterprise gateway is configured. Open Settings → AI & Agent → Enterprise and enter your gateway's Base URL and key.", "ai");
         }
 
-        /// <summary>Enterprise mode → the gateway endpoint (OpenAI-compatible).</summary>
+        /// <summary>Enterprise mode → the gateway endpoint (OpenAI-compatible, including Vertex AI OpenAI endpoint via gcloud ADC).</summary>
         public static async Task<AIEndpoint> Resolve(bool forceRefresh)
         {
             if (CustomGatewayReady)
                 return new AIEndpoint { Provider = "enterprise", Format = "openai", BaseUrl = CustomGatewayUrl, Model = Model, Key = CustomKey, IsEnterprise = true };
+            if (Mode == GeminiVertex)
+            {
+                string project = Defaults.Str("enterpriseVertexProject", Environment.GetEnvironmentVariable("GOOGLE_CLOUD_PROJECT") ?? "").Trim();
+                string region = Defaults.Str("enterpriseVertexRegion", Environment.GetEnvironmentVariable("GOOGLE_CLOUD_LOCATION") ?? "us-central1").Trim();
+                string token = Defaults.Str("enterpriseVertexToken", "").Trim();
+                if (token.Length == 0)
+                {
+                    try
+                    {
+                        var pr = StudioProcess.Run("gcloud", "auth application-default print-access-token", null, 5000, null);
+                        if (pr.ExitCode == 0 && !string.IsNullOrWhiteSpace(pr.Out)) token = pr.Out.Trim();
+                    }
+                    catch { }
+                }
+                if (project.Length > 0 && token.Length > 0)
+                {
+                    string vBase = "https://" + region + "-aiplatform.googleapis.com/v1beta1/projects/" + project + "/locations/" + region + "/endpoints/openapi";
+                    string vModel = Model.Contains("/") ? Model : ("google/" + Model);
+                    return new AIEndpoint { Provider = "enterprise-vertex", Format = "openai", BaseUrl = vBase, Model = vModel, Key = token, IsEnterprise = true };
+                }
+            }
             if (Mode == DotminiEnterprise && DotminiUrl.Length > 0)
             {
                 string key = DotminiKey;

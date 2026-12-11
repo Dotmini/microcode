@@ -388,7 +388,7 @@ namespace MicroCode.Views
         {
             var t = T;
             string oldCode = Cell.PendingDiffOld, newCode = Cell.Content;
-            var head = V.H(6, Sym.Icon("sparkles", 10, t.Accent), V.T(Cell.PendingDiffSource + " modified this cell", 10.5, FontWeights.SemiBold, t.Primary),
+            var head = V.H(6, Sym.Icon("pencil.line", 10, t.Accent), V.T(Cell.PendingDiffSource + " modified this cell", 10.5, FontWeights.SemiBold, t.Primary),
                 V.Button(V.T(_hideDiff ? "View Diff" : "Hide Diff", 9.5, FontWeights.Medium, t.Secondary), () => { _hideDiff = !_hideDiff; Rebuild(); }), V.Sp(),
                 V.Button(V.Size(V.Box(V.H(3, Sym.Icon("arrow.uturn.backward", 9, t.SysRed), V.T("Revert", 10, FontWeights.Medium, t.SysRed)), V.P(7, 0), NbColor.Alpha(t.SysRed, 0.12), 4), double.NaN, 19), () => { Cell.Content = oldCode; Cell.PendingDiffOld = null; _nb.RefreshEditor(Cell); _nb.SaveSoon(); }),
                 V.Button(V.Size(V.Box(V.H(3, Sym.Icon("checkmark", 9, t.SysGreen, FontWeights.Bold), V.T("Accept", 10, FontWeights.SemiBold, t.SysGreen)), V.P(7, 0), NbColor.Alpha(t.SysGreen, 0.14), 4), double.NaN, 19), () => { Cell.PendingDiffOld = null; _nb.SaveSoon(); Rebuild(); }));

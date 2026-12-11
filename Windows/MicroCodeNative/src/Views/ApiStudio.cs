@@ -60,7 +60,8 @@ namespace MicroCode.Views
     public class ApiService
     {
         public static readonly ApiService Shared = new ApiService();
-        static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        [ThreadStatic] static JavaScriptSerializer _js;
+        static JavaScriptSerializer Js { get { return _js ?? (_js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }); } }
 
         public ApiResponse LastResponse;
         public bool IsLoading, IsScanning;
@@ -540,7 +541,7 @@ namespace MicroCode.Views
             string msg = _svc.ScanMessage ?? _toast;
             if (msg != null) row.Children.Add(V.Shrink(V.T(msg, 11, FontWeights.Normal, t.Secondary)));
             row.Children.Add(V.Sp());
-            UIElement scanIcon = _svc.IsScanning ? (UIElement)new ThreeDots() : Sym.Icon("sparkles", 11, t.Primary);
+            UIElement scanIcon = _svc.IsScanning ? (UIElement)new ThreeDots() : Sym.Icon("magnifyingglass", 11, t.Primary);
             row.Children.Add(Chip(V.H(5, scanIcon, V.T("Scan Routes", 11, FontWeights.Medium, t.Primary)), ScanRoutes, "Scan FastAPI, Next.js, Express, Axum, Go routes in workspace"));
             row.Children.Add(Chip(V.H(5, Sym.Icon("key.fill", 10, t.Primary), V.T("Load .env", 11, FontWeights.Medium, t.Primary)), () =>
             {
@@ -878,7 +879,7 @@ namespace MicroCode.Views
                 body = V.Vs(8, V.Sp(), Sym.Icon("exclamationmark.triangle", 24, red), V.Wrap(V.T(_svc.Error, 11, FontWeights.Normal, red), TextAlignment.Center), V.Sp());
             }
             else if (_respTab == 3)
-                body = V.Vs(8, V.Sp(), Sym.Icon("sparkles", 28, t.A(0.4)), V.T("No tests executed yet", 12, FontWeights.SemiBold, t.Primary), V.T("Send any request to auto-verify status, SLA latency, schema & headers", 11, FontWeights.Normal, t.Secondary), V.Sp());
+                body = V.Vs(8, V.Sp(), Sym.Icon("checkmark.shield", 28, t.A(0.4)), V.T("No tests executed yet", 12, FontWeights.SemiBold, t.Primary), V.T("Send any request to auto-verify status, SLA latency, schema & headers", 11, FontWeights.Normal, t.Secondary), V.Sp());
             else body = V.Vs(8, V.Sp(), Sym.Icon("arrow.up.message", 28, t.S(0.3)), V.T("Send a request to see the response", 11, FontWeights.Normal, t.Secondary), V.Sp());
             var col = new DockPanel();
             var top = V.Box(status, V.P(10, 6), t.Op(t.PanelBackground, 0.7), 0); DockPanel.SetDock(top, Dock.Top); col.Children.Add(top);

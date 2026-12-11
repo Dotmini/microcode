@@ -35,6 +35,11 @@ fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, CoreError> {
 mod fs_editor;
 mod rag_engine;
 mod llm_client;
+mod fast_search;
+mod fast_diff;
+mod fast_sanitizer;
+mod fast_kernel;
+pub mod c_abi;
 
 pub use fs_editor::FileEditor;
 pub use rag_engine::RagEngine;
@@ -150,6 +155,7 @@ impl MicroCore {
                     .collect();
                 let slug = format!("{}-{:012x}", if safe_name.is_empty() { "workspace" } else { &safe_name }, hash >> 16);
                 let home_base = std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
                     .map(PathBuf::from)
                     .unwrap_or_else(std::env::temp_dir);
                 home_base
@@ -177,17 +183,41 @@ impl MicroCore {
     
     /// Execute a command and return output
     pub fn execute_command(&self, cmd: String) -> Result<String, CoreError> {
-        let shell = self.config.shell.clone()
-            .unwrap_or_else(|| "/bin/zsh".to_string());
-        
-        let output = Command::new(&shell)
-            .arg("-c")
-            .arg(&cmd)
-            .current_dir(&self.config.workspace_path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| CoreError::Pty { msg: e.to_string() })?;
+        #[cfg(windows)]
+        let output = {
+            let shell = self.config.shell.clone().unwrap_or_else(|| {
+                std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+            });
+            let lower = shell.to_ascii_lowercase();
+            let mut command = Command::new(&shell);
+            if lower.contains("powershell") || lower.contains("pwsh") {
+                command.args(["-NoProfile", "-NonInteractive", "-Command", &cmd]);
+            } else if lower.ends_with("bash.exe") || lower.ends_with("sh.exe") || lower.ends_with("zsh") {
+                command.args(["-c", &cmd]);
+            } else {
+                command.args(["/C", &cmd]);
+            }
+            command
+                .current_dir(&self.config.workspace_path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| CoreError::Pty { msg: e.to_string() })?
+        };
+
+        #[cfg(not(windows))]
+        let output = {
+            let shell = self.config.shell.clone()
+                .unwrap_or_else(|| "/bin/zsh".to_string());
+            Command::new(&shell)
+                .arg("-c")
+                .arg(&cmd)
+                .current_dir(&self.config.workspace_path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| CoreError::Pty { msg: e.to_string() })?
+        };
         
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);

@@ -50,7 +50,7 @@ namespace MicroCode.Views
                 V.T("MicroCode", 18, FontWeights.Bold, t.Primary),
                 V.Box(V.T("Version " + AppInfo.Version + " · Build " + AppInfo.Build, 10, FontWeights.SemiBold, t.Secondary), V.P(6, 2), t.P(0.08), 4));
             var menu = V.Vs(6, NavButton("Projects", "folder", Tab.Projects), NavButton("Templates", "square.grid.2x2", Tab.Templates),
-                NavButton("AI Architect", "sparkles", Tab.AIArchitect), NavButton("Settings", "gearshape", Tab.Settings));
+                NavButton("AI Architect", "terminal", Tab.AIArchitect), NavButton("Settings", "gearshape", Tab.Settings));
             menu.Align = Cross.Stretch;
             var footer = V.VLead(4,
                 V.T("Windows Native", 10, FontWeights.Medium, t.Secondary),
@@ -103,7 +103,7 @@ namespace MicroCode.Views
             card("New Cell Mode", "Multi-language interactive notebook", "square.split.1x2.fill", "Cells", () => _app.SwitchToMode(EditorMode.Notebook));
             card("SSH Remote Browser", "Cloud instances & remote shell", "terminal.fill", "Remote", () => _app.SwitchToMode(EditorMode.RemoteX));
             card("Embed & IoT Studio", "Hardware flashing, serial & GPIO monitor", "cpu.fill", "IoT", () => _app.SwitchToMode(EditorMode.Embedded));
-            card("AI Architect", "Chat & autonomous scaffolding", "sparkles", "Agent", () => { _tab = Tab.AIArchitect; Render(); });
+            card("AI Architect", "Chat & autonomous scaffolding", "terminal", "Agent", () => { _tab = Tab.AIArchitect; Render(); });
             card("IDE Web Browser", "Built-in live browser & previews", "globe", null, () => _app.SwitchToMode(EditorMode.Browser));
             card("Settings & Cache", "Manage DerivedData & disk quotas", "gearshape", null, () => { _tab = Tab.Settings; Render(); });
             root.Children.Add(new Border { Child = grid, Margin = new Thickness(0, 0, -14, -14) });

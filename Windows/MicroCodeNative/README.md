@@ -1,19 +1,29 @@
 # MicroCode for Windows (Native)
 
-MicroCode เวอร์ชัน Windows แบบ native ล้วน: **WPF บน .NET Framework 4.8 (C#)** วาดหน้าจอด้วย DirectX ของ Windows ไม่มี Electron / WebView
-หน้าตาและพฤติกรรมพอร์ตตรงจากซอร์ส SwiftUI ใน `../../MicroCode/` (ขนาด, สี, ระยะ, ข้อความ อ่านจากโค้ดจริง ไม่ได้กะจากภาพ)
+MicroCode เวอร์ชัน Windows แบบ native ล้วน — **WPF Native (DirectX)** คอมไพล์ได้ทั้ง **`.NET 8 LTS` ReadyToRun + TieredPGO + DATAS GC (`MicroCode.csproj`)** สำหรับ release ที่รีดความเร็วสูงสุด คู่กับ **Rust Native Core (`microcode_core.dll`)** และยังคงรองรับ **`.NET Framework 4.8` zero-SDK (`build.cmd`)** บน Windows 10/11 ทุกเครื่อง (ไม่มี Electron / WebView UI shell)
+
+หน้าตา, AI Agent Harness, MCP Server (23 tools), ACP Harnesses (10 CLI engines), SubAgent Swarm, Zero-AI-Slop HI Gate, และ Official Thai Government (Saraban) / Corporate PDF & DOCX Engine พอร์ตเทียบเท่า macOS `v2.5.50` 100%
 
 ## Build & Run
 
-ไม่ต้องติดตั้ง SDK, NuGet หรือสิทธิ์ admin — ใช้ตัวคอมไพล์ C# ที่มากับ Windows 10/11
+### 1) Production Build — `.NET 8 LTS` ReadyToRun + Rust `microcode_core.dll` (แนะนำ / ใช้ใน Release)
+
+```powershell
+cargo build --manifest-path ..\..\microcode_core\Cargo.toml --release
+Copy-Item ..\..\microcode_core\target\release\microcode_core.dll native\microcode_core.dll -Force
+dotnet publish MicroCode.csproj -c Release -r win-x64 --self-contained true -o out-net8 -p:PublishReadyToRun=true
+out-net8\MicroCode.exe
+```
+
+### 2) Zero-SDK Local Build — `.NET Framework 4.8` (`build.cmd`)
+
+ไม่ต้องติดตั้ง SDK, NuGet หรือสิทธิ์ admin — ใช้ตัวคอมไพล์ C# ที่มากับ Windows 10/11 (x64, bundled `BuiltinSkills\` + `microcode_core.dll` ถ้ามี)
 
 ```bat
 build.cmd
 out\MicroCode.exe
 out\MicroCode.exe C:\path\to\project        :: เปิดโฟลเดอร์
 ```
-
-ผลลัพธ์คือ `out\MicroCode.exe` ไฟล์เดียว (~900 KB) + `MicroCode.ico` รันได้ทันทีบน Windows 10/11 ทุกเครื่อง (.NET Framework 4.8 มีในตัวระบบ)
 
 ### ตรวจหน้าจออัตโนมัติ (ไม่ต้องเปิดหน้าต่าง)
 

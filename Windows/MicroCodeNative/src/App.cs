@@ -125,7 +125,7 @@ namespace MicroCode
                     try { System.IO.File.Delete(tmpF); } catch { }
                     return "Exit " + pr.ExitCode + "\n" + pr.Combined;
                 }
-                if (tName == "api_studio" || tName == "database_studio" || tName == "computer_use")
+                if (tName == "api_studio" || tName == "database_studio" || tName == "computer_use" || tName == "preview_control" || tName == "editor_control")
                     return AgentRunner.ExecuteIsolated(AppState.Shared.WorkspaceFolder ?? Environment.CurrentDirectory, AppState.Shared.WorkspaceFolder, tName, tArgs, new ToolStep(), System.Threading.CancellationToken.None);
                 if (tName == "ide_browser")
                 {
@@ -138,9 +138,56 @@ namespace MicroCode
             SubAgentHarness.CustomExecutor = ctx =>
             {
                 var msgs = new List<ChatMessage> { new ChatMessage { Role = "user", Content = ctx.Prompt ?? "" } };
-                string sys = !string.IsNullOrEmpty(ctx.Definition.SystemPrompt) ? ctx.Definition.SystemPrompt : ("You are a specialized sub-agent in MicroCode. Workspace: " + (ctx.Workspace ?? ""));
-                var res = AgentRunner.Run(msgs, sys, !string.IsNullOrEmpty(ctx.Workspace), !ctx.Definition.AllowWrite, null, new AgentCallbacks(), ctx.Token).GetAwaiter().GetResult();
-                return res.Text ?? "";
+                var sbSys = new System.Text.StringBuilder();
+                sbSys.Append(!string.IsNullOrEmpty(ctx.Definition.SystemPrompt)
+                    ? ctx.Definition.SystemPrompt
+                    : ("You are a specialized sub-agent in MicroCode. Workspace: " + (ctx.Workspace ?? "")));
+                var facts = SubAgentHarness.BlackboardFacts;
+                if (facts != null && facts.Count > 0)
+                {
+                    sbSys.AppendLine("\n\n## Shared Swarm Blackboard Facts");
+                    for (int i = 0; i < facts.Count && i < 16; i++)
+                        sbSys.AppendLine("- [" + facts[i].AuthorRole + "] " + facts[i].Key + ": " + facts[i].Value);
+                }
+                var cb = new AgentCallbacks
+                {
+                    OnActivity = status =>
+                    {
+                        if (ctx.Instance != null && !string.IsNullOrEmpty(status))
+                        {
+                            ctx.Instance.StateDetail = status;
+                            ctx.Instance.UpdatedAt = DateTime.UtcNow;
+                        }
+                    },
+                    OnStepStart = st =>
+                    {
+                        if (ctx.Instance != null && st != null)
+                        {
+                            ctx.Instance.CurrentTool = st.Name;
+                            ctx.Instance.StateDetail = AgentRunner.Headline(st);
+                            ctx.Instance.UpdatedAt = DateTime.UtcNow;
+                        }
+                    },
+                    OnStep = st =>
+                    {
+                        if (ctx.Instance != null && st != null)
+                        {
+                            ctx.Instance.CurrentTool = null;
+                            ctx.Instance.LogMessages.Add((st.Ok ? "[OK] " : "[ERR] ") + AgentRunner.Headline(st));
+                            if (ctx.Instance.LogMessages.Count > 40) ctx.Instance.LogMessages.RemoveAt(0);
+                            ctx.Instance.UpdatedAt = DateTime.UtcNow;
+                        }
+                    }
+                };
+                string wsDir = ctx.Workspace;
+                AgentResult res = !string.IsNullOrEmpty(wsDir) && System.IO.Directory.Exists(wsDir)
+                    ? AgentRunner.RunIsolated(wsDir, wsDir, msgs, sbSys.ToString(), !ctx.Definition.AllowWrite, cb, ctx.Token).GetAwaiter().GetResult()
+                    : AgentRunner.Run(msgs, sbSys.ToString(), false, true, null, cb, ctx.Token).GetAwaiter().GetResult();
+                if (ctx.Instance != null && res != null)
+                    ctx.Instance.TokensUsed = res.InputTokens + res.OutputTokens;
+                bool edited = res != null && res.Steps != null && res.Steps.Any(s => s.Ok && AgentRunner.IsFileEdit(s.Name));
+                string marker = edited ? "\n\n[SUBAGENT_VERIFIED_CHANGE]" : "\n\n[SUBAGENT_COMPLETED]";
+                return (res != null ? (res.Text ?? "") : "") + marker;
             };
             // a collab link never joins / shares without the confirmation prompt, whichever way it arrived
             DotminiAuth.CollabDeepLinkReceived += uri => CollabDeepLink.Handle(uri);
@@ -162,6 +209,13 @@ namespace MicroCode
                 if (AIConfig.Mode == "cloud") DotminiCloud.EnsureFresh();
             }
             Styles.Install(app);
+            // Warm Rust microcode_core.dll asynchronously so cold window paint stays instant
+            System.Threading.Tasks.Task.Run(() => NativeCoreBridge.EnsureLoaded());
+            app.Exit += delegate
+            {
+                try { AgentStore.SaveSync(); } catch { }
+                try { Defaults.Flush(); } catch { }
+            };
             AgentStore.Load();
             if (snapshot == null)
             {

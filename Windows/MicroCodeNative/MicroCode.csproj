@@ -1,0 +1,72 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AssemblyName>MicroCode</AssemblyName>
+    <RootNamespace>MicroCode</RootNamespace>
+    <ApplicationIcon>assets\MicroCode.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <Optimize>true</Optimize>
+    <DebugType>pdbonly</DebugType>
+    <DefineConstants>$(DefineConstants);ACP_SUBAGENT_API;NET8_0_OR_GREATER</DefineConstants>
+
+    <!-- Squeeze maximum Windows Native performance: ReadyToRun AOT + TieredPGO + DATAS low-RAM GC -->
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <TieredCompilation>true</TieredCompilation>
+    <TieredCompilationQuickJit>true</TieredCompilationQuickJit>
+    <TieredPGO>true</TieredPGO>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <GarbageCollectionAdaptationMode>1</GarbageCollectionAdaptationMode>
+    <SuppressTfmSupportBuildWarnings>true</SuppressTfmSupportBuildWarnings>
+    <NoWarn>CS0618;CS0168;CS0219;CS0414;CS0649;CS1998;SYSLIB0014;CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.IO.Ports" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="src\**\*.cs" />
+    <Compile Include="$(BuildInfoFile)" Condition="'$(BuildInfoFile)' != '' and Exists('$(BuildInfoFile)')" />
+  </ItemGroup>
+
+  <!-- Bundle all 14 macOS BuiltinSkills for 100% parity -->
+  <ItemGroup Condition="Exists('..\..\MicroCode\Resources\BuiltinSkills')">
+    <Content Include="..\..\MicroCode\Resources\BuiltinSkills\**\*">
+      <Link>BuiltinSkills\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <!-- Bundle MicroCode.ico -->
+  <ItemGroup Condition="Exists('assets\MicroCode.ico')">
+    <Content Include="assets\MicroCode.ico">
+      <Link>MicroCode.ico</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <!-- Bundle Rust native acceleration library (microcode_core.dll) when compiled -->
+  <ItemGroup Condition="Exists('..\..\microcode_core\target\release\microcode_core.dll')">
+    <Content Include="..\..\microcode_core\target\release\microcode_core.dll">
+      <Link>microcode_core.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <ItemGroup Condition="!Exists('..\..\microcode_core\target\release\microcode_core.dll') and Exists('native\microcode_core.dll')">
+    <Content Include="native\microcode_core.dll">
+      <Link>microcode_core.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+</Project>

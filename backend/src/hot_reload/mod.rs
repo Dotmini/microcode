@@ -14,7 +14,9 @@ pub mod swizzle;
 pub mod thunk;
 
 pub use agent::PreviewAgent;
-pub use ipc::{IPCMessage, IPCServer};
+pub use ipc::IPCMessage;
+#[cfg(unix)]
+pub use ipc::IPCServer;
 pub use state::StateStorage;
 pub use swizzle::Swizzler;
 pub use thunk::ThunkTable;

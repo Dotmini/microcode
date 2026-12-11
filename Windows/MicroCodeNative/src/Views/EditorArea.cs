@@ -232,7 +232,7 @@ namespace MicroCode.Views
             header.Children.Add(V.Sp());
             var bar = file.ReadOnly ? null : InlineBar(file);
             bool inlineOn = bar != null && bar.Open;
-            var inline = V.Button(V.Box(V.H(4, Sym.Icon("wand.and.stars", 9.5, inlineOn ? t.Accent : t.Secondary, FontWeights.SemiBold), V.T("Inline Edit (Ctrl+K)", 10, FontWeights.Medium, inlineOn ? t.Accent : t.Secondary)), V.P(8, 3), inlineOn ? t.A(0.14) : t.P(0.05), 4), () => { if (bar != null) bar.Toggle(); });
+            var inline = V.Button(V.Box(V.H(4, Sym.Icon("pencil.line", 9.5, inlineOn ? t.Accent : t.Secondary, FontWeights.SemiBold), V.T("Inline Edit (Ctrl+K)", 10, FontWeights.Medium, inlineOn ? t.Accent : t.Secondary)), V.P(8, 3), inlineOn ? t.A(0.14) : t.P(0.05), 4), () => { if (bar != null) bar.Toggle(); });
             if (!file.ReadOnly) header.Children.Add(inline);
             bool md = IsMarkdown(file);
             bool csv = !md && IsTable(file);
@@ -249,7 +249,7 @@ namespace MicroCode.Views
             {
                 Action<string> set = l => { _app.UpdateFileLanguage(l, file); CodeEditorView ed; if (_editors.TryGetValue(file.Id, out ed)) ed.SetLanguage(l); };
                 var items = new List<MenuItemSpec> { MenuItemSpec.Item("Auto Detect", null, () => set(AppState.DetectLanguage(file.Path))), MenuItemSpec.Sep() };
-                foreach (var pair in new[] { new[] { "Swift", "swift" }, new[] { "Python", "python" }, new[] { "JavaScript", "typescript" }, new[] { "TypeScript", "typescript" }, new[] { "Rust", "rust" }, new[] { "Go", "go" }, new[] { "HTML", "html" }, new[] { "CSS", "css" }, new[] { "JSON", "json" }, new[] { "Markdown", "markdown" } })
+                foreach (var pair in new[] { new[] { "Swift", "swift" }, new[] { "Python", "python" }, new[] { "JavaScript", "javascript" }, new[] { "TypeScript", "typescript" }, new[] { "Rust", "rust" }, new[] { "Go", "go" }, new[] { "HTML", "html" }, new[] { "CSS", "css" }, new[] { "JSON", "json" }, new[] { "Markdown", "markdown" } })
                 {
                     var p = pair; items.Add(MenuItemSpec.Item(p[0], null, () => set(p[1])));
                 }
@@ -286,7 +286,18 @@ namespace MicroCode.Views
                     ed = new CodeEditorView(file.Content, file.Language, _app.FontSize);
                     if (file.ReadOnly) ed.Box.IsReadOnly = true; // placeholder text for files too large or unreadable
                     var f = file;
-                    ed.TextEdited += text => { _app.UpdateContent(f, text); CollabHooks.LocalEdit(f, text); };
+                    System.Threading.Timer lspDebounce = null;
+                    ed.TextEdited += text =>
+                    {
+                        _app.UpdateContent(f, text);
+                        CollabHooks.LocalEdit(f, text);
+                        if (!f.ReadOnly && !string.IsNullOrEmpty(f.Path) && Path.IsPathRooted(f.Path))
+                        {
+                            string p = f.Path, snap = text;
+                            if (lspDebounce == null) lspDebounce = new System.Threading.Timer(_ => { try { LspManager.Shared.NotifyChange(p, snap); } catch { } }, null, 350, System.Threading.Timeout.Infinite);
+                            else { try { lspDebounce.Dispose(); } catch { } lspDebounce = new System.Threading.Timer(_ => { try { LspManager.Shared.NotifyChange(p, snap); } catch { } }, null, 350, System.Threading.Timeout.Infinite); }
+                        }
+                    };
                     var edRef = ed;
                     bool typing = false;
                     ed.TextEdited += _ => typing = true;
@@ -401,7 +412,7 @@ namespace MicroCode.Views
             var actions = V.H(6);
             if (_app.SelectedConsoleTab == 1)
             {
-                var fix = V.Button(V.Box(V.H(3, Sym.Icon("sparkles", 9.5, t.Accent), V.T("Fix with AI", 10, FontWeights.Medium, t.Accent)), V.P(6, 2), t.A(0.14), 4), () => { if (_terminal != null) _app.Notify("agent:fix:" + _terminal.Recent()); });
+                var fix = V.Button(V.Box(V.H(3, Sym.Icon("wrench.and.screwdriver", 9.5, t.Accent), V.T("Fix with AI", 10, FontWeights.Medium, t.Accent)), V.P(6, 2), t.A(0.14), 4), () => { if (_terminal != null) _app.Notify("agent:fix:" + _terminal.Recent()); });
                 fix.ToolTip = "Send recent terminal output/error to AI Agent";
                 actions.Children.Add(fix);
                 actions.Children.Add(V.Tip(V.Button(Sym.Icon("arrow.clockwise", 10.5, t.Secondary), () => { if (_terminal != null) _terminal.Restart(); }), "Restart Active Shell"));
@@ -484,6 +495,13 @@ namespace MicroCode.Views
                 }
             };
             Loaded += delegate { if (_session == null) Start(); _in.Focus(); };
+            SizeChanged += delegate
+            {
+                if (_session == null || !_session.IsRunning || !_session.UsingConPty) return;
+                int cols = Math.Max(40, Math.Min(300, (int)(ActualWidth / 8.0)));
+                int rows = Math.Max(10, Math.Min(120, (int)(ActualHeight / 17.0)));
+                try { _session.Resize(cols, rows); } catch { }
+            };
         }
 
         void Start()

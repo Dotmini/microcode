@@ -56,7 +56,7 @@ namespace MicroCode.Views
                 else if (e.Key == Key.Escape) { if (_snapshot != null) Reject(); else SetOpen(false); e.Handled = true; }
             };
             _prompt.TextChanged += delegate { if (!_running) RenderActions(); };
-            var row = V.H(8, Sym.Icon("wand.and.stars", 11, t.Accent, FontWeights.SemiBold), V.Flex(_promptField), _actions);
+            var row = V.H(8, Sym.Icon("pencil.line", 11, t.Accent, FontWeights.SemiBold), V.Flex(_promptField), _actions);
             Children.Add(V.Self(V.Box(row, V.P(12, 7), null, 0), Cross.Stretch));
             _status = V.T("", 10, FontWeights.Medium, t.Secondary);
             _status.TextWrapping = TextWrapping.Wrap;

@@ -27,8 +27,10 @@ if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
 )
-set REFS=/r:"%ROOT%\out-dev\MicroCode.exe" /r:"%WPF%\PresentationFramework.dll" /r:"%WPF%\PresentationCore.dll" /r:"%WPF%\WindowsBase.dll" /r:"%FW%\System.Xaml.dll" /r:System.dll /r:System.Core.dll /r:System.Net.Http.dll /r:System.Web.Extensions.dll
+set REFS=/r:"%ROOT%\out-dev\MicroCode.exe" /r:"%WPF%\PresentationFramework.dll" /r:"%WPF%\PresentationCore.dll" /r:"%WPF%\WindowsBase.dll" /r:"%FW%\System.Xaml.dll" /r:System.dll /r:System.Core.dll /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll
 set FAILED=0
+call :suite V2550ParityTests
+if errorlevel 1 set FAILED=1
 call :suite PreviewTests
 if errorlevel 1 set FAILED=1
 call :suite AgentPlatformTests
@@ -69,7 +71,7 @@ exit /b %FAILED%
 
 rem compile tests\<name>.cs against out-dev\MicroCode.exe and run it; errorlevel 1 when it fails to build or a check fails
 :suite
-"%FW%\csc.exe" /nologo /target:exe /platform:anycpu /utf8output /codepage:65001 /out:"%ROOT%\out-dev\%1.exe" %REFS% "%ROOT%\tests\%1.cs"
+"%FW%\csc.exe" /nologo /target:exe /platform:x64 /define:ACP_SUBAGENT_API /utf8output /codepage:65001 /out:"%ROOT%\out-dev\%1.exe" %REFS% "%ROOT%\tests\%1.cs"
 if errorlevel 1 goto :suitebuild
 echo.
 echo == %1

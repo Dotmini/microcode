@@ -202,8 +202,8 @@ namespace MicroCode.Core
             finally { if (owned) try { m.ReleaseMutex(); } catch { } if (m != null) m.Dispose(); }
         }
 
-        public static bool Has(string k) { return D.ContainsKey(k); }
-        public static object Get(string k) { object v; return D.TryGetValue(k, out v) ? v : null; }
+        public static bool Has(string k) { lock (_dirty) return D.ContainsKey(k); }
+        public static object Get(string k) { lock (_dirty) { object v; return D.TryGetValue(k, out v) ? v : null; } }
         public static bool Bool(string k, bool def) { var v = Get(k); return v is bool ? (bool)v : def; }
         public static double Num(string k, double def) { var v = Get(k); try { return v == null ? def : Convert.ToDouble(v); } catch { return def; } }
         public static string Str(string k, string def) { var v = Get(k) as string; return v ?? def; }
@@ -234,6 +234,7 @@ namespace MicroCode.Core
         }
 
         static DispatcherTimer _saveTimer;
+        static readonly object _flushIoLock = new object();
         static void Save()
         {
             var app = System.Windows.Application.Current;
@@ -241,7 +242,7 @@ namespace MicroCode.Core
             if (_saveTimer == null)
             {
                 _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-                _saveTimer.Tick += delegate { _saveTimer.Stop(); Flush(); };
+                _saveTimer.Tick += delegate { _saveTimer.Stop(); System.Threading.Tasks.Task.Run(() => Flush()); };
             }
             _saveTimer.Stop();
             _saveTimer.Start();
@@ -249,9 +250,19 @@ namespace MicroCode.Core
 
         public static void Flush()
         {
+            Dictionary<string, object> dirtySnapshot = null;
+            List<string> removedSnapshot = null;
             lock (_dirty)
             {
                 if (_dirty.Count == 0 && _removed.Count == 0) return;
+                dirtySnapshot = new Dictionary<string, object>(_dirty.Count);
+                foreach (var k in _dirty) { object v; if (D.TryGetValue(k, out v)) dirtySnapshot[k] = v; }
+                removedSnapshot = new List<string>(_removed);
+                _dirty.Clear();
+                _removed.Clear();
+            }
+            lock (_flushIoLock)
+            {
                 try
                 {
                     WithFileLock("settings", delegate
@@ -259,12 +270,16 @@ namespace MicroCode.Core
                         bool ok;
                         var disk = ReadDisk(out ok);
                         if (!ok) try { File.Copy(FilePath, System.IO.Path.Combine(Dir, "settings.unreadable-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".json"), true); } catch { }
-                        foreach (var k in _removed) disk.Remove(k);
-                        foreach (var k in _dirty) { object v; if (D.TryGetValue(k, out v)) disk[k] = v; }
+                        foreach (var k in removedSnapshot) disk.Remove(k);
+                        foreach (var kv in dirtySnapshot) disk[kv.Key] = kv.Value;
                         WriteAtomic(FilePath, new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(disk));
-                        // adopt what other windows saved meanwhile
-                        foreach (var kv in disk) _d[kv.Key] = kv.Value;
-                        _dirty.Clear(); _removed.Clear();
+                        // adopt what other windows saved meanwhile without clobbering newer dirty keys
+                        lock (_dirty)
+                        {
+                            foreach (var kv in disk)
+                                if (!_dirty.Contains(kv.Key) && !_removed.Contains(kv.Key))
+                                    _d[kv.Key] = kv.Value;
+                        }
                     });
                 }
                 catch { }
@@ -286,6 +301,8 @@ namespace MicroCode.Core
         public int CurrentFileIndex = -1;
         public EditorMode Mode = EditorMode.Code;
         public Surface Surface = Surface.Editor;
+        public string AgentWorkspaceKind = "code"; // "code" (Agent) | "work" (Work)
+        public bool IsWorkMode { get { return string.Equals(AgentWorkspaceKind, "work", StringComparison.OrdinalIgnoreCase); } }
         public bool ConsoleVisible, AgenticContextVisible, ShowingWelcomeHome, ShowingPreviewView;
         public int SelectedConsoleTab;
         public string ConsoleOutput = "";
@@ -315,6 +332,7 @@ namespace MicroCode.Core
             AutoHideTrafficLights = Defaults.Bool("autoHideWindowTrafficLights", true);
             FontSize = Defaults.Num("editorFontSize", 16);
             ConsoleVisible = Defaults.Bool("showConsoleOnStartup", false);
+            AgentWorkspaceKind = Defaults.Str("agentWorkspaceKind", "code");
         }
 
         // MARK: - Recents (AppState.getRecentWorkspaces / getRecentFiles)
@@ -423,6 +441,11 @@ namespace MicroCode.Core
                 OpenFiles.Add(cf);
                 idx = OpenFiles.Count - 1;
                 Record("recentFiles", path, 20);
+                if (!cf.ReadOnly && System.IO.Path.IsPathRooted(path))
+                {
+                    string openPath = path, openText = cf.Content;
+                    Task.Run(() => { try { MicroCode.Views.LspManager.Shared.NotifyOpen(openPath, openText); } catch { } });
+                }
             }
             CurrentFileIndex = idx;
             if (Mode != EditorMode.Code && Surface == Surface.Editor) Mode = EditorMode.Code;
@@ -446,6 +469,11 @@ namespace MicroCode.Core
                 if (r == MessageBoxResult.Yes) Save(f);
             }
             OpenFiles.RemoveAt(i);
+            if (!string.IsNullOrEmpty(f.Path) && System.IO.Path.IsPathRooted(f.Path))
+            {
+                string closePath = f.Path;
+                Task.Run(() => { try { MicroCode.Views.LspManager.Shared.NotifyClose(closePath); } catch { } });
+            }
             if (CurrentFileIndex >= OpenFiles.Count) CurrentFileIndex = OpenFiles.Count - 1;
             else if (i < CurrentFileIndex) CurrentFileIndex--;
             Notify("files");
@@ -469,6 +497,8 @@ namespace MicroCode.Core
                 f.IsUnsaved = false;
                 Notify("dirty");
                 MicroCode.Views.CollabHooks.FileEvent("write", f.Path, null, f.Content); // Team Collaboration: saved
+                string savedPath = f.Path, savedContent = f.Content;
+                Task.Run(() => { try { MicroCode.Views.LspManager.Shared.NotifySave(savedPath, savedContent); } catch { } });
             }
             catch (Exception ex) { MessageBox.Show(ex.Message, "MicroCode"); }
         }
@@ -543,6 +573,18 @@ namespace MicroCode.Core
             Notify("mode");
         }
 
+        public void SwitchToAgentWorkspace(string kind)
+        {
+            string norm = string.Equals(kind, "work", StringComparison.OrdinalIgnoreCase) ? "work" : "code";
+            AgentWorkspaceKind = norm;
+            Defaults.Set("agentWorkspaceKind", norm);
+            ShowingWelcomeHome = false;
+            Mode = EditorMode.AIAgent;
+            Surface = Surface.Agent;
+            Notify("mode");
+            Notify("agentBar");
+        }
+
         public void ToggleSidebar() { SetSidebarVisible(!SidebarVisible); }
         public void SetSidebarVisible(bool v)
         {
@@ -580,9 +622,41 @@ namespace MicroCode.Core
         }
 
         // MARK: - Run / Build
+        readonly object _consoleLock = new object();
+        readonly StringBuilder _consolePending = new StringBuilder();
+        int _consoleScheduled;
+
         public void AppendConsole(string s)
         {
-            ConsoleOutput += s;
+            if (string.IsNullOrEmpty(s)) return;
+            lock (_consoleLock) _consolePending.Append(s);
+            if (System.Threading.Interlocked.Exchange(ref _consoleScheduled, 1) == 0)
+            {
+                var app = Application.Current;
+                if (app != null)
+                {
+                    app.Dispatcher.BeginInvoke(new Action(FlushConsolePending), System.Windows.Threading.DispatcherPriority.Background);
+                }
+                else
+                {
+                    FlushConsolePending();
+                }
+            }
+        }
+
+        void FlushConsolePending()
+        {
+            System.Threading.Interlocked.Exchange(ref _consoleScheduled, 0);
+            string chunk;
+            lock (_consoleLock)
+            {
+                if (_consolePending.Length == 0) return;
+                chunk = _consolePending.ToString();
+                _consolePending.Clear();
+            }
+            string next = (ConsoleOutput ?? "") + chunk;
+            if (next.Length > 400000) next = "…(truncated)…\n" + next.Substring(next.Length - 350000);
+            ConsoleOutput = next;
             Notify("consoleOutput");
         }
 
@@ -591,7 +665,10 @@ namespace MicroCode.Core
             var file = CurrentFile;
             if (file == null) { ConsoleOutput = "No file open. Open a file to run it.\n"; ConsoleVisible = true; Notify("console"); return; }
             if (file.IsUnsaved && System.IO.Path.IsPathRooted(file.Path)) Save(file);
-            ConsoleOutput = "Running " + file.Name + "...\n";
+            if (Defaults.Bool("clearConsoleBeforeRun", true))
+                ConsoleOutput = "Running " + file.Name + "...\n";
+            else
+                ConsoleOutput = (ConsoleOutput ?? "") + (string.IsNullOrEmpty(ConsoleOutput) ? "" : "\n") + "Running " + file.Name + "...\n";
             ConsoleVisible = true;
             SelectedConsoleTab = 0;
             Notify("console");

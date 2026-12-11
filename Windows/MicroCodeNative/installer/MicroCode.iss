@@ -47,6 +47,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 MinVersion=10.0
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 ; close a running MicroCode (Restart Manager) before replacing MicroCode.exe
 CloseApplications=yes
 RestartApplications=no
@@ -64,9 +66,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "{#SourceDir}\MicroCode.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\MicroCode.exe.config"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\MicroCode.ico"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "obj\*,*.pdb,*.exe.lastcodeanalysissucceeded"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\MicroCode"; Filename: "{app}\MicroCode.exe"; Comment: "MicroCode - the native AI-powered IDE"
@@ -77,7 +77,7 @@ Name: "{autodesktop}\MicroCode"; Filename: "{app}\MicroCode.exe"; Tasks: desktop
 Root: HKA; Subkey: "Software\Classes\microcode"; ValueType: string; ValueName: ""; ValueData: "URL:MicroCode Protocol"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\microcode"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKA; Subkey: "Software\Classes\microcode\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\MicroCode.exe"",0"
-Root: HKA; Subkey: "Software\Classes\microcode\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\MicroCode.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\microcode\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\MicroCode.exe"" --open-url ""%1"""
 ; .mic notebooks (the Mac app owns .mic as "MicroCode Notebook"); MicroCode opens them in Cell Mode
 Root: HKA; Subkey: "Software\Classes\.mic"; ValueType: string; ValueName: ""; ValueData: "MicroCode.Notebook"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.mic\OpenWithProgids"; ValueType: string; ValueName: "MicroCode.Notebook"; ValueData: ""; Flags: uninsdeletevalue

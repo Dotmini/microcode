@@ -25,7 +25,8 @@ namespace MicroCode.Views
     /// <summary>Small JSON helpers over JavaScriptSerializer dictionaries.</summary>
     public static class DJ
     {
-        public static readonly JavaScriptSerializer S = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        [ThreadStatic] static JavaScriptSerializer _s;
+        public static JavaScriptSerializer S { get { return _s ?? (_s = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }); } }
         public static Dictionary<string, object> Obj(string s)
         {
             if (string.IsNullOrWhiteSpace(s)) return null;
@@ -106,14 +107,14 @@ namespace MicroCode.Views
         {
             try
             {
-                // .NET Framework 4.8: explicitly enable TLS 1.2 (3072) and TLS 1.3 (12288)
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+                // Enforce modern TLS 1.2 (3072) and TLS 1.3 (12288) only; never re-enable deprecated TLS 1.0/1.1
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288;
             }
             catch
             {
-                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls; } catch { }
+                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
             }
-            try { ServicePointManager.DefaultConnectionLimit = 32; } catch { }
+            try { ServicePointManager.DefaultConnectionLimit = 64; } catch { }
             try { ServicePointManager.Expect100Continue = false; } catch { }
         }
         public static void OpenExternalUrl(string url)

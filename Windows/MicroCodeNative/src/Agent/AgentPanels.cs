@@ -343,7 +343,7 @@ namespace MicroCode.Views
             note.MaxWidth = 300;
             s.Children.Add(note);
             var load = PanelUI.Small("arrow.down.doc", "Load from task.md", Render);
-            var draft = V.Button(V.Box(V.H(4, Sym.Icon("sparkles", 10, Brushes.White), V.T("Draft a plan (/plan)", 10.5, FontWeights.SemiBold, Brushes.White)), V.P(10, 4), t.Accent, 5), () =>
+            var draft = V.Button(V.Box(V.H(4, Sym.Icon("list.bullet.clipboard", 10, Brushes.White), V.T("Draft a plan (/plan)", 10.5, FontWeights.SemiBold, Brushes.White)), V.P(10, 4), t.Accent, 5), () =>
             {
                 string task = Prompt.Ask("Draft Implementation Plan", "What should the agent plan?", "");
                 if (!string.IsNullOrWhiteSpace(task)) _host.RunPrompt(task.Trim(), true);
@@ -448,9 +448,8 @@ namespace MicroCode.Views
         bool _dirty;
         FileSystemWatcher _watch;
         DispatcherTimer _refresh;
-        // kept across re-renders so a request being typed (and the PNS launcher fields) survive live updates
+        // kept across re-renders so a request being typed survives live updates
         ConsensusView _consensus;
-        PnsView _pnsView;
         readonly Border _content = new Border();
         readonly Border _toolbar = new Border();
 
@@ -541,12 +540,11 @@ namespace MicroCode.Views
             };
             tab("Checklist", "checklist", 0, 0);
             tab("Spec", "doc.text", 1, 0);
-            tab("Walkthrough", "sparkles", 2, 0);
+            tab("Walkthrough", "doc.text.magnifyingglass", 2, 0);
             tab("Logs", "terminal", 3, ActivityCount());
             if (Tab == 4) tab("Cost", "chart.bar.xaxis", 4, 0);
             else if (Tab == 5) tab("Audit", "airplane.circle", 5, 0);
             else if (Tab == 6) tab("Consensus", "shield.checkered", 6, 0);
-            else if (Tab == 7) tab("PNS 24/7", "point.3.connected.trianglepath.dotted", 7, 0);
             var bar = V.H(8, PanelUI.BackToChat(() => AgentStore.SelectChat()), tabs, V.Sp(4));
             if (Tab < 3)
             {
@@ -588,8 +586,7 @@ namespace MicroCode.Views
                 case 3: _content.Child = new AgentLogsView(_host); break;
                 case 4: _content.Child = new CostView(); break;
                 case 5: _content.Child = new AuditView(); break;
-                case 6: _content.Child = _consensus ?? (_consensus = new ConsensusView(_host.App)); break;
-                default: _content.Child = _pnsView ?? (_pnsView = new PnsView(_host.App, PnsOrchestrator.Shared)); break;
+                default: _content.Child = _consensus ?? (_consensus = new ConsensusView(_host.App)); break;
             }
         }
 
@@ -712,7 +709,7 @@ namespace MicroCode.Views
             var t = Theme.Current;
             string ws = _host.App.WorkspaceFolder;
             string md = ws != null ? TaskFiles.Read(ws, "walkthrough.md") : null;
-            var head = V.H(10, PanelUI.BackToChat(() => AgentStore.SelectChat()), Sym.Icon("sparkles", 16, t.Accent),
+            var head = V.H(10, PanelUI.BackToChat(() => AgentStore.SelectChat()), Sym.Icon("doc.text.magnifyingglass", 16, t.Accent),
                 V.VLead(2, V.T("Walkthrough Artifact", 16, FontWeights.SemiBold, t.Primary), V.T("Task accomplishments, verification results, and artifacts summary", 11, FontWeights.Normal, t.Secondary)), V.Sp(),
                 PanelUI.Small("arrow.clockwise", "Refresh", Render));
             var col = V.VLead(16, V.Self(head, Cross.Stretch), V.Self(new Border { Height = 1, Background = t.Separator }, Cross.Stretch));

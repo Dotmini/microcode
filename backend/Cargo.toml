@@ -78,9 +78,6 @@ notify = "6.1"
 walkdir = "2.4"
 glob = "0.3"
 
-# Process execution
-subprocess = "0.2"
-
 # Syntax highlighting
 syntect = "5.1"
 
@@ -122,7 +119,7 @@ tonic = "0.11"
 prost = "0.12"
 
 # Hybrid AI Engine
-candle-core = { version = "0.5.0", features = ["accelerate"] } 
+candle-core = "0.5.0"
 candle-transformers = "0.5.0"
 candle-nn = "0.5.0"
 tokenizers = "0.19"
@@ -138,8 +135,10 @@ polars = { version = "0.36", features = ["lazy", "ipc", "csv", "parquet", "json"
 
 # Terminal PTY
 portable-pty = "0.9"
-nix = "0.26"
 uniffi = { version = "0.25", features = ["cli"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.5.0", features = ["accelerate"] }
 
 # CLI TUI dependencies
 ratatui = "0.28"

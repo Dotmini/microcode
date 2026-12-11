@@ -90,6 +90,7 @@ namespace MicroCode.UI
             {"list.number",0xE8FD},{"applelogo",0xE7F8},{"apple.logo",0xE7F8},{"doc.zipper",0xE7B8},{"chart.bar",0xE9D2},
             {"paintbrush.pointed",0xE771},{"arrow.triangle.2.circlepath.circle",0xE895},{"text.line.first.and.arrowtriangle.forward",0xE8E4},
             {"hourglass",0xE916},{"arrow.up.message",0xE724},{"key.fill",0xE8D7},{"stop.circle",0xECCB},{"xmark.square",0xE711},
+            {"briefcase",0xE821},{"briefcase.fill",0xE821},{"pencil.line",0xE70F},{"gauge.medium",0xEC48},
             {"brain.filled.head.profile",0}, {"brain",0}, {"brain.head.profile",0}
         };
 
@@ -126,11 +127,26 @@ namespace MicroCode.UI
             return Icon(name, size, fg, FontWeights.Normal);
         }
 
+        static readonly System.Text.RegularExpressions.Regex LetterCircleRe =
+            new System.Text.RegularExpressions.Regex(@"^([a-z]|number)\.circle(\.fill)?$", System.Text.RegularExpressions.RegexOptions.Compiled);
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Geometry> _geoCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, Geometry>();
+
+        static Geometry CachedGeometry(string geo)
+        {
+            Geometry g;
+            if (_geoCache.TryGetValue(geo, out g)) return g;
+            g = Geometry.Parse(geo);
+            if (g.CanFreeze) g.Freeze();
+            _geoCache[geo] = g;
+            return g;
+        }
+
         public static SymbolIcon Icon(string name, double size, Brush fg, FontWeight weight)
         {
             var box = new SymbolIcon { VerticalAlignment = VerticalAlignment.Center, SnapsToDevicePixels = true, SymbolName = name };
             double em = Math.Round(size * Scale * 2) / 2;
-            var letter = System.Text.RegularExpressions.Regex.Match(name ?? "", @"^([a-z]|number)\.circle(\.fill)?$");
+            var letter = LetterCircleRe.Match(name ?? "");
             if (letter.Success)
             {
                 // SF "x.circle.fill": a filled disc with the letter knocked out (drawn in the surface colour).
@@ -166,7 +182,7 @@ namespace MicroCode.UI
             {
                 var p = new Path
                 {
-                    Data = Geometry.Parse(geo), Stroke = fg, StrokeThickness = weight.ToOpenTypeWeight() >= 600 ? 1.45 : 1.2,
+                    Data = CachedGeometry(geo), Stroke = fg, StrokeThickness = weight.ToOpenTypeWeight() >= 600 ? 1.45 : 1.2,
                     StrokeLineJoin = PenLineJoin.Round, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
                     Stretch = Stretch.Uniform, Width = em * 0.92, Height = em * 0.92, Fill = Brushes.Transparent
                 };

@@ -72,7 +72,8 @@ namespace MicroCode.Views
     /// <summary>The Codable wire / file form of tasks: the Mac's synthesized keys, ISO-8601 dates without fractions.</summary>
     public static class TeamTaskJson
     {
-        static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        [ThreadStatic] static JavaScriptSerializer _js;
+        static JavaScriptSerializer Js { get { return _js ?? (_js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }); } }
 
         public static string Iso(DateTime t) { return t.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture); }
 
@@ -528,7 +529,8 @@ namespace MicroCode.Views
         public static readonly string[] All = { "slack", "teams" };
         const string DefaultsKey = "microcode.team-integrations.v1";
         static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
-        static readonly JavaScriptSerializer Js = new JavaScriptSerializer();
+        [ThreadStatic] static JavaScriptSerializer _js2;
+        static JavaScriptSerializer Js { get { return _js2 ?? (_js2 = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }); } }
         /// <summary>Tests point webhooks at a loopback server; the product never sets this.</summary>
         public static bool AllowLoopbackForTests;
 

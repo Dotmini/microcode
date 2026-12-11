@@ -48,7 +48,7 @@ impl McpServerState {
     }
 
     fn validate_path(&self, input: &str) -> Result<PathBuf, String> {
-        let path = if input.starts_with('/') {
+        let path = if std::path::Path::new(input).is_absolute() {
             PathBuf::from(input)
         } else {
             self.workspace.join(input)

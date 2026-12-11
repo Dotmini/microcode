@@ -78,16 +78,37 @@ namespace MicroCode.Views
             Raise();
         }
 
-        /// <summary>Live-queries one engine's model list (`agy models`, `opencode models`) when its model picker opens. Results younger than the TTL are reused.</summary>
+        /// <summary>Live-queries any of the 10 ACP engines' model lists when its model picker opens (macOS v2.5.49 parity).</summary>
         public static void RefreshLiveModels(string engineId, bool force)
         {
-            if (engineId != "agy" && engineId != "opencode") return;
+            if (string.IsNullOrEmpty(engineId)) return;
             lock (_gate)
             {
                 DateTime last;
                 if (!force && _lastLiveQuery.TryGetValue(engineId, out last) && (DateTime.UtcNow - last).TotalSeconds < LiveQueryTtlSeconds) return;
+                _lastLiveQuery[engineId] = DateTime.UtcNow;
             }
-            var refreshed = engineId == "agy" ? DiscoverAgy(true) : DiscoverOpenCode(true);
+            AcpEngineInfo refreshed = null;
+            switch (engineId)
+            {
+                case "agy": refreshed = DiscoverAgy(true); break;
+                case "opencode": refreshed = DiscoverOpenCode(true); break;
+                case "codex": refreshed = DiscoverCodex(); break;
+                case "claude_code":
+                case "claude": refreshed = DiscoverClaude(); break;
+                case "gemini_cli": refreshed = DiscoverGeminiCli(); break;
+                case "zed": refreshed = DiscoverZed(); break;
+                case "goose": refreshed = DiscoverGoose(); break;
+                case "qwen": refreshed = DiscoverQwen(); break;
+                case "aider": refreshed = DiscoverAider(); break;
+                case "copilot":
+                case "github_copilot": refreshed = DiscoverCopilot(); break;
+                case "cursor":
+                case "cursor_agent": refreshed = DiscoverCursor(); break;
+                case "cline": refreshed = DiscoverCline(); break;
+                default: return;
+            }
+            if (refreshed == null) return;
             lock (_gate)
             {
                 var list = new List<AcpEngineInfo>(_engines);
@@ -480,30 +501,38 @@ namespace MicroCode.Views
                 Fallback("aider", "sonnet", "Aider Architect (Claude Sonnet)", "deepseek", "Aider Architect (DeepSeek V3)", "o3-mini", "Aider Architect (o3-mini)"));
         }
 
+        /// <summary>Quote-aware JSONC comment stripper: never corrupts URLs like "https://..." inside strings (macOS v2.5.49 fix).</summary>
         public static string StripJsonComments(string input)
         {
-            var output = new StringBuilder();
-            bool inBlock = false;
-            foreach (var raw in (input ?? "").Split('\n'))
+            string s = input ?? "";
+            var output = new StringBuilder(s.Length);
+            bool inStr = false, esc = false, inLine = false, inBlock = false;
+            for (int i = 0; i < s.Length; i++)
             {
-                string cur = raw;
+                char c = s[i];
+                char next = i + 1 < s.Length ? s[i + 1] : '\0';
+                if (inLine)
+                {
+                    if (c == '\n') { inLine = false; output.Append(c); }
+                    continue;
+                }
                 if (inBlock)
                 {
-                    int end = cur.IndexOf("*/", StringComparison.Ordinal);
-                    if (end < 0) continue;
-                    cur = cur.Substring(end + 2);
-                    inBlock = false;
+                    if (c == '*' && next == '/') { inBlock = false; i++; }
+                    continue;
                 }
-                int start;
-                while ((start = cur.IndexOf("/*", StringComparison.Ordinal)) >= 0)
+                if (inStr)
                 {
-                    int end = cur.IndexOf("*/", start + 2, StringComparison.Ordinal);
-                    if (end >= 0) cur = cur.Remove(start, end + 2 - start);
-                    else { cur = cur.Substring(0, start); inBlock = true; break; }
+                    output.Append(c);
+                    if (esc) { esc = false; }
+                    else if (c == '\\') { esc = true; }
+                    else if (c == '"') { inStr = false; }
+                    continue;
                 }
-                int sl = cur.IndexOf("//", StringComparison.Ordinal);
-                if (sl >= 0) cur = cur.Substring(0, sl);
-                output.Append(cur).Append('\n');
+                if (c == '"') { inStr = true; output.Append(c); continue; }
+                if (c == '/' && next == '/') { inLine = true; i++; continue; }
+                if (c == '/' && next == '*') { inBlock = true; i++; continue; }
+                output.Append(c);
             }
             return output.ToString();
         }

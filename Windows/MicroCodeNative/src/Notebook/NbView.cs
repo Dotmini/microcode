@@ -536,7 +536,7 @@ namespace MicroCode.Views
                 i("Python", "p.circle.fill", () => AddCell("Code", "Python")), i("R", "r.circle.fill", () => AddCell("Code", "R")),
                 i("Julia", "j.circle.fill", () => AddCell("Code", "Julia")), i("SQL", "cylinder.fill", () => AddCell("Code", "SQL")),
                 MenuItemSpec.Sep(), MenuItemSpec.Header("Compiled"),
-                i("Ardium", "sparkles", () => AddCell("Code", "Ardium")), i("Rust", "gearshape.fill", () => AddCell("Code", "Rust")),
+                i("Ardium", "bolt.fill", () => AddCell("Code", "Ardium")), i("Rust", "gearshape.fill", () => AddCell("Code", "Rust")),
                 i("Go", "g.circle.fill", () => AddCell("Code", "Go")), i("C++", "c.circle.fill", () => AddCell("Code", "C++")),
                 i("Objective-C", "apple.logo", () => AddCell("Code", "Objective-C")),
                 MenuItemSpec.Sep(), MenuItemSpec.Header("Documents"),

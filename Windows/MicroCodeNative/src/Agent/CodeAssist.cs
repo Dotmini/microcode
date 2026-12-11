@@ -499,10 +499,17 @@ namespace MicroCode.Views
             }
             if ((string)merged[0]["role"] == "model") merged.Insert(0, Content("user", new List<object> { TextPart("Begin.") }));
 
+            var genCfg = new Dictionary<string, object> { { "maxOutputTokens", gemini ? 65536 : 16384 } };
+            var thinkCfg = gemini ? AIReasoning.BuildGeminiThinkingConfig(model, AIReasoning.SyncWithModel(model)) : null;
+            if (thinkCfg != null) genCfg["thinkingConfig"] = thinkCfg;
+            // Gemini 3+/4 models reject custom temperature when thinkingConfig is active
+            bool isG3Plus = (model ?? "").ToLowerInvariant().Contains("gemini-3") || (model ?? "").ToLowerInvariant().Contains("gemini-4") || (model ?? "").ToLowerInvariant().Contains("argon");
+            if (thinkCfg == null || !isG3Plus) genCfg["temperature"] = 0.2;
+
             var inner = new Dictionary<string, object>
             {
                 { kind == Jetski ? "sessionId" : "session_id", Guid.NewGuid().ToString().ToUpperInvariant() },
-                { "generationConfig", new Dictionary<string, object> { { "temperature", 0.7 }, { "maxOutputTokens", gemini ? 65536 : 16384 } } },
+                { "generationConfig", genCfg },
                 { "contents", merged }
             };
             if (sys.Length > 0) inner["systemInstruction"] = new Dictionary<string, object> { { "parts", new List<object> { TextPart(sys.ToString()) } } };

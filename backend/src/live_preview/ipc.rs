@@ -6,6 +6,7 @@ use crate::error::{AppError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
@@ -65,11 +66,13 @@ pub fn get_socket_path() -> PathBuf {
 }
 
 /// Preview IPC Server
+#[cfg(unix)]
 pub struct PreviewServer {
     socket_path: PathBuf,
     listener: Option<UnixListener>,
 }
 
+#[cfg(unix)]
 impl PreviewServer {
     /// Create a new preview server
     pub fn new() -> Self {
@@ -188,6 +191,7 @@ impl PreviewServer {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PreviewServer {
     fn drop(&mut self) {
         self.stop();
@@ -195,10 +199,12 @@ impl Drop for PreviewServer {
 }
 
 /// Preview IPC Client (used by IDE)
+#[cfg(unix)]
 pub struct PreviewClient {
     stream: Option<UnixStream>,
 }
 
+#[cfg(unix)]
 impl PreviewClient {
     pub fn new() -> Self {
         Self { stream: None }

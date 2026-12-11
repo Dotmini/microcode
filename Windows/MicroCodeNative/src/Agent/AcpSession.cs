@@ -817,14 +817,44 @@ namespace MicroCode.Views
         {
             lock (_gate)
             {
+                string raw = (modelId ?? "").Trim();
                 string requested = NormalizedRequestedModel(modelId);
-                if (requested == null) return;
+                if (requested == null)
+                {
+                    // Allow reverting back to default/auto instead of silently ignoring
+                    if (raw.Length == 0 || raw.Equals("auto", StringComparison.OrdinalIgnoreCase) || raw.Equals("default", StringComparison.OrdinalIgnoreCase) || raw.Equals("agent default", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _requestedModelId = null;
+                        if (!IsStandardAcp) _model = null;
+                    }
+                    return;
+                }
                 if (requested != _requestedModelId) _lastUnavailableReported = null;
                 _requestedModelId = requested;
                 if (!IsStandardAcp) _model = requested;
                 if (!IsStandardAcp || _proc == null || !_proc.IsRunning || _sessionId == null || _activePromptId.HasValue || _promptGateId.HasValue) return;
                 SendModelChangeIfNeeded();
                 FlushPendingYields();
+            }
+        }
+
+        string _requestedEffort;
+        public void SelectEffort(AIReasoningEffort effort)
+        {
+            lock (_gate)
+            {
+                string eff = AIReasoning.Raw(effort);
+                _requestedEffort = eff;
+                if (!IsStandardAcp || _proc == null || !_proc.IsRunning || _sessionId == null) return;
+                var opt = _configOptions.FirstOrDefault(o =>
+                    string.Equals(o.Category, "thought_level", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(o.Id, "thought_level", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(o.Id, "effort", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(o.Id, "reasoning_effort", StringComparison.OrdinalIgnoreCase));
+                if (opt != null && !string.Equals(opt.CurrentValue, eff, StringComparison.OrdinalIgnoreCase))
+                {
+                    SetConfigOptionLocked(opt.Id, eff);
+                }
             }
         }
 
@@ -1050,15 +1080,34 @@ namespace MicroCode.Views
             var leading = new List<string>();
             try { leading.Add(Path.GetDirectoryName(executablePath)); } catch { }
             env["PATH"] = AcpToolEnvironment.AugmentedPath(path, leading);
-            // forward keys configured in MicroCode when the environment does not already carry them
-            string gemini = AIConfig.KeyFor("gemini"), openai = AIConfig.KeyFor("openai"), anthropic = AIConfig.KeyFor("anthropic"), deepseek = AIConfig.KeyFor("deepseek");
-            if (!string.IsNullOrEmpty(gemini)) { if (!env.ContainsKey("GEMINI_API_KEY")) env["GEMINI_API_KEY"] = gemini; if (!env.ContainsKey("GOOGLE_API_KEY")) env["GOOGLE_API_KEY"] = gemini; }
-            string gk; if (env.TryGetValue("GEMINI_API_KEY", out gk) && !string.IsNullOrEmpty(gk) && !env.ContainsKey("GEMINI_DEFAULT_AUTH_TYPE")) env["GEMINI_DEFAULT_AUTH_TYPE"] = "gemini-api-key";
+            // Forward BYOK keys ONLY when the CLI does not have its own local OAuth sign-in
+            // (prevents accidentally hijacking Claude Pro / ChatGPT Plus / AGY OAuth sessions into API billing)
+            bool hasClaudeOAuth = !string.IsNullOrEmpty(Subscription.ReadClaudeCliOAuthToken()) || Subscription.HasClaudeCodeLogin();
+            bool hasCodexOAuth = Codex.Load("") != null;
+            bool hasGeminiOAuth = CodeAssist.HasCredentials("");
+            string gemini = AIConfig.KeyFor("gemini"), openai = AIConfig.KeyFor("openai"), anthropic = AIConfig.KeyFor("anthropic"), deepseek = AIConfig.KeyFor("deepseek"), qwenKey = AIConfig.KeyFor("qwen");
+            if (!string.IsNullOrEmpty(gemini) && (!hasGeminiOAuth || _config.Kind == AcpAgentKinds.GeminiCli))
+            {
+                if (!env.ContainsKey("GEMINI_API_KEY")) env["GEMINI_API_KEY"] = gemini;
+                if (!env.ContainsKey("GOOGLE_API_KEY")) env["GOOGLE_API_KEY"] = gemini;
+                if (!hasGeminiOAuth && !env.ContainsKey("GEMINI_DEFAULT_AUTH_TYPE")) env["GEMINI_DEFAULT_AUTH_TYPE"] = "gemini-api-key";
+            }
             string term; if (!env.TryGetValue("TERM", out term) || string.IsNullOrEmpty(term) || term == "dumb") env["TERM"] = "xterm-256color";
             if (!env.ContainsKey("COLORTERM")) env["COLORTERM"] = "truecolor";
-            if (!string.IsNullOrEmpty(openai) && !env.ContainsKey("OPENAI_API_KEY")) env["OPENAI_API_KEY"] = openai;
-            if (!string.IsNullOrEmpty(anthropic) && !env.ContainsKey("ANTHROPIC_API_KEY")) env["ANTHROPIC_API_KEY"] = anthropic;
+            if (!string.IsNullOrEmpty(openai) && !hasCodexOAuth && !env.ContainsKey("OPENAI_API_KEY")) env["OPENAI_API_KEY"] = openai;
+            if (!string.IsNullOrEmpty(anthropic) && !hasClaudeOAuth && !env.ContainsKey("ANTHROPIC_API_KEY")) env["ANTHROPIC_API_KEY"] = anthropic;
             if (!string.IsNullOrEmpty(deepseek) && !env.ContainsKey("DEEPSEEK_API_KEY")) env["DEEPSEEK_API_KEY"] = deepseek;
+            if (!string.IsNullOrEmpty(qwenKey) && _config.Kind == AcpAgentKinds.Qwen)
+            {
+                if (!env.ContainsKey("DASHSCOPE_API_KEY")) env["DASHSCOPE_API_KEY"] = qwenKey;
+                if (!env.ContainsKey("QWEN_API_KEY")) env["QWEN_API_KEY"] = qwenKey;
+            }
+            if (_config.Kind == AcpAgentKinds.ClaudeCode)
+            {
+                string ml = (_model ?? "").ToLowerInvariant();
+                if (!ml.Contains("haiku"))
+                    env["CLAUDE_CODE_EFFORT_LEVEL"] = AIReasoning.Raw(AIReasoning.Current);
+            }
             env["MICROCODE_WORKSPACE"] = workspacePath ?? "";
             env["MICROCODE_ACP"] = "1";
             if (_config.Kind == AcpAgentKinds.Agy && _sessionId != null) env["ANTIGRAVITY_CONVERSATION_ID"] = _sessionId;
@@ -1077,14 +1126,21 @@ namespace MicroCode.Views
             if (kind == AcpAgentKinds.ClaudeCode)
             {
                 a.AddRange(new[] { "-p", task, "--output-format", "stream-json", "--include-partial-messages", "--verbose" });
-                string raw = (model ?? "").Trim();
+                string raw = NormalizeClaudeModel(model);
                 string lower = raw.ToLowerInvariant();
-                if (raw.Length > 0 && lower != "auto" && lower != "default") { a.Add("--model"); a.Add(raw); }
+                if (raw.Length > 0 && lower != "auto" && lower != "default" && lower != "agent default") { a.Add("--model"); a.Add(raw); }
                 // permission bypass only in Full Auto: elsewhere nobody can answer a prompt in -p mode, so asks are denied
                 if (bypass) a.Add("--dangerously-skip-permissions");
                 else if (_headlessClaudePermissionPrompts) { a.Add("--permission-prompts"); a.Add("none"); }
                 if (_sessionId != null) { a.Add("--resume"); a.Add(_sessionId); }
-                a.AddRange(lower.Contains("haiku") ? AcpAgentDetection.StripEffortArguments(_config.Arguments) : _config.Arguments);
+                // Always strip stale baked --effort and inject live AIReasoning effort (skip Haiku)
+                var cleanArgs = AcpAgentDetection.StripEffortArguments(_config.Arguments);
+                a.AddRange(cleanArgs);
+                if (!lower.Contains("haiku"))
+                {
+                    string eff = AIReasoning.Raw(AIReasoning.Current);
+                    a.Add("--effort"); a.Add(eff);
+                }
             }
             else if (kind == AcpAgentKinds.Agy)
             {
@@ -1099,9 +1155,12 @@ namespace MicroCode.Views
             else if (kind == AcpAgentKinds.OpenCode)
             {
                 a.AddRange(new[] { "run", "--format", "json", "-m", ResolveOpenCodeModel(model) });
+                string eff = AIReasoning.Raw(AIReasoning.Current);
+                a.Add("--variant"); a.Add(eff);
+                if (AIReasoning.Current >= AIReasoningEffort.High) a.Add("--thinking");
                 if (!string.IsNullOrEmpty(_sessionId) && _sessionId != "opencode" && _sessionId != "completed" && _sessionId != "unknown") { a.Add("-s"); a.Add(_sessionId); }
-                a.Add(task);
                 a.AddRange(extra.Where(x => x != "--auto"));
+                a.Add(task);
             }
             else if (kind == AcpAgentKinds.Codex)
             {
@@ -1113,6 +1172,8 @@ namespace MicroCode.Views
                 else if (_sessionId == null) { a.Add("--sandbox"); a.Add("workspace-write"); }
                 string cm = SanitizeCodexModel(model);
                 if (cm != null) { a.Add("--model"); a.Add(cm); }
+                string codexEff = AIReasoning.OpenAIReasoningEffortValue(cm ?? "gpt-5.4-codex", AIReasoning.Current);
+                a.Add("-c"); a.Add("model_reasoning_effort=\"" + codexEff + "\"");
                 a.AddRange(extra);
                 if (_sessionId != null) a.Add(_sessionId);
                 a.Add(task);
@@ -1122,8 +1183,8 @@ namespace MicroCode.Views
                 // Full Auto only: without --yolo, headless Gemini / Qwen run read-only
                 a.AddRange(new[] { "-p", task, "--output-format", "stream-json" });
                 if (bypass) a.Add("--yolo");
-                string m = NormalizedRequestedModel(model);
-                if (m != null && m.ToLowerInvariant() != "default" && (kind == AcpAgentKinds.GeminiCli || m.ToLowerInvariant().Contains("qwen"))) { a.Add("-m"); a.Add(m); }
+                string m = SanitizeFlagAdapterModel(kind, model);
+                if (m != null) { a.Add("-m"); a.Add(m); }
                 a.AddRange(extra);
             }
             else if (kind == AcpAgentKinds.Cursor)
@@ -1138,17 +1199,26 @@ namespace MicroCode.Views
                 if (Path.GetFileNameWithoutExtension(executablePath).Equals("gh", StringComparison.OrdinalIgnoreCase)) a.Add("copilot");
                 a.Add("-p"); a.Add(task);
                 if (bypass) a.Add("--allow-all-tools");
-                if (PassThroughModel(model)) { a.Add("--model"); a.Add(model); }
+                string copModel = NormalizeCopilotModel(model);
+                if (!string.IsNullOrEmpty(copModel)) { a.Add("--model"); a.Add(copModel); }
                 a.AddRange(extra);
             }
             else if (kind == AcpAgentKinds.Goose) { a.Add("acp"); a.AddRange(extra); }
-            else if (kind == AcpAgentKinds.Cline) { a.Add(task); if (bypass) a.Add("--auto-approve"); a.AddRange(extra); }
+            else if (kind == AcpAgentKinds.Cline)
+            {
+                if (bypass) a.Add("--auto-approve");
+                if (PassThroughModel(model)) { a.Add("--model"); a.Add(StripProviderPrefix(model)); }
+                a.AddRange(extra);
+                a.Add(task);
+            }
             else if (kind == AcpAgentKinds.Aider)
             {
                 a.Add("--no-auto-commits"); a.Add("--no-git");
                 if (bypass) a.Add("--yes");
-                a.Add("--message"); a.Add(task);
+                if (PassThroughModel(model)) { a.Add("--model"); a.Add(model); }
+                a.Add("--reasoning-effort"); a.Add(AIReasoning.Raw(AIReasoning.Current));
                 a.AddRange(extra);
+                a.Add("--message"); a.Add(task);
             }
             else if (kind == AcpAgentKinds.Zed)
             {
@@ -1167,12 +1237,55 @@ namespace MicroCode.Views
             return !model.Contains("/") && !l.Contains("argon") && !l.Contains("5-5");
         }
 
-        public static string SanitizeCodexModel(string raw)
+        static string StripProviderPrefix(string raw)
+        {
+            string t = (raw ?? "").Trim();
+            int sl = t.IndexOf('/');
+            return sl >= 0 && sl + 1 < t.Length ? t.Substring(sl + 1) : t;
+        }
+
+        static string NormalizeClaudeModel(string raw)
+        {
+            string t = StripProviderPrefix(raw);
+            if (t.Length == 0) return "";
+            t = ModelPickerLabelFormatter.UntieredBase(t);
+            return t;
+        }
+
+        static string NormalizeCopilotModel(string raw)
+        {
+            if (!PassThroughModel(raw)) return null;
+            string t = StripProviderPrefix(raw);
+            if (t.StartsWith("claude-", StringComparison.OrdinalIgnoreCase))
+                t = t.Replace("-4-6", "-4.6").Replace("-4-5", "-4.5").Replace("-5-5", "-5.5");
+            return t;
+        }
+
+        static string SanitizeFlagAdapterModel(AcpAgentKind kind, string raw)
         {
             string t = (raw ?? "").Trim();
             if (t.Length == 0) return null;
             string l = t.ToLowerInvariant();
-            if (l.Contains("/") || l.Contains("argon") || l == "sonnet" || l == "opus" || l == "haiku") return null;
+            if (l == "auto" || l == "default" || l == "agent default") return null;
+            if (l.StartsWith("google/")) t = t.Substring(7);
+            else if (l.StartsWith("models/")) t = t.Substring(7);
+            else if (l.StartsWith("qwen/")) t = t.Substring(5);
+            l = t.ToLowerInvariant();
+            if (kind == AcpAgentKinds.GeminiCli)
+            {
+                if (l.Contains("claude") || l.StartsWith("gpt-") || l.Contains("deepseek") || l.Contains("argon") || l.Contains("5-5")) return null;
+                return t;
+            }
+            return l.Contains("qwen") ? t : null;
+        }
+
+        public static string SanitizeCodexModel(string raw)
+        {
+            string t = (raw ?? "").Trim();
+            if (t.Length == 0) return null;
+            if (t.StartsWith("openai/", StringComparison.OrdinalIgnoreCase)) t = t.Substring(7);
+            string l = t.ToLowerInvariant();
+            if (l == "auto" || l == "default" || l == "agent default" || l.Contains("/") || l.Contains("argon") || l == "sonnet" || l == "opus" || l == "haiku") return null;
             foreach (var p in new[] { "claude", "gemini", "gemma", "deepseek", "qwen", "glm", "llama", "mistral", "omni" }) if (l.StartsWith(p, StringComparison.Ordinal)) return null;
             return t;
         }
@@ -1396,6 +1509,9 @@ namespace MicroCode.Views
                 FailHandshake(_config.Name + (_transportLabel != null ? " (" + _transportLabel + ")" : "") + " did not answer `" + method + "` within " + s + " s. Check that the agent is installed, signed in, and starts in a terminal; then try again.");
             else if (method == "session/set_model" || method == "session/set_config_option" || method == "session/set_mode")
             {
+                // Clear stuck pending request so subsequent turns never enter a 15s infinite timeout retry loop (macOS v2.5.49 fix)
+                if (method == "session/set_model") _requestedModelId = null;
+                else if (method == "session/set_config_option") { _requestedModelId = null; _requestedEffort = null; }
                 ProcessEvent(AcpEvent.OfSystem(_config.Name + " did not confirm `" + method + "` within " + s + " s.", "rpc_timeout"));
                 ReleasePromptGate(id);
             }

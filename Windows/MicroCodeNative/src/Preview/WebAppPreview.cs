@@ -75,8 +75,16 @@ window.__mcInspect={toggle:function(){on=!on;if(!on){box.style.display='none';ta
             _reloadDebounce.Tick += delegate { _reloadDebounce.Stop(); if (_web != null && _current != null) _web.Reload(); };
             _emulateDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
             _emulateDebounce.Tick += delegate { _emulateDebounce.Stop(); ApplyEmulation(); };
-            _logPump = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
-            _logPump.Tick += delegate { RenderDrawer(); RenderBar(); };
+            _logPump = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+            _logPump.Tick += delegate
+            {
+                var dev = DevServer.Current;
+                bool running = dev != null && dev.Running;
+                int logLen = dev != null && dev.Log != null ? dev.Log.Length : 0;
+                if (logLen != _lastLogLen) { _lastLogLen = logLen; RenderDrawer(); }
+                if (running != _lastDevRunning) { _lastDevRunning = running; RenderBar(); }
+                if (!running && !_showLogs) _logPump.Stop();
+            };
             var col = new DockPanel { LastChildFill = true };
             foreach (var b in new[] { _bar, _drawer, _banner }) { DockPanel.SetDock(b, Dock.Top); col.Children.Add(b); }
             DockPanel.SetDock(_inspect, Dock.Bottom); col.Children.Add(_inspect);
@@ -141,6 +149,15 @@ window.__mcInspect={toggle:function(){on=!on;if(!on){box.style.display='none';ta
             _web.NavigationCompleted += (ok, status) =>
             {
                 _loading = false;
+                // Localhost IPv4 fallback: retry once via 127.0.0.1 if IPv6 ::1 refused (macOS 6c732f4 parity)
+                if (!ok && !_ipv4Retried && _current != null && _current.IndexOf("://localhost:", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    _ipv4Retried = true;
+                    string ipv4 = _current.Replace("://localhost:", "://127.0.0.1:").Replace("://LOCALHOST:", "://127.0.0.1:");
+                    _current = ipv4;
+                    _web.Navigate(ipv4);
+                    return;
+                }
                 _status = ok ? null : "Could not load the page (" + WebError(status) + ")";
                 RenderBar(); RenderBanner();
                 if (ok) _web.ExecuteScript("!!(document.querySelector('script[src*=\"/@vite/client\"]')||window.webpackHotUpdate||window.__NEXT_DATA__||window.__webpack_require__||window.__parcel__require__)", r => { _hasHmr = r == "true"; });
@@ -171,6 +188,19 @@ window.__mcInspect={toggle:function(){on=!on;if(!on){box.style.display='none';ta
             }
         }
 
+        string _pinnedUrl;
+        bool _ipv4Retried;
+        public string CurrentUrl { get { return _current ?? _pinnedUrl; } }
+        public bool IsPinned { get { return !string.IsNullOrEmpty(_pinnedUrl); } }
+
+        public void ReloadPinned()
+        {
+            if (!string.IsNullOrEmpty(_pinnedUrl) && (_current == null || _current == "about:blank" || !string.Equals(_current, _pinnedUrl, StringComparison.OrdinalIgnoreCase)))
+                Navigate(_pinnedUrl);
+            else
+                Reload(false);
+        }
+
         public void Navigate(string url)
         {
             if (string.IsNullOrWhiteSpace(url)) return;
@@ -182,6 +212,8 @@ window.__mcInspect={toggle:function(){on=!on;if(!on){box.style.display='none';ta
                 else url = (url.StartsWith("localhost") || url.StartsWith("127.") ? "http://" : "https://") + url;
             }
             EnsureBrowser();
+            _pinnedUrl = url;
+            _ipv4Retried = false;
             _current = url; _status = null; _errors.Clear();
             if (!_web.Navigate(url)) _status = "Not a valid address: " + url;
             if (_url != null) _url.Text = url;
@@ -190,7 +222,8 @@ window.__mcInspect={toggle:function(){on=!on;if(!on){box.style.display='none';ta
 
         void Reload(bool hard)
         {
-            if (_web == null || _current == null) { ResolveInitialUrl(); return; }
+            if (_web == null || _current == null) { if (!string.IsNullOrEmpty(_pinnedUrl)) Navigate(_pinnedUrl); else ResolveInitialUrl(); return; }
+            if (!string.IsNullOrEmpty(_pinnedUrl) && (_current == "about:blank" || _current.StartsWith("data:"))) { Navigate(_pinnedUrl); return; }
             _errors.Clear(); RenderBanner();
             if (hard) _web.CallDevTools("Network.clearBrowserCache", "{}", r => _web.Reload());
             else _web.Reload();
@@ -250,8 +283,8 @@ window.__mcInspect={toggle:function(){on=!on;if(!on){box.style.display='none';ta
             try
             {
                 _watch = new FileSystemWatcher(ws) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName };
-                FileSystemEventHandler h = (s, e) => Dispatcher.BeginInvoke(new Action(() => OnFileChanged(e.FullPath)));
-                _watch.Changed += h; _watch.Created += h; _watch.Renamed += (s, e) => Dispatcher.BeginInvoke(new Action(() => OnFileChanged(e.FullPath)));
+                FileSystemEventHandler h = (s, e) => { if (IsWatchablePath(e.FullPath)) Dispatcher.BeginInvoke(new Action(() => OnFileChanged(e.FullPath))); };
+                _watch.Changed += h; _watch.Created += h; _watch.Renamed += (s, e) => { if (IsWatchablePath(e.FullPath)) Dispatcher.BeginInvoke(new Action(() => OnFileChanged(e.FullPath))); };
                 _watch.EnableRaisingEvents = true;
             }
             catch (ArgumentException ex) { System.Diagnostics.Debug.WriteLine("preview watcher: " + ex.Message); }
@@ -261,11 +294,23 @@ window.__mcInspect={toggle:function(){on=!on;if(!on){box.style.display='none';ta
         static readonly string[] WebExt = { ".html", ".htm", ".css", ".scss", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte", ".astro", ".json", ".svg", ".png", ".jpg", ".md" };
         static readonly string[] SkipDirs = { "\\node_modules\\", "\\.git\\", "\\dist\\", "\\build\\", "\\.next\\", "\\.vite\\", "\\.svelte-kit\\", "\\out\\", "\\.microcode\\", "\\target\\" };
 
+        int _lastLogLen = -1;
+        bool _lastDevRunning;
+
+        static bool IsWatchablePath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string ext = Path.GetExtension(path).ToLowerInvariant();
+            if (!WebExt.Contains(ext)) return false;
+            for (int i = 0; i < SkipDirs.Length; i++)
+                if (path.IndexOf(SkipDirs[i], StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            return true;
+        }
+
         void OnFileChanged(string path)
         {
             if (!_liveReload || _web == null || _current == null) return;
-            if (!WebExt.Contains(Path.GetExtension(path).ToLowerInvariant())) return;
-            if (SkipDirs.Any(d => path.IndexOf(d, StringComparison.OrdinalIgnoreCase) >= 0)) return;
+            if (!IsWatchablePath(path)) return;
             // dev servers with hot module replacement update the page themselves
             if (_current.StartsWith("file:", StringComparison.OrdinalIgnoreCase) || !_hasHmr) { _reloadDebounce.Stop(); _reloadDebounce.Start(); }
         }
@@ -515,7 +560,7 @@ window.__mcInspect={toggle:function(){on=!on;if(!on){box.style.display='none';ta
                 var first = V.T(_errors.Count + " Error(s) — " + _errors[0].Split('\n')[0], 10.5, FontWeights.Medium, t.Primary); first.TextTrimming = TextTrimming.CharacterEllipsis;
                 row.Children.Add(V.Shrink(first));
                 row.Children.Add(V.Sp());
-                var fix = V.Button(V.Box(V.H(3, Sym.Icon("wand.and.stars", 9, Brushes.White), V.T("Fix in Agent", 10, FontWeights.SemiBold, Brushes.White)), V.P(7, 3), t.Accent, 4), () =>
+                var fix = V.Button(V.Box(V.H(3, Sym.Icon("wrench.and.screwdriver", 9, Brushes.White), V.T("Fix in Agent", 10, FontWeights.SemiBold, Brushes.White)), V.P(7, 3), t.Accent, 4), () =>
                     SendToAgent("The web preview at " + _current + " reports these runtime errors. Find the cause in the workspace and fix it:\n\n" + string.Join("\n", _errors.Take(20).Select(e => "- " + e))));
                 fix.ToolTip = "Send all console errors, stack traces, and broken asset URLs to AI Agent to fix";
                 row.Children.Add(fix);

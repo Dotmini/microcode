@@ -318,7 +318,9 @@ namespace MicroCode.Views
                 cfg = existing != null ? existing.Clone() : AcpAgentConfig.DefaultFor(kind, path);
                 if (ResolveExecutablePath(cfg.Command) == null) cfg.Command = path;
                 var args = AcpAgentDetection.StripEffortArguments(cfg.Arguments);
-                if (kind.SupportsEffortFlag && !string.IsNullOrEmpty(effort) && effort.ToLowerInvariant() != "agent default") { args.Add("--effort"); args.Add(effort.ToLowerInvariant()); }
+                // Do not bake stale --effort into saved arguments; sync live AIReasoning.Current instead (macOS v2.5.49 fix)
+                if (!string.IsNullOrEmpty(effort) && !effort.Equals("agent default", StringComparison.OrdinalIgnoreCase))
+                    AIReasoning.Current = AIReasoning.Parse(effort);
                 cfg.Arguments = args;
             }
             RegisterAgent(cfg);

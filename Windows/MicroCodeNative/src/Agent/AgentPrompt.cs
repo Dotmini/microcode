@@ -78,7 +78,8 @@ namespace MicroCode.Views
             sb.Append("- Use fenced code blocks with a language tag for snippets.\n");
             if (tools && workspace)
             {
-                sb.Append("\n## Rules\n1. Take action — read files, WRITE changes, RUN commands. Don't just describe.\n2. Read a file before modifying it. Locate code with `grep_search` / `file_search` / `codebase_search` first and read only the relevant ranges (`start_line` / `end_line`).\n3. Make minimal, targeted edits with `replace_in_file`; use `file_write` for new files or complete rewrites.\n4. After changes, verify by running the build / tests with `shell`. If a command fails, analyse the error and fix it.\n5. Call independent read/search tools together in one turn; you decide when the task is done.\n6. SAFETY: never delete user files or folders blindly (`rmdir /s`, `del /s`, `git clean -fdx` are blocked); never `git init`, `git commit` or `git push` unless the user asks.\n7. Never write API keys, passwords or tokens into files or logs.\n8. Files protected by Scope Lock cannot be edited; tell the user instead of working around it.\n9. For genuinely multi-step implementations keep the concrete steps in `.microcode/task.md` (`agent_plan`) and check an item off `- [x]` only after a tool result proves it. Do not touch task.md for simple questions.\n10. `shell` runs cmd.exe on Windows; use `powershell -NoProfile -Command \"…\"` when PowerShell is needed.\n");
+                sb.Append("\n## Rules\n1. Take action — read files, WRITE changes, RUN commands. Don't just describe.\n2. Read a file before modifying it. Locate code with `grep_search` / `file_search` / `codebase_search` first and read only the relevant ranges (`start_line` / `end_line`).\n3. Make minimal, targeted edits with `replace_in_file`; use `file_write` for new files or complete rewrites.\n4. After changes, verify by running the build / tests with `shell`. If a command fails, analyse the error and fix it.\n5. Call independent read/search tools together in one turn; you decide when the task is done.\n6. SAFETY: never delete user files or folders blindly (`rmdir /s`, `del /s`, `git clean -fdx` are blocked); never `git init`, `git commit` or `git push` unless the user asks.\n7. Never write API keys, passwords or tokens into files or logs.\n8. Files protected by Scope Lock cannot be edited; tell the user instead of working around it.\n9. For genuinely multi-step implementations keep the concrete steps in `.microcode/task.md` (`agent_plan`) and check an item off `- [x]` only after a tool result proves it. Do not touch task.md for simple questions.\n10. `shell` runs cmd.exe on Windows; use `powershell -NoProfile -Command \"…\"` when PowerShell is needed.\n11. For Thai Government (สารบรรณ) or Corporate PDF/Word documents, always use `export_pdf` and `export_docx` with the appropriate official template.\n\n");
+                sb.Append(UIQualityGate.DesignContractPrompt).Append("\n");
             }
             return sb.ToString();
         }
@@ -86,6 +87,13 @@ namespace MicroCode.Views
         /// <summary>Full system prompt: stable prefix + PromptLayout.DynamicBoundary + per-request context.</summary>
         public static string Build(string ws, bool plan, bool tools, string userPrompt, string persona)
         {
+            if (persona == "work")
+            {
+                return "You are MicroCode Work — a sharp executive, research, document, and strategy assistant running natively on Windows.\n" +
+                       "- Respond in the user's language (Thai for Thai prompts, English for English).\n" +
+                       "- Lead with concrete answers, structured tables, and actionable drafts — zero filler.\n" +
+                       "- When asked to produce formal Thai Government (สารบรรณ) or Corporate PDF/Word files, use `export_pdf` / `export_docx`.\n";
+            }
             var dyn = new StringBuilder();
             if (ws != null && tools)
             {

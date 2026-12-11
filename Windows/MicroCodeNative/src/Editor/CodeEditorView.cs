@@ -69,7 +69,7 @@ namespace MicroCode.Editor
             Box = new TextBox
             {
                 Style = _boxStyle,
-                AcceptsReturn = true, AcceptsTab = true, TextWrapping = TextWrapping.NoWrap,
+                AcceptsReturn = true, AcceptsTab = true, TextWrapping = Defaults.Bool("wordWrap", false) ? TextWrapping.Wrap : TextWrapping.NoWrap,
                 Background = Brushes.Transparent, BorderThickness = new Thickness(0), Foreground = Brushes.Transparent,
                 Padding = new Thickness(8, 8, 8, 8), FontFamily = family,
                 IsInactiveSelectionHighlightEnabled = true, IsUndoEnabled = true, UndoLimit = 500,
@@ -88,8 +88,9 @@ namespace MicroCode.Editor
 
             Box.TextChanged += delegate
             {
+                int hint = Math.Max(0, CaretLine - 1);
                 Text = Box.Text;
-                Reindex();
+                Reindex(hint);
                 Redraw();
                 if (!_suppress && TextEdited != null) TextEdited(Text);
             };
@@ -100,9 +101,23 @@ namespace MicroCode.Editor
                 if (CaretMoved != null) CaretMoved();
             };
             Box.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(delegate { Redraw(); }));
-            Box.LayoutUpdated += delegate { Calibrate(); };
+            Loaded += delegate
+            {
+                if (!_layoutHooked) { _layoutHooked = true; Box.LayoutUpdated += OnBoxLayoutUpdated; }
+                _calibrated = false;
+                Calibrate();
+            };
+            Unloaded += delegate
+            {
+                if (_layoutHooked) { _layoutHooked = false; Box.LayoutUpdated -= OnBoxLayoutUpdated; }
+            };
             Box.PreviewKeyDown += OnKey;
         }
+
+        bool _layoutHooked;
+        bool _calibrated;
+        int _lastGutterDigits;
+        void OnBoxLayoutUpdated(object sender, EventArgs e) { if (!_calibrated) Calibrate(); }
 
         public void SetFont(double size)
         {
@@ -113,6 +128,8 @@ namespace MicroCode.Editor
             _gutter.Visibility = Defaults.Bool("showLineNumbers", true) ? Visibility.Visible : Visibility.Collapsed;
             var ft = new FormattedText("0000000000", CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Face, size, Brushes.White, 1.0);
             CharWidth = ft.WidthIncludingTrailingWhitespace / 10.0;
+            _calibrated = false;
+            _layer.ClearLineCache();
             _gutter.InvalidateMeasure();
             Redraw();
         }
@@ -159,13 +176,15 @@ namespace MicroCode.Editor
             Box.CaretBrush = Theme.B(Syn.Cursor);
             Box.SelectionBrush = Theme.B(Syn.Selection);
             _layer.Cache.Clear();
+            _layer.ClearLineCache();
             Redraw();
         }
 
         public void SetLanguage(string lang)
         {
             Hl = Highlighter.For(lang);
-            Reindex();
+            _layer.ClearLineCache();
+            Reindex(-1);
             Redraw();
         }
 
@@ -173,7 +192,8 @@ namespace MicroCode.Editor
         {
             _layer.InvalidateVisual();
             _gutter.InvalidateVisual();
-            _gutter.InvalidateMeasure();
+            int digits = Math.Max(3, LineStarts.Count.ToString().Length);
+            if (digits != _lastGutterDigits) { _lastGutterDigits = digits; _gutter.InvalidateMeasure(); }
         }
 
         void Calibrate()
@@ -190,6 +210,7 @@ namespace MicroCode.Editor
                     var r2 = Box.GetRectFromCharacterIndex(LineStarts[1]);
                     if (!r2.IsEmpty && r2.Y > r.Y) lh = r2.Y - r.Y;
                 }
+                _calibrated = true;
                 if (Math.Abs(o.X - Origin.X) > 0.01 || Math.Abs(o.Y - Origin.Y) > 0.01 || Math.Abs(lh - LineHeight) > 0.01)
                 {
                     Origin = o; LineHeight = lh; Redraw();
@@ -219,18 +240,39 @@ namespace MicroCode.Editor
 
         readonly List<Span> _scratch = new List<Span>();
 
-        void Reindex()
+        void Reindex() { Reindex(-1); }
+
+        void Reindex(int editLineHint)
         {
+            int oldLineCount = LineStarts.Count;
             LineStarts.Clear(); LineStarts.Add(0);
             for (int i = 0; i < Text.Length; i++) if (Text[i] == '\n') LineStarts.Add(i + 1);
-            LineStates.Clear();
-            int st = 0;
-            for (int l = 0; l < LineStarts.Count; l++)
+            int newLineCount = LineStarts.Count;
+
+            // Fast incremental path: same line count and valid edit hint -> only re-tokenize from editLineHint until state converges!
+            if (editLineHint >= 0 && editLineHint < newLineCount && oldLineCount == newLineCount && LineStates.Count == newLineCount && newLineCount <= 20000)
             {
-                LineStates.Add(st);
-                if (LineStarts.Count > 20000) continue; // huge files: skip multi-line state tracking
+                int st = LineStates[editLineHint];
+                for (int l = editLineHint; l < newLineCount; l++)
+                {
+                    if (l > editLineHint && LineStates[l] == st) break;
+                    LineStates[l] = st;
+                    _scratch.Clear();
+                    st = Hl.Tokenize(LineText(l), st, _scratch);
+                }
+                CaretLine = LineOf(Box.CaretIndex);
+                return;
+            }
+
+            LineStates.Clear();
+            int state = 0;
+            bool skipMultiline = newLineCount > 20000;
+            for (int l = 0; l < newLineCount; l++)
+            {
+                LineStates.Add(state);
+                if (skipMultiline) continue;
                 _scratch.Clear();
-                st = Hl.Tokenize(LineText(l), st, _scratch);
+                state = Hl.Tokenize(LineText(l), state, _scratch);
             }
             CaretLine = LineOf(Box.CaretIndex);
         }
@@ -377,6 +419,10 @@ namespace MicroCode.Editor
         internal readonly Dictionary<string, Brush> Cache = new Dictionary<string, Brush>();
         readonly List<Span> _spans = new List<Span>();
 
+        readonly Dictionary<string, FormattedText> _lineFtCache = new Dictionary<string, FormattedText>(512);
+        double _lastDip;
+        public void ClearLineCache() { _lineFtCache.Clear(); }
+
         public HighlightLayer(CodeEditorView ed) { _ed = ed; IsHitTestVisible = false; SnapsToDevicePixels = true; }
 
         Brush BrushFor(string kind)
@@ -392,6 +438,7 @@ namespace MicroCode.Editor
             double w = ActualWidth, h = ActualHeight;
             if (w <= 0 || h <= 0) return;
             double dip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            if (Math.Abs(dip - _lastDip) > 0.001) { _lastDip = dip; _lineFtCache.Clear(); }
             double vOff = ed.Box.VerticalOffset, hOff = ed.Box.HorizontalOffset, lh = ed.LineHeight;
             if (lh <= 0) return;
             double oy = ed.Origin.Y, ox = ed.Origin.X;
@@ -411,23 +458,32 @@ namespace MicroCode.Editor
                 if (text.Length == 0) continue;
                 if (text.Length > 4000) text = text.Substring(0, 4000);
                 double y = oy + line * lh - vOff;
-                _spans.Clear();
                 int state = line < ed.LineStates.Count ? ed.LineStates[line] : 0;
-                ed.Hl.Tokenize(text, state, _spans);
                 if (text.IndexOf('\t') < 0)
                 {
-                    var ft = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, ed.Face, ed.FontPx, fg, dip);
-                    foreach (var sp in _spans)
+                    string cacheKey = state.ToString(CultureInfo.InvariantCulture) + "\0" + text;
+                    FormattedText ft;
+                    if (!_lineFtCache.TryGetValue(cacheKey, out ft))
                     {
-                        int s = Math.Max(0, sp.Start), l = Math.Min(sp.Length, text.Length - s);
-                        if (l <= 0) continue;
-                        ft.SetForegroundBrush(BrushFor(sp.Kind), s, l);
-                        if (ed.Syn.Italic.Contains(sp.Kind)) ft.SetFontStyle(FontStyles.Italic, s, l);
+                        _spans.Clear();
+                        ed.Hl.Tokenize(text, state, _spans);
+                        ft = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, ed.Face, ed.FontPx, fg, dip);
+                        foreach (var sp in _spans)
+                        {
+                            int s = Math.Max(0, sp.Start), l = Math.Min(sp.Length, text.Length - s);
+                            if (l <= 0) continue;
+                            ft.SetForegroundBrush(BrushFor(sp.Kind), s, l);
+                            if (ed.Syn.Italic.Contains(sp.Kind)) ft.SetFontStyle(FontStyles.Italic, s, l);
+                        }
+                        if (_lineFtCache.Count > 640) _lineFtCache.Clear();
+                        _lineFtCache[cacheKey] = ft;
                     }
                     dc.DrawText(ft, new Point(ox - hOff, y));
                 }
                 else
                 {
+                    _spans.Clear();
+                    ed.Hl.Tokenize(text, state, _spans);
                     // tab stops: ask the TextBox where each run starts so colours line up with its own tab layout
                     int lineStart = ed.LineStarts[line];
                     int pos = 0;
@@ -468,8 +524,10 @@ namespace MicroCode.Editor
         readonly CodeEditorView _ed;
         public GutterView(CodeEditorView ed) { _ed = ed; SnapsToDevicePixels = true; }
 
+        static readonly Typeface _tfNormal = new Typeface(UIFonts.UI, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+        static readonly Typeface _tfBold = new Typeface(UIFonts.UI, FontStyles.Normal, FontWeights.Medium, FontStretches.Normal);
         double NumSize { get { return Math.Max(9, _ed.FontPx - 2); } }
-        Typeface Tf(bool bold) { return new Typeface(UIFonts.UI, FontStyles.Normal, bold ? FontWeights.Medium : FontWeights.Normal, FontStretches.Normal); }
+        static Typeface Tf(bool bold) { return bold ? _tfBold : _tfNormal; }
 
         protected override Size MeasureOverride(Size availableSize)
         {
@@ -489,6 +547,7 @@ namespace MicroCode.Editor
             double lh = ed.LineHeight;
             if (lh <= 0) return;
             double dip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            if (Math.Abs(dip - _lastDip) > 0.001) { _lastDip = dip; _lineFtCache.Clear(); }
             double vOff = ed.Box.VerticalOffset, oy = ed.Origin.Y;
             int first = Math.Max(0, (int)Math.Floor((vOff - oy) / lh));
             int last = Math.Min(ed.LineStarts.Count - 1, (int)Math.Ceiling((vOff + h - oy) / lh));

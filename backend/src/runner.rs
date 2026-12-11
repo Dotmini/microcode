@@ -335,6 +335,12 @@ pub async fn stop(execution_id: &str) -> Result<()> {
             libc::kill(-(pid as i32), libc::SIGKILL);
             libc::kill(pid as i32, libc::SIGKILL);
         }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .output();
+        }
         info!("Successfully stopped execution {} (pid {})", execution_id, pid);
         Ok(())
     } else {

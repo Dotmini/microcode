@@ -27,7 +27,7 @@ namespace MicroCode.Views
             new CellLang("R", "r.circle.fill", "purple", "R", "# Your R code here\nprint('Hello, World!')"),
             new CellLang("Julia", "j.circle.fill", "green", "jl", "# Your Julia code here\nprintln(\"Hello, Julia!\")\n\n# Example: Calculate factorial\nfunction factorial(n)\n    n <= 1 ? 1 : n * factorial(n - 1)\nend\n\nprintln(\"5! = \", factorial(5))"),
             new CellLang("SQL", "cylinder.fill", "cyan", "sql", "-- SQL Query\n-- Connect to: sqlite:///path/to/database.db\n\nSELECT * FROM users\nWHERE active = 1\nORDER BY created_at DESC\nLIMIT 10;"),
-            new CellLang("Ardium", "sparkles", "purple", "ar", "// ==========================================\n// Ardium Native High-Performance Module\n// ==========================================\n\nlet version = \"v2.3\";\nlet sum = 0;\nlet i = 1;\n\nfn main() {\n    println(\"=========================================\");\n    println(\"      HELLO FROM ARDIUM NOTEBOOK!        \");\n    println(\"=========================================\");\n    print(\"Ardium Native Toolchain: \");\n    println(version);\n\n    while (i < 11) {\n        sum = sum + (i * i);\n        i = i + 1;\n    }\n\n    print(\"Sum of squares (1..10) = \");\n    println(sum);\n    println(\"=========================================\");\n}"),
+            new CellLang("Ardium", "bolt.fill", "purple", "ar", "// ==========================================\n// Ardium Native High-Performance Module\n// ==========================================\n\nlet version = \"v2.3\";\nlet sum = 0;\nlet i = 1;\n\nfn main() {\n    println(\"=========================================\");\n    println(\"      HELLO FROM ARDIUM NOTEBOOK!        \");\n    println(\"=========================================\");\n    print(\"Ardium Native Toolchain: \");\n    println(version);\n\n    while (i < 11) {\n        sum = sum + (i * i);\n        i = i + 1;\n    }\n\n    print(\"Sum of squares (1..10) = \");\n    println(sum);\n    println(\"=========================================\");\n}"),
             new CellLang("Rust", "gearshape.fill", "orange", "rs", "// Rust Code\nfn main() {\n    println!(\"Hello from Rust!\");\n}"),
             new CellLang("Go", "g.circle.fill", "mint", "go", "// Go Code\npackage main\n\nimport \"fmt\"\n\nfunc main() {\n    fmt.Println(\"Hello from Go!\")\n}"),
             new CellLang("C++", "c.circle.fill", "blue", "cpp", "// C++ Code\n#include <iostream>\n#include <vector>\n#include <numeric>\n\nint main() {\n    std::cout << \"Hello, C++!\" << std::endl;\n\n    std::vector<int> numbers = {1, 2, 3, 4, 5};\n    int sum = std::accumulate(numbers.begin(), numbers.end(), 0);\n    std::cout << \"Sum: \" << sum << std::endl;\n\n    return 0;\n}"),
@@ -476,7 +476,8 @@ namespace MicroCode.Views
         public static List<NbDoc> Seed;      // snapshot/test hook: in-memory notebooks, never persisted
         static bool ReadOnly { get { return Seed != null; } }
         static string FilePath { get { return Path.Combine(Defaults.Dir, "notebooks.json"); } }
-        static readonly JavaScriptSerializer Js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        [ThreadStatic] static JavaScriptSerializer _js;
+        static JavaScriptSerializer Js { get { return _js ?? (_js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }); } }
 
         /// <summary>NotebookViewModel.workingDirectory: cells run here and write their artifacts/ next to it.</summary>
         public static string WorkingDirectory

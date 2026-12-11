@@ -266,7 +266,13 @@ namespace MicroCode.Views
                 mark.Visibility = v ? Visibility.Visible : Visibility.Hidden;
             };
             paint();
-            var b = V.Button(V.H(7, box, V.T(label, 13, FontWeights.Normal, t.Primary)), () => { Set(key, !Get(key, def)); paint(); });
+            var b = V.Button(V.H(7, box, V.T(label, 13, FontWeights.Normal, t.Primary)), () =>
+            {
+                bool next = !Get(key, def);
+                Set(key, next);
+                paint();
+                if (key == "wordWrap" || key == "showLineNumbers") { Defaults.Set(key, next); _app.Notify("font"); }
+            });
             b.PressedOpacity = 0.85;
             return b;
         }
@@ -423,7 +429,8 @@ namespace MicroCode.Views
                     var pg = new Grid(); pg.Children.Add(bars);
                     if (on) { var chk = Sym.Icon("checkmark.circle.fill", 13, t.Accent); chk.HorizontalAlignment = HorizontalAlignment.Right; chk.VerticalAlignment = VerticalAlignment.Top; chk.Margin = new Thickness(0, 4, 4, 0); pg.Children.Add(chk); }
                     preview.Child = pg;
-                    preview.Effect = new DropShadowEffect { BlurRadius = on ? 8 : 4, ShadowDepth = 1, Opacity = on ? 0.3 : 0.18 };
+                    preview.BorderBrush = on ? t.Accent : t.P(0.14);
+                    preview.BorderThickness = new Thickness(on ? 2.5 : 1);
                     var name = V.T(d.DisplayName, 11, on ? FontWeights.Bold : FontWeights.Medium, on ? t.Accent : t.Primary); name.Width = 148;
                     var card = V.Button(V.VLead(6, preview, name), () => { Set("appTheme", r); Rerender(); });
                     card.Margin = new Thickness(0, 0, 12, 12);
@@ -492,7 +499,7 @@ namespace MicroCode.Views
                 b.Margin = new Thickness(0, 0, 8, 0);
                 modes.Children.Add(b);
             };
-            modeBtn("cloud", "Dotmini Cloud", "sparkles");
+            modeBtn("cloud", "Dotmini Cloud", "globe");
             modeBtn("subscription", "Web Subscription", "person.crop.circle");
             modeBtn("direct", "Direct API Key", "key");
             modeBtn("enterprise", "Enterprise", "building.2");
@@ -1023,7 +1030,7 @@ namespace MicroCode.Views
             var t = Theme.Current;
             DotminiCloud.EnsureFresh();
             var s = V.VLead(14); s.Align = Cross.Stretch;
-            var tile = V.Size(V.Box(Sym.Icon("sparkles", 12, t.Primary), V.P(0), t.P(0.08), 5), 22, 22);
+            var tile = V.Size(V.Box(Sym.Icon("globe", 12, t.Primary), V.P(0), t.P(0.08), 5), 22, 22);
             var refresh = SmallBtn(DotminiCloud.Refreshing ? "Refreshing…" : "Refresh Catalog", null, () => RunAsync(async () => { await DotminiCloud.Refresh(true); await DotminiAuth.RefreshEntitlement(); }));
             var testBtn = SmallBtn(_cloudProbing ? "Testing…" : "Test Connection", "bolt.horizontal.fill", () =>
             {
@@ -1129,7 +1136,7 @@ namespace MicroCode.Views
             var titleRow = V.H(8, V.T("Dotmini ID & Cloud Billing", 13.5, FontWeights.SemiBold, t.Primary), chip);
             if ((e.Role ?? "").ToLowerInvariant() == "admin") titleRow.Children.Add(V.Box(V.Mono("ADMIN", 9.5, FontWeights.SemiBold, t.SysOrange), V.P(6, 2), t.Op(t.SysOrange, 0.12), 4));
             var desc = V.Wrap(V.T("Sign in with Google or your Dotmini ID to sync Cloud AI credits, monthly subscriptions, and devices across MicroCode.", 11.5, FontWeights.Normal, t.Secondary), TextAlignment.Left);
-            var tile = V.Size(V.Box(Sym.Icon("sparkles", 18, t.Primary), V.P(0), t.P(0.06), 8), 38, 38);
+            var tile = V.Size(V.Box(Sym.Icon("globe", 18, t.Primary), V.P(0), t.P(0.06), 8), 38, 38);
             var row = V.H(14, V.Self(tile, Cross.Start), V.Flex(V.VLead(3, titleRow, desc)), V.Self(SmallBtn("Web Portal", "arrow.up.right.square", () => OpenUrl(DotminiAuth.PortalUrl("/dashboard"))), Cross.Start));
             return Card(V.Self(row, Cross.Stretch));
         }
@@ -1162,7 +1169,7 @@ namespace MicroCode.Views
             var signOut = V.Button(V.Box(outTb, V.P(9, 3.5), t.P(0.09), 5, t.P(0.12), 0.5), () => { DotminiAuth.SignOut(); _status = "Signed out from this PC."; Rerender(); });
             var kids = new List<UIElement> { V.Self(V.H(12, avatar, V.Flex(info), sync, signOut), Cross.Stretch) };
             if (AIConfig.Mode != "cloud")
-                kids.Add(V.Self(V.H(8, Sym.Icon("sparkles", 11, t.Accent), V.T("AI Agent is using " + AIConfig.BadgeTitle + ". Switch it to your Dotmini Cloud credits?", 11.5, FontWeights.Normal, t.Secondary), V.Sp(),
+                kids.Add(V.Self(V.H(8, Sym.Icon("globe", 11, t.Accent), V.T("AI Agent is using " + AIConfig.BadgeTitle + ". Switch it to your Dotmini Cloud credits?", 11.5, FontWeights.Normal, t.Secondary), V.Sp(),
                     SmallBtn("Use Dotmini Cloud AI now", null, () => { AIConfig.Mode = "cloud"; _pending.Remove("ai_key_mode"); Defaults.Flush(); _app.Notify("agentBar"); _status = "สลับ AI Agent ไปใช้ Dotmini Cloud แล้ว (โมเดล " + AIConfig.ModelDisplayName + ")"; Rerender(); })), Cross.Stretch));
             if (_status.Length > 0) kids.Add(StatusText(_status, _status.StartsWith("สลับ") || _status.StartsWith("Signed in")));
             return Card(kids.ToArray());
