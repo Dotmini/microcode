@@ -2572,7 +2572,6 @@ namespace MicroCode.Views
             var cMethod = new Regex(@"^\s*(public|private|protected|internal|static|virtual|override|async|final|inline|export|\w+[<>\[\],\s]*)+\s+" + s + @"\s*\([^;]*\)\s*(\{|=>|:|$)");
             var word = new Regex(@"\b" + s + @"\b");
             var defs = new List<string>(); var refs = new List<string>();
-            string baseDir = Directory.Exists(root) ? root : System.IO.Path.GetDirectoryName(root);
             foreach (var f in WalkFiles(baseDir, 30000))
             {
                 ct.ThrowIfCancellationRequested();

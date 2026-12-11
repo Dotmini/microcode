@@ -547,7 +547,6 @@ namespace MicroCode.Editor
             double lh = ed.LineHeight;
             if (lh <= 0) return;
             double dip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-            if (Math.Abs(dip - _lastDip) > 0.001) { _lastDip = dip; _lineFtCache.Clear(); }
             double vOff = ed.Box.VerticalOffset, oy = ed.Origin.Y;
             int first = Math.Max(0, (int)Math.Floor((vOff - oy) / lh));
             int last = Math.Min(ed.LineStarts.Count - 1, (int)Math.Ceiling((vOff + h - oy) / lh));

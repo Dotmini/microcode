@@ -571,7 +571,7 @@ namespace MicroCode.Views
                 case "acp_dream_team": case "dream_team":
                 {
                     string obj = DJ.Str(args, "objective") ?? DJ.Str(args, "focus") ?? DJ.Str(args, "prompt") ?? "Collaborate across ACP specialists";
-                    var engines = AcpEcosystemDiscovery.Engines.Where(e => e.Available).Take(3).ToList();
+                    var engines = AcpEcosystemDiscovery.Engines.Where(e => e.IsInstalled).Take(3).ToList();
                     var tasks = new List<KeyValuePair<string, KeyValuePair<string, string>>>();
                     if (engines.Count > 0)
                     {

@@ -150,7 +150,7 @@ namespace MicroCode.Views
                     try
                     {
                         var pr = StudioProcess.Run("gcloud", "auth application-default print-access-token", null, 5000, null);
-                        if (pr.ExitCode == 0 && !string.IsNullOrWhiteSpace(pr.Out)) token = pr.Out.Trim();
+                        if (pr.ExitCode == 0 && !string.IsNullOrWhiteSpace(pr.StdOut)) token = pr.StdOut.Trim();
                     }
                     catch { }
                 }

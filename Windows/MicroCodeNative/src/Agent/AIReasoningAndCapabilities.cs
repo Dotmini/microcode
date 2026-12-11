@@ -23,11 +23,17 @@ namespace MicroCode.Views
     public static class AIReasoning
     {
         public const string DefaultsKey = "aiReasoningEffort";
+        public static event Action Changed;
 
         public static AIReasoningEffort Current
         {
             get { return Parse(Defaults.Str(DefaultsKey, "medium")); }
-            set { Defaults.Set(DefaultsKey, Raw(value)); }
+            set
+            {
+                Defaults.Set(DefaultsKey, Raw(value));
+                var h = Changed;
+                if (h != null) { try { h(); } catch { } }
+            }
         }
 
         public static string Raw(AIReasoningEffort e)
@@ -50,6 +56,34 @@ namespace MicroCode.Views
                 case AIReasoningEffort.Max: return "Max";
                 default: return "Medium";
             }
+        }
+
+        public static string Label(AIReasoningEffort e) { return ShortLabel(e); }
+
+        public static bool SupportsReasoningEffort(string model)
+        {
+            string m = (model ?? "").Trim().ToLowerInvariant();
+            if (m.Length == 0) return false;
+            return SupportsAnthropicThinking(m) || SupportsAnthropicOutputConfig(m) || SupportsOpenAIReasoningEffort(m) ||
+                   InferredFromModelId(m).HasValue || m.Contains("gemini-2.5") || m.Contains("gemini-3") ||
+                   m.Contains("gemini-4") || m.Contains("argon") || m.Contains("deepseek-r1") || m.Contains("reasoner") || m.Contains("qwq");
+        }
+
+        public static AIReasoningEffort MaxAllowedEffort(string model)
+        {
+            string m = (model ?? "").Trim().ToLowerInvariant();
+            if (m.Contains("opus-4-6") || m.Contains("opus-4.6") || m.Contains("opus-4-7") || m.Contains("opus-5") || m.Contains("claude-5") ||
+                m.Contains("codex") || m.Contains("gpt-5.2") || m.Contains("gpt-5.3") || m.Contains("gpt-5.4") || m.Contains("gpt-5.5") ||
+                m.Contains("gpt-6") || m.Contains("gpt-reserve") || m.Contains("gemini-3") || m.Contains("gemini-4") || m.Contains("argon") || m == "opus")
+                return AIReasoningEffort.Max;
+            return AIReasoningEffort.High;
+        }
+
+        public static AIReasoningEffort[] AllowedLevels(string model)
+        {
+            if (MaxAllowedEffort(model) == AIReasoningEffort.Max)
+                return new[] { AIReasoningEffort.Low, AIReasoningEffort.Medium, AIReasoningEffort.High, AIReasoningEffort.Max };
+            return new[] { AIReasoningEffort.Low, AIReasoningEffort.Medium, AIReasoningEffort.High };
         }
 
         public static AIReasoningEffort Parse(string raw)
@@ -310,6 +344,25 @@ namespace MicroCode.Views
             s = s.Replace("★", "").Replace("✨", "").Trim();
             s = LabelTierRe.Replace(s, "").Trim();
             return s.Length > 0 ? s : (modelId ?? "");
+        }
+
+        /// <summary>Formats badge + model label cleanly without duplicating provider brand tokens (e.g. "Subscription · Codex" + "Codex GPT-5.4").</summary>
+        public static string CompactBadgeLabel(string badgeTitle, string modelDisplayName)
+        {
+            string b = (badgeTitle ?? "").Trim();
+            string m = CleanLabel(modelDisplayName, modelDisplayName);
+            if (b.Length == 0) return m;
+            if (m.Length == 0) return b;
+            if (m.IndexOf(b, StringComparison.OrdinalIgnoreCase) >= 0) return m;
+            int sep = b.LastIndexOf('·');
+            if (sep >= 0 && sep + 1 < b.Length)
+            {
+                string tail = b.Substring(sep + 1).Trim();
+                string head = b.Substring(0, sep).Trim();
+                if (tail.Length > 1 && m.IndexOf(tail, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return head.Length > 0 ? (head + " · " + m) : m;
+            }
+            return b + " · " + m;
         }
     }
 }

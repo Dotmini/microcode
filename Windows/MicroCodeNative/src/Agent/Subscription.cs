@@ -238,7 +238,7 @@ namespace MicroCode.Views
                     }
                 }
                 var pr = StudioProcess.Run("gh", "auth token --hostname github.com", null, 3000, null);
-                if (pr.ExitCode == 0 && !string.IsNullOrWhiteSpace(pr.Out)) return pr.Out.Trim();
+                if (pr.ExitCode == 0 && !string.IsNullOrWhiteSpace(pr.StdOut)) return pr.StdOut.Trim();
             }
             catch { }
             return null;
