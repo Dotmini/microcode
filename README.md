@@ -22,8 +22,8 @@
 
 <p align="center">
   <a href="https://microcode.dotmini.net"><strong>🌐 Official Website</strong></a> ·
-  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.50)</strong></a> ·
-  <a href="#whats-new-in-v2550"><strong>What's New in v2.5.50</strong></a> ·
+  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.51)</strong></a> ·
+  <a href="#whats-new-in-v2551"><strong>What's New in v2.5.51</strong></a> ·
   <a href="#performance-memory--resource-architecture"><strong>Performance &amp; Benchmarks</strong></a> ·
   <a href="#operational-modes--competitive-advantages"><strong>Operational Modes</strong></a> ·
   <a href="#built-in-mcp-server-tool-surface"><strong>MCP Tool Reference</strong></a> ·
@@ -51,6 +51,24 @@ We built a **fully native macOS IDE from scratch** using SwiftUI, AppKit, Object
 | **AI integration** | Direct Subscriptions + BYOK + Multi-Node Local Pool + ACP + 2-Way MCP | Plugin-dependent / proxy markups |
 | **Multi-Workspace Agent** | Concurrent isolated execution across multiple workspaces | Single-window / blocking |
 | **File indexing & diffs** | Tree-sitter + Rust + Prefix/Suffix-trimmed bounded Myers Diff | JS-based |
+
+---
+
+## What's New in v2.5.51
+
+### 🪟 Windows 100% Parity Edition: Rust Core FFI + `.NET 8 LTS` ReadyToRun + Full AI Agent / MCP / ACP / HI Harness
+MicroCode for Windows (`Windows/MicroCodeNative/`) now reaches full architectural, performance, and AI-harness parity with macOS:
+
+- **Rust Native Acceleration (`microcode_core.dll`)**: Panic-safe C-ABI FFI bridge (`NativeCoreBridge.cs`) powered by multi-core `.gitignore`-aware workspace search, incremental RepoMap & BM25 codebase search, bounded Myers diff + 3-way merge, O(tail) streaming sanitizer, single-pass secret redaction, and durable `agent_kernel` state machine — with automatic pure-C# fallback.
+- **`.NET 8 LTS` ReadyToRun + TieredPGO + DATAS GC**: Self-contained x64 build (`MicroCode.csproj`) using UTF-8 `System.Text.Json` (15–25× faster SSE/JSON parsing), LRU `FormattedText` glyph cache, frozen WPF brush cache, atomic `Defaults.Flush()`, and zero-SDK `.NET Framework 4.8` build compatibility (`build.cmd`).
+- **Full AI Agent, MCP, ACP & Harness Parity**:
+  - **Reasoning Effort & Subscriptions**: Effort selector (`Off / Low / Medium / High / Max`), up to 64K max output tokens, all 18 providers (`aipass`, `thai_gemini_enterprise`, `tokenme`, `perch`, etc.).
+  - **Zero-AI-Slop HI Gate & 14 Embedded Skills**: Automatic `check.ui_slop` pre-finish gate (`slop_check`), explicit style opt-in support (Thai & English), and all 14 `BuiltinSkills` bundled directly in the Windows installer and portable ZIP.
+  - **Official Document Engine**: Native `export_docx` (Thai Government Saraban `w:titlePg`, `\* ThaiArabic`, Thai numerals) and `export_pdf` (ISO A4 DirectWrite Vector) + `ClaimCheck` DOCX gate.
+  - **MCP (23 Tools) + ACP (10 CLI Engines) + 11 SubAgent Archetypes**: Hardened workspace sandbox on Local MCP Server, 13 ACP fixes (quote-aware JSONC stripping, safe command chaining), `@diff`/`@diagnostics`/`@rules`/`@symbol:` context bridge, and `LiveServerURLExtractor`.
+  - **UI/UX Sync**: `[Agent | Work | Editor]` 3-surface switcher, Chat Back/Forward nav, live LSP `didOpen/didChange/didSave/didClose` + Issues Navigator, ConPTY `Resize()`, PNS hidden from UI, and all generic AI-slop sparkle icons removed.
+- **Rust `backend/` Windows MSVC Support**: Full cross-platform compilation on Windows MSVC (`microcode_embedded`, `microcode-backend`, `microcode` CLI TUI, `microcode-mcp`, `preview-agent`).
+- **Verified on `windows-latest` CI**: 5/5 Rust C-ABI unit tests, **19/19 Windows test suites (1,100+ assertions, 0 failed)** with live `microcode_core.dll`, `.NET 8 ReadyToRun` self-contained publish, and **18/18 Inno Setup install/upgrade/uninstall smoke tests**.
 
 ---
 

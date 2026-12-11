@@ -10,7 +10,7 @@ jobs:
     env:
       RUST_BACKTRACE: 1
       CARGO_TERM_COLOR: always
-      MICROCODE_VERSION: 2.5.50
+      MICROCODE_VERSION: 2.5.51
       MICROCODE_BUILD: ${{ github.run_number }}
       MICROCODE_REQUIRE_RUST_CORE: "1"
     steps:
@@ -50,7 +50,7 @@ jobs:
       - name: Build .NET Framework 4.8 (zero-SDK build.cmd) & stamp BuildInfo.g.cs
         shell: cmd
         working-directory: Windows/MicroCodeNative
-        run: call build.cmd out-ci 2.5.50
+        run: call build.cmd out-ci 2.5.51
 
       - name: Run Windows Test Suites (with live Rust microcode_core.dll)
         shell: cmd
@@ -64,9 +64,9 @@ jobs:
             -c Release -r win-x64 --self-contained true `
             -o Windows/MicroCodeNative/out-net8 `
             -p:BuildInfoFile=out-ci\obj\BuildInfo.g.cs `
-            -p:Version=2.5.50 `
-            -p:FileVersion=2.5.50.0 `
-            -p:InformationalVersion=2.5.50 `
+            -p:Version=2.5.51 `
+            -p:FileVersion=2.5.51.0 `
+            -p:InformationalVersion=2.5.51 `
             -p:PublishReadyToRun=true
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path Windows/MicroCodeNative/out-net8/microcode_core.dll)) {
@@ -78,7 +78,7 @@ jobs:
 
       - name: Package & SmokeTest (.NET 8 ReadyToRun + Rust core + Inno Setup)
         shell: pwsh
-        run: ./Windows/MicroCodeNative/installer/package.ps1 -Version 2.5.50 -BuildDir out-net8 -DistDir dist -SmokeTest
+        run: ./Windows/MicroCodeNative/installer/package.ps1 -Version 2.5.51 -BuildDir out-net8 -DistDir dist -SmokeTest
 
       - name: Verify Rust backend compiles on Windows MSVC
         shell: pwsh
