@@ -177,6 +177,8 @@ namespace MicroCode.Core
         public static bool TryGrepWorkspace(string root, string pattern, string include, bool caseSensitive, bool isRegex, int maxResults, out List<Dictionary<string, object>> hits)
         {
             hits = null;
+            EnsureLoaded();
+            if (!_available || _grepWorkspace == null) return false;
             string json;
             var req = new Dictionary<string, object>
             {
@@ -206,6 +208,8 @@ namespace MicroCode.Core
         public static bool TryGlobFiles(string root, string pattern, int maxResults, out List<string> files)
         {
             files = null;
+            EnsureLoaded();
+            if (!_available || _globFiles == null) return false;
             string json;
             var req = new Dictionary<string, object>
             {
@@ -228,6 +232,8 @@ namespace MicroCode.Core
         public static bool TryFindSymbols(string root, string query, int maxResults, out List<Dictionary<string, object>> symbols)
         {
             symbols = null;
+            EnsureLoaded();
+            if (!_available || _findSymbols == null) return false;
             string json;
             var req = new Dictionary<string, object>
             {
@@ -254,6 +260,8 @@ namespace MicroCode.Core
         public static bool TryBuildRepoMap(string root, int maxFiles, int charBudget, out string repoMap)
         {
             repoMap = null;
+            EnsureLoaded();
+            if (!_available || _repoMap == null) return false;
             string json;
             var req = new Dictionary<string, object>
             {
@@ -275,6 +283,8 @@ namespace MicroCode.Core
         public static bool TryCodebaseSearch(string root, string query, int limit, out List<Dictionary<string, object>> hits)
         {
             hits = null;
+            EnsureLoaded();
+            if (!_available || _codebaseSearch == null) return false;
             string json;
             var req = new Dictionary<string, object>
             {
@@ -301,6 +311,8 @@ namespace MicroCode.Core
         public static bool TryDiffLines(string oldText, string newText, out Dictionary<string, object> diffResult)
         {
             diffResult = null;
+            EnsureLoaded();
+            if (!_available || _diffLines == null) return false;
             string json;
             var req = new Dictionary<string, object>
             {
@@ -315,6 +327,8 @@ namespace MicroCode.Core
         public static bool TryMerge3(string baseText, string oursText, string theirsText, bool preferTheirs, out string merged, out bool hasConflicts)
         {
             merged = null; hasConflicts = false;
+            EnsureLoaded();
+            if (!_available || _merge3 == null) return false;
             string json;
             var req = new Dictionary<string, object>
             {
@@ -340,12 +354,16 @@ namespace MicroCode.Core
         {
             redacted = null;
             if (string.IsNullOrEmpty(input)) { redacted = input ?? ""; return true; }
+            EnsureLoaded();
+            if (!_available || _redactSecrets == null) return false;
             return CallJson(_redactSecrets, input, out redacted);
         }
 
         public static bool TryKernelDispatch(Dictionary<string, object> command, out Dictionary<string, object> result)
         {
             result = null;
+            EnsureLoaded();
+            if (!_available || _kernelDispatch == null) return false;
             string json;
             if (!CallJson(_kernelDispatch, Js.Serialize(command), out json)) return false;
             try { result = Js.DeserializeObject(json) as Dictionary<string, object>; return result != null; }

@@ -431,6 +431,29 @@ mod tests {
             );
             assert_eq!(rc, 0);
             assert!(cb_json.contains("auth.rs"));
+
+            // Also verify C# class + method declaration extraction & exact line location
+            fs::write(
+                dir.join("Engine.cs"),
+                "namespace Demo {\n  public class QuantumEngine {\n    public int ComputeOrbit(int x) { return x * 2; }\n  }\n}\n",
+            )
+            .unwrap();
+            let (rc, cs_map) = call_json(
+                mc_repo_map,
+                &json!({ "root": dir, "max_files": 20, "char_budget": 4000 }).to_string(),
+            );
+            assert_eq!(rc, 0);
+            assert!(cs_map.contains("QuantumEngine"));
+            assert!(cs_map.contains("ComputeOrbit"));
+
+            let (rc, cs_search) = call_json(
+                mc_codebase_search,
+                &json!({ "root": dir, "query": "ComputeOrbit", "limit": 5 }).to_string(),
+            );
+            assert_eq!(rc, 0);
+            assert!(cs_search.contains("Engine.cs"), "cs_search={cs_search}");
+            assert!(cs_search.contains("method ComputeOrbit (L3)"), "cs_search={cs_search}");
+            assert!(cs_search.contains("\"line\":3"), "cs_search={cs_search}");
         }
         let _ = fs::remove_dir_all(&dir);
     }

@@ -149,6 +149,7 @@ static class V2550ParityTests
         File.WriteAllText(sloppyFile,
             "<!doctype html><html><head><style>\n" +
             ".hero { background: linear-gradient(135deg, #6366f1, #a855f7); backdrop-filter: blur(20px); }\n" +
+            ".hero h1 { background-clip: text; -webkit-background-clip: text; }\n" +
             ".hero:hover { box-shadow: 0 0 24px rgba(168, 85, 247, 0.7); }\n" +
             ".btn { outline: none; }\n" +
             ".grid { grid-template-columns: repeat(3, 1fr); }\n" +
@@ -162,8 +163,9 @@ static class V2550ParityTests
         var rep = UIQualityGate.AuditWorkspacePaths(uiDir, new List<string> { "index.html" }, "Build an enterprise inventory dashboard");
         Check(!rep.Passed && rep.HighCount >= 3, "UIQualityGate rejects AI-slop UI (high=" + rep.HighCount + ", medium=" + rep.MediumCount + ")");
         Check(rep.Findings.Any(f => f.RuleId == "HI-SLOP-01"), "Detects HI-SLOP-01 purple gradient");
-        Check(rep.Findings.Any(f => f.RuleId == "HI-SLOP-02"), "Detects HI-SLOP-02 emoji chrome");
-        Check(rep.Findings.Any(f => f.RuleId == "HI-SLOP-04"), "Detects HI-SLOP-04 Acme/John Doe placeholder");
+        Check(rep.Findings.Any(f => f.RuleId == "HI-SLOP-02"), "Detects HI-SLOP-02 gradient text");
+        Check(rep.Findings.Any(f => f.RuleId == "HI-SLOP-04"), "Detects HI-SLOP-04 emoji chrome");
+        Check(rep.Findings.Any(f => f.RuleId == "HI-SLOP-06"), "Detects HI-SLOP-06 Acme/John Doe placeholder");
         Check(rep.Findings.Any(f => f.RuleId == "HI-A11Y-01"), "Detects HI-A11Y-01 outline:none without focus-visible");
 
         // Explicit user opt-in (Thai & English) relaxes gradient rule
@@ -268,8 +270,8 @@ static class V2550ParityTests
             "LiveServerURLExtractor ignores reserved MicroCode bridge port 18888");
         Check(LiveServerURLExtractor.Extract("  ➜  Local:   http://localhost:5173/") == "http://localhost:5173/",
             "LiveServerURLExtractor extracts Vite localhost URL");
-        Check(LiveServerURLExtractor.Extract("Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)") == "http://127.0.0.1:8000",
-            "LiveServerURLExtractor normalizes 0.0.0.0 to 127.0.0.1");
+        Check(LiveServerURLExtractor.Extract("Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)") == "http://localhost:8000/",
+            "LiveServerURLExtractor normalizes 0.0.0.0 to localhost");
     }
 
     static void TestMcpSecurityAnd23Tools(string tmp)

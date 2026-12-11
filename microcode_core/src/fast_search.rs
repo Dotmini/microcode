@@ -508,6 +508,63 @@ fn parse_symbol_decl(line: &str) -> Option<(&'static str, String)> {
         }
     }
 
+    // C# / Java / C++ method declarations with at least one leading visibility/modifier:
+    // e.g. `public int ComputeOrbit(int x) { ... }`, `private static async Task<string> FetchAsync<T>(...)`
+    if rest.len() < line.len() {
+        if let Some(paren_idx) = rest.find('(') {
+            let before = rest[..paren_idx].trim_end();
+            if !before.contains('=') && !before.contains(';') {
+                let head = if before.ends_with('>') {
+                    before
+                        .rfind('<')
+                        .map(|i| before[..i].trim_end())
+                        .unwrap_or(before)
+                } else {
+                    before
+                };
+                let rev_ident: String = head
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let ident: String = rev_ident.chars().rev().collect();
+                let prefix_before_ident = head[..head.len().saturating_sub(ident.len())].trim_end();
+                let is_kw = matches!(
+                    ident.as_str(),
+                    "if" | "for"
+                        | "foreach"
+                        | "while"
+                        | "switch"
+                        | "catch"
+                        | "return"
+                        | "new"
+                        | "lock"
+                        | "using"
+                        | "throw"
+                        | "typeof"
+                        | "sizeof"
+                        | "nameof"
+                        | "else"
+                        | "where"
+                        | "fixed"
+                        | "checked"
+                        | "unchecked"
+                );
+                if !is_kw
+                    && ident.len() >= 2
+                    && ident
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_alphabetic() || c == '_')
+                        .unwrap_or(false)
+                    && !prefix_before_ident.is_empty()
+                {
+                    return Some(("method", ident));
+                }
+            }
+        }
+    }
+
     None
 }
 

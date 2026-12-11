@@ -110,7 +110,7 @@ namespace MicroCode.Views
         static readonly Regex UrlRe = new Regex(@"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})(/[^\s'""<>]*)?", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         static readonly Regex BannerPortRe = new Regex(@"(?:listening|serving|running|started|ready)\s+(?:on|at)\s+(?:https?://[^\s:]+:|port\s+|:\s*)(\d{2,5})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         static readonly Regex ProxyNoiseRe = new Regex(@"\b(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy)\s*=", RegexOptions.Compiled);
-        static readonly Regex ErrorNoiseRe = new Regex(@"(?:\bcurl:\s*\(\d+\)|\bconnection\s+refused\b|\bfailed\s+to\s+connect\b|\bECONNREFUSED\b|\bERR_CONNECTION_REFUSED\b)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        static readonly Regex ErrorNoiseRe = new Regex(@"(?:^\s*(?:curl|wget|invoke-webrequest)\s+|\bcurl:\s*\(\d+\)|\bconnection\s+refused\b|\bfailed\s+to\s+connect\b|\bECONNREFUSED\b|\bERR_CONNECTION_REFUSED\b)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         public static bool IsReservedPort(int port)
         {

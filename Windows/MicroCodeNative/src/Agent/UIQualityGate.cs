@@ -92,7 +92,7 @@ namespace MicroCode.Views
         static readonly Regex NeonGlowRe = new Regex(@"box-shadow\s*:[^;]*(?:0\s+0\s+(?:1[5-9]|[2-9]\d)px)[^;]*(?:rgba?\(\s*(?:1[2-9]\d|2\d\d)\s*,\s*(?:0|[1-9]\d?)\s*,\s*(?:2\d\d)|#(?:a855f7|8b5cf6|ec4899|00ff|0ff|f0f|ff00ff))", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         static readonly Regex EmojiChromeRe = new Regex(@"<(?:button|a|h[1-6]|nav|header|th|label|span|div)[^>]*>[^<]*[\u2728\u2B50\u26A1\u2764]|[\uD83C-\uD83E][\uDC00-\uDFFF]", RegexOptions.Compiled);
         static readonly Regex SparkleIconRe = new Regex(@"\b(?:sparkles|wand\.and\.stars|SparklesIcon|Wand2|AutoAwesome|fa-wand-magic-sparkles)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        static readonly Regex HypeCopyRe = new Regex(@"\b(?:lorem\s+ipsum|supercharge\s+your|unleash\s+the\s+power|revolutionary\s+ai|next-gen\s+ai|game-changing)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        static readonly Regex HypeCopyRe = new Regex(@"\b(?:lorem\s+ipsum|supercharge\s+your|unleash\s+the\s+power|revolutionary\s+ai|next-gen\s+ai|game-changing|acme\s+corp|john\s+doe)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         static readonly Regex BackdropBlurRe = new Regex(@"backdrop-filter\s*:\s*blur\(", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         static readonly Regex EyebrowCtaRe = new Regex(@"letter-spacing\s*:\s*0\.[1-9]\d*em[\s\S]{0,120}text-transform\s*:\s*uppercase|>\s*(?:Get Started|Start Free|Explore Now|Launch Now)\s*→\s*<", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         static readonly Regex OutlineNoneRe = new Regex(@"outline\s*:\s*(?:none|0)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
