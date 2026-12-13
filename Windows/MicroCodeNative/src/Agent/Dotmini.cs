@@ -383,6 +383,9 @@ namespace MicroCode.Views
         /// invite links return to Windows MicroCode, as "MicroCode.exe" --open-url "%1" (see UrlProtocol).</summary>
         public static void RegisterUriScheme()
         {
+            // When installed via Microsoft Store / MSIX, AppxManifest.xml declares microcode:// and codetuner://
+            // natively at the OS package level — do not overwrite HKCU registry keys inside the virtual registry.
+            if (Updater.IsStorePackaged) return;
             try
             {
                 string exePath = null;

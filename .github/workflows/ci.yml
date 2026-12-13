@@ -763,12 +763,20 @@ jobs:
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: ./Windows/MicroCodeNative/installer/package.ps1 -Version $env:MICROCODE_VERSION -BuildDir out-ci -DistDir dist -SmokeTest
 
+      - name: Package Microsoft Store MSIX (win-x64)
+        shell: pwsh
+        env:
+          MS_STORE_PACKAGE_NAME: ${{ vars.MS_STORE_PACKAGE_NAME }}
+          MS_STORE_PUBLISHER: ${{ vars.MS_STORE_PUBLISHER }}
+        run: ./Windows/MicroCodeNative/installer/package-msix.ps1 -Version $env:MICROCODE_VERSION -BuildDir out-ci -DistDir dist
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
           path: |
             dist/Dotmini_MicroCode_Windows_x64_Setup.exe
             dist/Dotmini_MicroCode_Windows_x64.zip
+            dist/Dotmini_MicroCode_Windows_x64.msix
             dist/SHA256SUMS-windows.txt
           retention-days: 30
 
@@ -799,6 +807,7 @@ jobs:
             echo ""
             echo "### 🪟 Windows (native)"
             echo "\`Dotmini_MicroCode_Windows_x64_Setup.exe\` — per-user installer (no admin): Start menu + desktop shortcuts, \`microcode://\` links, \`.mic\` notebooks; upgrades in place and updates itself from this page (Help ▸ Check for Updates)."
+            echo "\`Dotmini_MicroCode_Windows_x64.msix\` — Microsoft Store MSIX package (Windows 10/11 Desktop Bridge, native \`microcode://\` & \`.mic\` handlers + \`microcode\` CLI alias)."
             echo "\`Dotmini_MicroCode_Windows_x64.zip\` — portable MicroCode x64 (native WPF .NET 8 LTS ReadyToRun + Rust \`microcode_core.dll\` + 14 BuiltinSkills; Windows 10/11, zero runtime prerequisites). Checksums: \`SHA256SUMS-windows.txt\`."
           } > body-new.md
           gh release edit "${{ github.ref_name }}" --repo ${{ github.repository }} --notes-file body-new.md

@@ -11,6 +11,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -54,6 +55,33 @@ namespace MicroCode.Core
         }
 
         public static string CurrentVersion { get { return MicroCode.BuildInfo.Version; } }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern int GetCurrentPackageFullName(ref int packageFullNameLength, StringBuilder packageFullName);
+
+        static bool? _isStorePackaged;
+
+        /// <summary>True when running inside a Microsoft Store / MSIX package identity (Windows 10/11).
+        /// Per Microsoft Store Policy 10.2.7, packaged builds defer updates to Microsoft Store instead of self-downloading installers.</summary>
+        public static bool IsStorePackaged
+        {
+            get
+            {
+                if (_isStorePackaged.HasValue) return _isStorePackaged.Value;
+                bool packaged = false;
+                try
+                {
+                    int len = 0;
+                    int rc = GetCurrentPackageFullName(ref len, null);
+                    // ERROR_INSUFFICIENT_BUFFER (122) or ERROR_SUCCESS (0) means this process has an MSIX/Store package identity.
+                    // APPMODEL_ERROR_NO_PACKAGE (15700) means classic unpackaged desktop execution.
+                    packaged = (rc == 122 || rc == 0);
+                }
+                catch { packaged = false; }
+                _isStorePackaged = packaged;
+                return packaged;
+            }
+        }
 
         static HttpClient Http
         {
@@ -324,7 +352,7 @@ namespace MicroCode.Core
         /// <summary>Called once the main window is up: a quiet check if the last one was more than a day ago (release builds only).</summary>
         public static void ScheduleAutomaticCheck()
         {
-            if (!AutoCheckEnabled || IsDevBuild) return;
+            if (IsStorePackaged || !AutoCheckEnabled || IsDevBuild) return;
             double last = Defaults.Num(KeyLast, 0);
             double now = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
             if (last > 0 && now - last < CheckInterval.TotalSeconds && now >= last) return;
@@ -336,6 +364,15 @@ namespace MicroCode.Core
         /// <summary>Help > Check for Updates (interactive=true) or the daily background check (interactive=false: silent unless an update exists).</summary>
         public static async Task Check(bool interactive)
         {
+            if (IsStorePackaged)
+            {
+                if (interactive)
+                {
+                    var res = Msg("MicroCode (" + CurrentVersion + ") is installed via Microsoft Store and receives automatic updates through the Store.\n\nOpen Microsoft Store Updates now?", "Check for Updates", MessageBoxButton.YesNo, MessageBoxImage.Information);
+                    if (res == MessageBoxResult.Yes) OpenUrl("ms-windows-store://downloadsandupdates");
+                }
+                return;
+            }
             if (Interlocked.Exchange(ref _checking, 1) == 1) return;
             try
             {

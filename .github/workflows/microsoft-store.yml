@@ -1,0 +1,129 @@
+name: "🪟 Publish Microsoft Store (MSIX)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Store release version (3-part X.Y.Z, e.g. 2.5.52; MSIX becomes X.Y.Z.0)"
+        required: true
+        default: "2.5.52"
+      publish_to_store:
+        description: "Auto-submit to Microsoft Partner Center via msstore CLI (requires MS_STORE_* secrets)"
+        type: boolean
+        required: true
+        default: false
+      flight_id:
+        description: "Optional Partner Center Package Flight ID (leave empty to submit to Production)"
+        required: false
+        default: ""
+
+env:
+  RUST_TOOLCHAIN: 1.94.1
+
+jobs:
+  msix-store:
+    name: "🪟 Build & Publish MSIX (win-x64)"
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install "$env:RUST_TOOLCHAIN" --profile default
+          rustup default "$env:RUST_TOOLCHAIN"
+
+      - name: Cache Rust (Windows MSVC)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            microcode_core -> target
+          shared-key: microcode-win-core-x64
+          cache-on-failure: "true"
+
+      - name: Build Rust microcode_core.dll (x64 release)
+        shell: pwsh
+        run: |
+          cargo build --manifest-path microcode_core/Cargo.toml --release
+          New-Item -ItemType Directory -Force -Path Windows/MicroCodeNative/native | Out-Null
+          Copy-Item microcode_core/target/release/microcode_core.dll Windows/MicroCodeNative/native/microcode_core.dll -Force
+
+      - name: Stamp BuildInfo.g.cs
+        shell: cmd
+        working-directory: Windows/MicroCodeNative
+        env:
+          MICROCODE_VERSION: ${{ inputs.version }}
+          MICROCODE_BUILD: ${{ github.run_number }}
+        run: call build.cmd out-fw48
+
+      - name: Publish .NET 8 LTS ReadyToRun (win-x64)
+        shell: pwsh
+        run: |
+          $v = "${{ inputs.version }}".Trim()
+          $core = ($v -split '[-+]')[0]
+          $fv = if ($core -match '^\d+\.\d+\.\d+$') { "$core.0" } elseif ($core -match '^\d+\.\d+\.\d+\.\d+$') { $core } else { '2.5.52.0' }
+          dotnet publish Windows/MicroCodeNative/MicroCode.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -o Windows/MicroCodeNative/out-store `
+            -p:BuildInfoFile=out-fw48\obj\BuildInfo.g.cs `
+            -p:Version=$core `
+            -p:FileVersion=$fv `
+            -p:InformationalVersion=$v `
+            -p:PublishReadyToRun=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Microsoft Store MSIX package
+        shell: pwsh
+        env:
+          MS_STORE_PACKAGE_NAME: ${{ vars.MS_STORE_PACKAGE_NAME }}
+          MS_STORE_PUBLISHER: ${{ vars.MS_STORE_PUBLISHER }}
+        run: ./Windows/MicroCodeNative/installer/package-msix.ps1 -Version "${{ inputs.version }}" -BuildDir out-store -DistDir dist-store
+
+      - name: Upload Store MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: microsoft-store-msix-${{ inputs.version }}
+          path: |
+            dist-store/Dotmini_MicroCode_Windows_x64.msix
+            dist-store/SHA256SUMS-windows.txt
+          retention-days: 30
+
+      - name: Setup Microsoft Store CLI
+        if: ${{ inputs.publish_to_store == true }}
+        uses: microsoft/setup-msstore-cli@v1
+
+      - name: Publish MSIX to Microsoft Partner Center
+        if: ${{ inputs.publish_to_store == true }}
+        shell: pwsh
+        env:
+          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
+          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID }}
+          MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
+          MS_STORE_SELLER_ID: ${{ secrets.MS_STORE_SELLER_ID }}
+          MS_STORE_PRODUCT_ID: ${{ secrets.MS_STORE_PRODUCT_ID }}
+        run: |
+          foreach ($name in @('MS_STORE_TENANT_ID', 'MS_STORE_CLIENT_ID', 'MS_STORE_CLIENT_SECRET', 'MS_STORE_SELLER_ID', 'MS_STORE_PRODUCT_ID')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Missing required GitHub secret: $name (see Windows/MicroCodeNative/store/STORE_LISTING_AND_GUIDE.md)"
+            }
+          }
+          msstore reconfigure `
+            -t "$env:MS_STORE_TENANT_ID" `
+            -s "$env:MS_STORE_SELLER_ID" `
+            -c "$env:MS_STORE_CLIENT_ID" `
+            -cs "$env:MS_STORE_CLIENT_SECRET"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $flight = "${{ inputs.flight_id }}".Trim()
+          if ($flight.Length -gt 0) {
+            msstore publish dist-store/Dotmini_MicroCode_Windows_x64.msix -id "$env:MS_STORE_PRODUCT_ID" -fi "$flight"
+          } else {
+            msstore publish dist-store/Dotmini_MicroCode_Windows_x64.msix -id "$env:MS_STORE_PRODUCT_ID"
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
