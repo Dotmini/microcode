@@ -169,14 +169,22 @@ try {
     $manifestPath = Join-Path $stageDir 'AppxManifest.xml'
     [IO.File]::WriteAllText($manifestPath, $manifestXml, [Text.UTF8Encoding]::new($false))
 
-    # 5. Compile resources.pri with makepri.exe from an isolated Assets-only staging root
-    #    so .NET WPF satellite DLL folders (de/, fr/, zh-Hans/) and BuiltinSkills/ are not mis-indexed as MRT languages.
+    # 5. Compile ONE unified resources.pri with makepri.exe from an isolated Assets-only staging root
+    #    so .NET WPF satellite DLL folders (de/, fr/, zh-Hans/) and BuiltinSkills/ are not mis-indexed as MRT languages,
+    #    and strip <packaging> auto-split so makepri never emits split resources.scale-*.pri files (rejected in standalone .msix).
     if ($hasMakepri) {
         New-Item -ItemType Directory -Force -Path $priStageDir | Out-Null
         Copy-Item -Path $manifestPath -Destination (Join-Path $priStageDir 'AppxManifest.xml') -Force
         Copy-Item -Path $assetsDir -Destination (Join-Path $priStageDir 'Assets') -Recurse -Force
         & $makepri createconfig /cf $priConfigPath /dq en-US /pv 10.0.0 /o | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed (exit $LASTEXITCODE)" }
+        [xml]$priXml = Get-Content -Raw -Path $priConfigPath
+        foreach ($pkgNode in @($priXml.SelectNodes('//packaging'))) {
+            if ($null -ne $pkgNode -and $null -ne $pkgNode.ParentNode) {
+                [void]$pkgNode.ParentNode.RemoveChild($pkgNode)
+            }
+        }
+        $priXml.Save($priConfigPath)
         & $makepri new /pr $priStageDir /cf $priConfigPath /mn (Join-Path $priStageDir 'AppxManifest.xml') /of (Join-Path $stageDir 'resources.pri') /o | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "makepri new failed (exit $LASTEXITCODE)" }
     }
@@ -211,7 +219,13 @@ try {
     try {
         $entries = $zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
         $required = @('AppxManifest.xml', 'MicroCode.exe', 'Assets/StoreLogo.png', 'Assets/Square44x44Logo.png', 'Assets/Square150x150Logo.png', 'Assets/Wide310x150Logo.png', 'Assets/SplashScreen.png')
-        if ($hasMakepri) { $required += 'resources.pri' }
+        if ($hasMakepri) {
+            $required += 'resources.pri'
+            $priFiles = @($entries | Where-Object { $_ -like '*.pri' })
+            if ($priFiles.Count -ne 1 -or $priFiles[0] -ne 'resources.pri') {
+                throw "MSIX VERIFY FAIL: expected single unified resources.pri, found: $($priFiles -join ', ')"
+            }
+        }
         foreach ($req in $required) {
             if (-not ($entries -contains $req)) {
                 throw "MSIX VERIFY FAIL: missing required entry '$req'"
