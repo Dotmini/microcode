@@ -159,7 +159,7 @@ struct WebSubscriptionLoginSheet: View {
                         Image(systemName: "person.badge.key")
                             .font(.system(size: 12))
                             .foregroundColor(.blue)
-                        Text("Thai AI Gemini Enterprise (AiPASS.TH · vertexaisearch.cloud.google) — Sign in below or paste your session URL / cURL:")
+                        Text("Thai AI Gemini Enterprise (AiPASS.TH · Vertex AI Search — separate from Dotmini ID)")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
                             .lineLimit(1)

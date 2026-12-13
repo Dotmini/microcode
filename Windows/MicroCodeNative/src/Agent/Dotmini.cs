@@ -169,6 +169,7 @@ namespace MicroCode.Views
         const string ConfigUrl = "https://microcode.dotmini.net/api/microcode/auth-config";
         public const string Portal = "https://microcode.dotmini.net";
         const string SessionKey = "dotmini_session_v1";
+        const string EntitlementKey = "dotmini_entitlement_v1";
 
         public static event Action Changed;
         public static DotminiEntitlement Entitlement = new DotminiEntitlement();
@@ -193,7 +194,12 @@ namespace MicroCode.Views
         {
             get
             {
-                if (!_loaded) { _loaded = true; _session = Load(); }
+                if (!_loaded)
+                {
+                    _loaded = true;
+                    _session = Load();
+                    if (_session != null) LoadPersistedEntitlement();
+                }
                 return _session;
             }
         }
@@ -239,6 +245,44 @@ namespace MicroCode.Views
                 AccessToken = DJ.Str(o, "AccessToken"), RefreshToken = DJ.Str(o, "RefreshToken") ?? "", UserId = DJ.Str(o, "UserId") ?? "",
                 Email = DJ.Str(o, "Email") ?? "", DisplayName = DJ.Str(o, "DisplayName") ?? "", ExpiresAt = DJ.Num(o, "ExpiresAt") ?? 0
             };
+        }
+
+        static void LoadPersistedEntitlement()
+        {
+            try
+            {
+                var o = DJ.Obj(Dpapi.Unprotect(Defaults.Str(EntitlementKey, null)));
+                if (o == null) return;
+                var e = new DotminiEntitlement
+                {
+                    Plan = DJ.Str(o, "Plan") ?? "",
+                    Role = DJ.Str(o, "Role") ?? "user",
+                    BillingMode = DJ.Str(o, "BillingMode") ?? "",
+                    CreditLimitTHB = DJ.Num(o, "CreditLimitTHB") ?? 0,
+                    CreditUsedTHB = DJ.Num(o, "CreditUsedTHB") ?? 0,
+                    CreditRemainingTHB = DJ.Num(o, "CreditRemainingTHB") ?? 0,
+                    TopupTHB = DJ.Num(o, "TopupTHB") ?? 0,
+                    TotalAvailableTHB = DJ.Num(o, "TotalAvailableTHB") ?? 0,
+                    MarginPct = DJ.Num(o, "MarginPct") ?? 20,
+                    TotalTokens = (long)(DJ.Num(o, "TotalTokens") ?? 0),
+                    Quota = (int)(DJ.Num(o, "Quota") ?? 0),
+                    Used = (int)(DJ.Num(o, "Used") ?? 0),
+                    Loaded = true
+                };
+                Entitlement = e;
+            }
+            catch { }
+        }
+
+        static void PersistEntitlement(DotminiEntitlement e)
+        {
+            try
+            {
+                if (e == null || !e.Loaded) return;
+                Defaults.Set(EntitlementKey, Dpapi.Protect(DJ.Ser(e)));
+                Defaults.Flush();
+            }
+            catch { }
         }
 
         static void Persist(DotminiSession s)
@@ -851,6 +895,7 @@ namespace MicroCode.Views
             ReauthReason = reason;
             Entitlement = new DotminiEntitlement();
             Defaults.Remove(SessionKey);
+            Defaults.Remove(EntitlementKey);
             Notify();
         }
 
@@ -921,6 +966,7 @@ namespace MicroCode.Views
             ReauthReason = "";
             Entitlement = new DotminiEntitlement();
             Defaults.Remove(SessionKey);
+            Defaults.Remove(EntitlementKey);
             Defaults.Remove("microcode.lastOrderRef");
             Defaults.Remove("microcode.lastPaymentLinkID");
             Defaults.Flush();
@@ -1034,7 +1080,7 @@ namespace MicroCode.Views
                 }
                 catch { }
             }
-            if (got) { e.Loaded = true; Entitlement = e; Notify(); }
+            if (got) { e.Loaded = true; Entitlement = e; PersistEntitlement(e); Notify(); }
         }
     }
 

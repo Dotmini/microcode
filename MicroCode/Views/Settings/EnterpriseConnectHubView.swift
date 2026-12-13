@@ -867,9 +867,9 @@ struct EnterpriseConnectHubView: View {
         case .vertexGemini:
             if enterprise.cliStatus.isGcloudReady {
                 let acct = enterprise.cliStatus.gcloudAccount.isEmpty ? "ADC Ready" : enterprise.cliStatus.gcloudAccount
-                return "Google Cloud SSO detected (\(acct)) — 1-click ready"
+                return "Google Cloud GCP account (\(acct)) — separate from Dotmini ID"
             }
-            return "Gemini & Claude on Vertex via Google Cloud SSO or Service Account"
+            return "Gemini & Claude on Vertex via Google Cloud GCP account (separate from Dotmini ID)"
         case .awsBedrock:
             if let first = enterprise.cliStatus.awsProfiles.first {
                 return "AWS profile '\(first)' (\(enterprise.cliStatus.awsDefaultRegion)) detected"

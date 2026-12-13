@@ -572,6 +572,13 @@ final class AIModelCatalog: ObservableObject {
         if effectiveProvider == "omni" {
             let detected = StreamableAIProvider.detect(from: trimmed).rawValue
             if keyMode == "cloud" {
+                if !dotminiCloudModels.isEmpty {
+                    if trimmed.isEmpty || !dotminiCloudModels.contains(where: { $0.id == trimmed }) {
+                        if let firstCloud = dotminiCloudModels.first {
+                            return (firstCloud.provider, firstCloud.id)
+                        }
+                    }
+                }
                 if detected != "omni" && !trimmed.isEmpty {
                     effectiveProvider = detected
                 }
@@ -589,6 +596,9 @@ final class AIModelCatalog: ObservableObject {
         }
         
         if trimmed.isEmpty {
+            if keyMode == "cloud", let firstCloud = dotminiCloudModels.first {
+                return (firstCloud.provider, firstCloud.id)
+            }
             let fallbackProvider = self.provider(effectiveProvider) ?? providers.first(where: { $0.id != "omni" }) ?? providers.first!
             return (fallbackProvider.id, fallbackProvider.models.first?.id ?? "")
         }

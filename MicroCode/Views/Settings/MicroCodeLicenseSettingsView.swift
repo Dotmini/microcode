@@ -134,14 +134,16 @@ struct MicroCodeLicenseSettingsView: View {
 
             Spacer()
 
-            Button {
-                NSWorkspace.shared.open(auth.authenticatedPortalURL(path: "/dashboard"))
-            } label: {
-                Label("Web Portal", systemImage: "arrow.up.right.square")
-                    .font(.system(size: 11.5, weight: .medium))
+            if isSignedIn {
+                Button {
+                    NSWorkspace.shared.open(auth.authenticatedPortalURL(path: "/dashboard"))
+                } label: {
+                    Label("Manage Billing", systemImage: "arrow.up.right.square")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
         .cardStyle()
     }
@@ -342,7 +344,7 @@ struct MicroCodeLicenseSettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Cloud AI Credit & Monthly Plans")
                         .font(.system(size: 13, weight: .semibold))
-                    Text("Token-metered billing across Claude, GPT, Gemini, DeepSeek, and Omni AI. Top-up wallet credits never expire.")
+                    Text("Token-metered billing across live Dotmini Cloud models (\(AIModelCatalog.shared.dotminiCloudModels.isEmpty ? "synced from microcode.dotmini.net/v1" : "\(AIModelCatalog.shared.dotminiCloudModels.count) live models")). Top-up wallet credits never expire.")
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                 }

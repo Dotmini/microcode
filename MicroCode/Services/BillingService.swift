@@ -99,7 +99,14 @@ final class BillingService: ObservableObject, @unchecked Sendable {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        var (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode == 401 {
+            if let fallbackJWT = await SupabaseAuthService.shared.refreshAccessTokenIfNeeded(force: true),
+               !fallbackJWT.isEmpty, fallbackJWT != token {
+                request.setValue("Bearer \(fallbackJWT)", forHTTPHeaderField: "Authorization")
+                (data, response) = try await URLSession.shared.data(for: request)
+            }
+        }
 
         guard let httpResponse = response as? HTTPURLResponse,
               (200...299).contains(httpResponse.statusCode),

@@ -490,7 +490,7 @@ public enum EnterpriseSmartPasteParser {
                 dialect: .dotminiEnterprise,
                 authScheme: .bearerToken,
                 baseURL: "https://api.dotmini.net/v1",
-                defaultModel: "omni-o1x-pro"
+                defaultModel: ""
             )
             return EnterpriseSmartPasteParsedOutput(
                 profile: profile,
@@ -1325,13 +1325,14 @@ extension EnterpriseAIAuthService {
             if !customGatewayAPIKey.isEmpty { savePrimarySecret(customGatewayAPIKey, for: p.id) }
         }
         if mode == .dotminiEnterprise || !dotminiEnterpriseKey.isEmpty {
+            let liveDefault = AIModelCatalog.shared.dotminiCloudModels.first?.id ?? ""
             let p = EnterpriseAPIProfile(
                 name: "Dotmini Cloud Enterprise",
                 organizationId: organizationId,
                 dialect: .dotminiEnterprise,
                 authScheme: .bearerToken,
                 baseURL: dotminiEnterpriseURL,
-                defaultModel: "omni-o1x-pro",
+                defaultModel: liveDefault,
                 enforceZDR: zeroDataRetention,
                 enforceDLP: localDLPRedaction
             )

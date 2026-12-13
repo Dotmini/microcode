@@ -1137,7 +1137,8 @@ namespace MicroCode.Views
             if ((e.Role ?? "").ToLowerInvariant() == "admin") titleRow.Children.Add(V.Box(V.Mono("ADMIN", 9.5, FontWeights.SemiBold, t.SysOrange), V.P(6, 2), t.Op(t.SysOrange, 0.12), 4));
             var desc = V.Wrap(V.T("Sign in with Google or your Dotmini ID to sync Cloud AI credits, monthly subscriptions, and devices across MicroCode.", 11.5, FontWeights.Normal, t.Secondary), TextAlignment.Left);
             var tile = V.Size(V.Box(Sym.Icon("globe", 18, t.Primary), V.P(0), t.P(0.06), 8), 38, 38);
-            var row = V.H(14, V.Self(tile, Cross.Start), V.Flex(V.VLead(3, titleRow, desc)), V.Self(SmallBtn("Web Portal", "arrow.up.right.square", () => OpenUrl(DotminiAuth.PortalUrl("/dashboard"))), Cross.Start));
+            var row = V.H(14, V.Self(tile, Cross.Start), V.Flex(V.VLead(3, titleRow, desc)));
+            if (signed) row.Children.Add(V.Self(SmallBtn("Manage Billing", "arrow.up.right.square", () => OpenUrl(DotminiAuth.PortalUrl("/dashboard"))), Cross.Start));
             return Card(V.Self(row, Cross.Stretch));
         }
 

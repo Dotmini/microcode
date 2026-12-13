@@ -47,7 +47,7 @@ public enum BillingEndpointConfig {
         case "bundle_pro", "microcode_ai_bundle":
             return ("bundle_pro", "monthly")
         case "sub_enterprise_monthly", "enterprise":
-            return ("enterprise", "monthly")
+            return ("business", "monthly")
         default:
             return (lower.isEmpty ? "pro" : lower, "monthly")
         }
