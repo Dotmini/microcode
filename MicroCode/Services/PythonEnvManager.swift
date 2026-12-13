@@ -53,19 +53,72 @@ class PythonEnvManager: ObservableObject {
     private var systemPython: String
     public var systemPythonExecutable: String { resolveExecutablePath(systemPython) }
 
-    public func resolveExecutablePath(_ path: String) -> String {
-        if path.hasPrefix("/") && DeveloperToolsGuard.isSafeToExecute(path) {
-            return path
+    /// Best Python interpreter for Notebook / Cell Mode data science execution:
+    /// prefers active managed venv → `~/.microcode/venv` → managed venv containing
+    /// `numpy`/`pandas` → stable Python 3.13/3.12/3.11 (avoiding bare bleeding-edge 3.15).
+    public var preferredNotebookPythonExecutable: String {
+        if let active = activeEnvironment?.pythonPath,
+           DeveloperToolsGuard.isSafeToExecute(active) {
+            return active
         }
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        let portablePython = appSupport?.appendingPathComponent("MicroCode/Runtimes/python/bin/python3").path
-        let bundledPython = Bundle.main.resourceURL?.appendingPathComponent("RuntimeLib/python/bin/python3").path
-        
+        let userVenv = "\(NSHomeDirectory())/.microcode/venv/bin/python3"
+        if DeveloperToolsGuard.isSafeToExecute(userVenv) {
+            return userVenv
+        }
+        let fm = FileManager.default
+        if let contents = try? fm.contentsOfDirectory(at: envsDirectory, includingPropertiesForKeys: nil) {
+            var fallbackManaged: String?
+            for dir in contents.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let py = dir.appendingPathComponent("bin/python3").path
+                guard DeveloperToolsGuard.isSafeToExecute(py) else { continue }
+                if fallbackManaged == nil { fallbackManaged = py }
+                if Self.venvHasDataSciencePackages(dir) {
+                    return py
+                }
+            }
+            if let managed = fallbackManaged {
+                return managed
+            }
+        }
+        return systemPythonExecutable
+    }
+
+    private static func venvHasDataSciencePackages(_ envDir: URL) -> Bool {
+        let libDir = envDir.appendingPathComponent("lib")
+        guard let pyDirs = try? FileManager.default.contentsOfDirectory(at: libDir, includingPropertiesForKeys: nil) else {
+            return false
+        }
+        for pyDir in pyDirs where pyDir.lastPathComponent.hasPrefix("python3.") {
+            let site = pyDir.appendingPathComponent("site-packages")
+            if FileManager.default.fileExists(atPath: site.appendingPathComponent("numpy").path)
+                || FileManager.default.fileExists(atPath: site.appendingPathComponent("pandas").path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func orderedSystemPythonCandidates(appSupport: URL?) -> [String] {
         var candidates: [String] = []
-        if let b = bundledPython { candidates.append(b) }
-        if let p = portablePython { candidates.append(p) }
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("RuntimeLib/python/bin/python3").path {
+            candidates.append(bundled)
+        }
+        if let portable = appSupport?.appendingPathComponent("MicroCode/Runtimes/python/bin/python3").path {
+            candidates.append(portable)
+        }
         candidates.append(contentsOf: [
             "\(NSHomeDirectory())/.microcode/runtimes/python/bin/python3",
+            // Prefer stable Python 3.13/3.12/3.11 with broad binary wheel support ahead of generic
+            // `/opt/homebrew/bin/python3` which Homebrew may symlink to bleeding-edge 3.15+ without numpy/pandas.
+            "/opt/homebrew/bin/python3.13",
+            "/opt/homebrew/bin/python3.12",
+            "/opt/homebrew/bin/python3.11",
+            "/usr/local/bin/python3.13",
+            "/usr/local/bin/python3.12",
+            "/usr/local/bin/python3.11",
+            "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3",
             "/opt/homebrew/bin/python3",
             "/usr/local/bin/python3",
             "\(NSHomeDirectory())/.pyenv/shims/python3",
@@ -74,6 +127,16 @@ class PythonEnvManager: ObservableObject {
         if DeveloperToolsGuard.hasCommandLineTools {
             candidates.append("/usr/bin/python3")
         }
+        return candidates
+    }
+
+    public func resolveExecutablePath(_ path: String) -> String {
+        if path.hasPrefix("/") && DeveloperToolsGuard.isSafeToExecute(path) {
+            return path
+        }
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let portablePython = appSupport?.appendingPathComponent("MicroCode/Runtimes/python/bin/python3").path
+        let candidates = Self.orderedSystemPythonCandidates(appSupport: appSupport)
         if let found = candidates.first(where: { DeveloperToolsGuard.isSafeToExecute($0) }) {
             self.systemPython = found
             return found
@@ -92,29 +155,9 @@ class PythonEnvManager: ObservableObject {
         // Resolve Python:
         // 1. Full-Bundle embedded Python (App.app/Contents/Resources/RuntimeLib/python/bin/python3)
         // 2. Portable downloaded Python (~/Library/Application Support/MicroCode/Runtimes/python/bin/python3)
-        // 3. Common system / Homebrew locations (safe from CLT prompt)
-        let fm = FileManager.default
-        var resolved: String?
-        if let res = Bundle.main.resourceURL {
-            let embedded = res.appendingPathComponent("RuntimeLib/python/bin/python3").path
-            if fm.isExecutableFile(atPath: embedded) { resolved = embedded }
-        }
-        if resolved == nil {
-            let portable = appSupport.appendingPathComponent("MicroCode/Runtimes/python/bin/python3").path
-            if fm.isExecutableFile(atPath: portable) { resolved = portable }
-        }
-        if resolved == nil {
-            var candidates = [
-                "\(NSHomeDirectory())/.microcode/runtimes/python/bin/python3",
-                "/opt/homebrew/bin/python3",
-                "/usr/local/bin/python3",
-                "\(NSHomeDirectory())/.pyenv/shims/python3",
-                "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"
-            ]
-            if DeveloperToolsGuard.hasCommandLineTools {
-                candidates.append("/usr/bin/python3")
-            }
-            resolved = candidates.first { DeveloperToolsGuard.isSafeToExecute($0) }
+        // 3. Stable Python 3.13/3.12/3.11, then system/Homebrew defaults (safe from CLT prompt)
+        let resolved = Self.orderedSystemPythonCandidates(appSupport: appSupport).first {
+            DeveloperToolsGuard.isSafeToExecute($0)
         }
         systemPython = resolved ?? appSupport.appendingPathComponent("MicroCode/Runtimes/python/bin/python3").path
         

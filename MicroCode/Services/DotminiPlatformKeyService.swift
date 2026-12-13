@@ -81,6 +81,7 @@ final class DotminiPlatformKeyService: ObservableObject {
     }
 
     func remove() {
+        let wasEnterpriseKey = apiKey.hasPrefix("sk-dotmini-ent-")
         KeychainManager.shared.deleteIntegrationSecret(account: Self.keychainAccount)
         apiKey = ""
         connectedEmail = ""
@@ -91,6 +92,10 @@ final class DotminiPlatformKeyService: ObservableObject {
         creditBalanceUSD = nil
         dailyUsed = nil
         dailyLimit = nil
+        if wasEnterpriseKey || EnterpriseAIAuthService.shared.mode == .dotminiEnterprise {
+            EnterpriseAIAuthService.shared.dotminiEnterpriseKey = ""
+            EnterpriseAIAuthService.shared.mode = .disabled
+        }
         validationMessage = "Platform key removed from this Mac."
     }
 

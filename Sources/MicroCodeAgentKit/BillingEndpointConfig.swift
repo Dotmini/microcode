@@ -34,12 +34,18 @@ public enum BillingEndpointConfig {
     public static func mapPackageIdToBeamPlan(_ packageId: String) -> (plan: String, billingInterval: String) {
         let lower = packageId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lower {
-        case "sub_pro_monthly", "pro", "pro_monthly":
+        case "sub_pro_monthly", "pro", "pro_monthly", "microai_pro":
             return ("pro", "monthly")
         case "sub_pro_yearly", "pro_yearly", "pro_annual":
             return ("pro", "yearly")
-        case "sub_lite_monthly", "lite":
+        case "sub_lite_monthly", "lite", "microai_lite":
             return ("lite", "monthly")
+        case "sub_advanced_monthly", "advanced", "microai_advanced":
+            return ("advanced", "monthly")
+        case "sub_business_monthly", "business", "microai_business":
+            return ("business", "monthly")
+        case "bundle_pro", "microcode_ai_bundle":
+            return ("bundle_pro", "monthly")
         case "sub_enterprise_monthly", "enterprise":
             return ("enterprise", "monthly")
         default:
@@ -66,7 +72,7 @@ public enum BillingEndpointConfig {
         }
         let plan = ((json["plan"] as? String) ?? "free").lowercased()
         let tier: ParsedTier
-        if plan.contains("enterprise") || plan.contains("admin") || plan.contains("bundle") || plan.contains("advanced") {
+        if plan.contains("enterprise") || plan.contains("admin") || plan.contains("bundle") || plan.contains("advanced") || plan.contains("business") {
             tier = .enterprise
         } else if plan.contains("pro") || plan.contains("lite") {
             tier = .pro

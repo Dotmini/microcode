@@ -451,23 +451,68 @@ struct WebSubscriptionLoginSheet: View {
                 Divider()
             }
             
-            // WebKit WebView Container
+            // WebKit WebView Container (Google blocks embedded WKWebView with 403 disallowed_useragent,
+            // so Gemini uses a dedicated official Browser OAuth view instead of a broken WebView.)
             ZStack {
-                SubscriptionWKWebViewRepresentable(
-                    provider: provider,
-                    webView: $webView,
-                    isLoading: $isLoading,
-                    pageTitle: $pageTitle,
-                    currentURL: $currentURL,
-                    canGoBack: $canGoBack,
-                    copilotUserCode: $copilotUserCode,
-                    onTokenDetected: { token, user in
-                        handleTokenDetected(token: token, user: user)
-                    },
-                    bindScanTrigger: { trigger in
-                        self.forceScanTrigger = trigger
+                if provider == .gemini {
+                    VStack(spacing: 16) {
+                        Image(systemName: "person.badge.shield.checkmark.fill")
+                            .font(.system(size: 38))
+                            .foregroundColor(.blue)
+                        Text("Sign in to Google (Gemini Code Assist)")
+                            .font(.system(size: 16, weight: .semibold))
+                        Text("Google blocks embedded WebViews (403 disallowed_useragent). Sign in securely through your default browser (Safari/Chrome) to connect your Google AI / Gemini Code Assist subscription with zero API billing.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
+                        Button(action: {
+                            isScanning = true
+                            statusMessage = "Waiting for Google sign-in in your browser..."
+                            SubscriptionAuthManager.shared.startGoogleCodeAssistOAuthFlow(
+                                onSuccess: { token, email in
+                                    handleTokenDetected(token: token, user: email)
+                                },
+                                onError: { err in
+                                    isScanning = false
+                                    statusMessage = err
+                                }
+                            )
+                        }) {
+                            Label("Continue with Google in Browser", systemImage: "safari.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(isScanning)
+
+                        Text("Note: This links Google Gemini Code Assist only. To sign in to your Dotmini Cloud account & billing, use Settings → Account & License.")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary.opacity(0.85))
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
                     }
-                )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(32)
+                } else {
+                    SubscriptionWKWebViewRepresentable(
+                        provider: provider,
+                        webView: $webView,
+                        isLoading: $isLoading,
+                        pageTitle: $pageTitle,
+                        currentURL: $currentURL,
+                        canGoBack: $canGoBack,
+                        copilotUserCode: $copilotUserCode,
+                        onTokenDetected: { token, user in
+                            handleTokenDetected(token: token, user: user)
+                        },
+                        bindScanTrigger: { trigger in
+                            self.forceScanTrigger = trigger
+                        }
+                    )
+                }
                 
                 if isSuccess {
                     Color.black.opacity(0.4)
@@ -1112,21 +1157,6 @@ private struct SubscriptionWKWebViewRepresentable: NSViewRepresentable {
                         input.dispatchEvent(new Event('input', { bubbles: true }));
                         input.dispatchEvent(new Event('change', { bubbles: true }));
                     }
-                })();
-                """
-                webView.evaluateJavaScript(js, completionHandler: nil)
-            }
-            if self.parent.provider == .gemini {
-                let js = """
-                (function() {
-                    const btns = Array.from(document.querySelectorAll('button, div[role="button"], a')).filter(el => 
-                        el.textContent && (el.textContent.includes('Sign in with Google') || el.textContent.includes('Log in with Google') || el.textContent.includes('Continue with Google'))
-                    );
-                    if (btns.length > 0) {
-                        btns[0].click();
-                        return 'clicked_google';
-                    }
-                    return 'none';
                 })();
                 """
                 webView.evaluateJavaScript(js, completionHandler: nil)

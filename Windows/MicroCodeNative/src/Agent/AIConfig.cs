@@ -280,7 +280,7 @@ namespace MicroCode.Views
         public static async Task<AIEndpoint> Resolve(bool forceRefresh)
         {
             string mode = AIConfig.Mode;
-            if (mode == "cloud" && (Enterprise.CustomGatewayReady || (Enterprise.Mode == Enterprise.DotminiEnterprise && Enterprise.DotminiUrl.Length > 0)))
+            if (mode == "cloud" && (Enterprise.CustomGatewayReady || (Enterprise.Mode == Enterprise.DotminiEnterprise && Enterprise.DotminiUrl.Length > 0 && (!string.IsNullOrEmpty(Enterprise.DotminiKey) || DotminiPlatformKey.IsConfigured))))
                 return await Enterprise.Resolve(forceRefresh);
             if (mode == "cloud")
             {

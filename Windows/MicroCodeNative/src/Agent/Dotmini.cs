@@ -174,9 +174,17 @@ namespace MicroCode.Views
         public static DotminiEntitlement Entitlement = new DotminiEntitlement();
         public static string ReauthReason = "";
         public static string LastError = "";
+        public static string PaymentWatchMessage = "";
+        public static bool IsWatchingPayment;
         static DotminiSession _session;
         static bool _loaded;
+        static long _sessionGen;
+        static string _lastIngestedToken = "";
+        static DateTime _lastIngestedAt = DateTime.MinValue;
         static Task<string> _refreshing;
+        static TcpListener _oauthLoopback;
+        static CancellationTokenSource _oauthLoopbackCts;
+        static CancellationTokenSource _paymentWatchCts;
         static readonly object _gate = new object();
 
         static void Notify() { DotminiNet.Raise(Changed); }
@@ -235,6 +243,7 @@ namespace MicroCode.Views
 
         static void Persist(DotminiSession s)
         {
+            Interlocked.Increment(ref _sessionGen);
             _session = s; _loaded = true;
             ReauthReason = "";
             Defaults.Set(SessionKey, Dpapi.Protect(DJ.Ser(s)));
@@ -332,10 +341,26 @@ namespace MicroCode.Views
         {
             try
             {
-                string exePath = System.Reflection.Assembly.GetEntryAssembly() != null
-                    ? System.Reflection.Assembly.GetEntryAssembly().Location
-                    : System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+                string exePath = null;
+#if NET8_0_OR_GREATER
+                exePath = Environment.ProcessPath;
+#endif
+                if (string.IsNullOrEmpty(exePath))
+                {
+                    try { exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName; } catch { }
+                }
+                if (string.IsNullOrEmpty(exePath))
+                {
+                    var asm = System.Reflection.Assembly.GetEntryAssembly();
+                    if (asm != null) exePath = asm.Location;
+                }
                 if (string.IsNullOrEmpty(exePath)) return;
+                // Under .NET 8 apphost builds, Assembly.Location points to MicroCode.dll instead of MicroCode.exe.
+                if (exePath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                {
+                    string candidateExe = exePath.Substring(0, exePath.Length - 4) + ".exe";
+                    if (File.Exists(candidateExe)) exePath = candidateExe;
+                }
                 UrlProtocol.EnsureRegistered(exePath);
             }
             catch (InvalidOperationException) { }
@@ -344,7 +369,8 @@ namespace MicroCode.Views
 
         public static bool TryForwardDeepLinkToRunningInstance(string uri)
         {
-            if (string.IsNullOrWhiteSpace(uri) || !uri.StartsWith("microcode://", StringComparison.OrdinalIgnoreCase)) return false;
+            if (string.IsNullOrWhiteSpace(uri)) return false;
+            if (!uri.StartsWith("microcode://", StringComparison.OrdinalIgnoreCase) && !uri.StartsWith("codetuner://", StringComparison.OrdinalIgnoreCase)) return false;
             try
             {
                 string token = File.Exists(LocalBridge.TokenFilePath) ? File.ReadAllText(LocalBridge.TokenFilePath).Trim() : "";
@@ -366,7 +392,7 @@ namespace MicroCode.Views
         {
             Uri u;
             if (string.IsNullOrWhiteSpace(rawUri) || !Uri.TryCreate(rawUri.Trim(), UriKind.Absolute, out u)) return false;
-            if (!string.Equals(u.Scheme, "microcode", StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.Equals(u.Scheme, "microcode", StringComparison.OrdinalIgnoreCase) && !string.Equals(u.Scheme, "codetuner", StringComparison.OrdinalIgnoreCase)) return false;
             var qp = ParseQueryString(u.Query);
             if (!string.IsNullOrEmpty(u.Fragment))
             {
@@ -516,17 +542,157 @@ namespace MicroCode.Views
             catch (TaskCanceledException) { LastError = "Sign-in timed out."; return false; }
         }
 
-        /// <summary>startBrowserSignIn: opens microcode.dotmini.net auth portal with loopback :18888 AND microcode:// callback fallback.
-        /// Like the Mac's startOAuth, a PKCE attempt is prepared first so an authorization-code callback can be redeemed.</summary>
+        static void CancelOAuthLoopback()
+        {
+            lock (_oauthGate)
+            {
+                try { if (_oauthLoopbackCts != null) _oauthLoopbackCts.Cancel(); } catch { }
+                try { if (_oauthLoopbackCts != null) _oauthLoopbackCts.Dispose(); } catch { }
+                _oauthLoopbackCts = null;
+                try { if (_oauthLoopback != null) _oauthLoopback.Stop(); } catch { }
+                _oauthLoopback = null;
+            }
+        }
+
+        /// <summary>Starts a single-use ephemeral localhost HTTP receiver (127.0.0.1:random/oauth-callback)
+        /// so Google OAuth returns directly to this Windows instance without custom-scheme or CORS/PNA issues.</summary>
+        static Tuple<int, string> StartEphemeralOAuthLoopback()
+        {
+            CancelOAuthLoopback();
+            try
+            {
+                var listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start(4);
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                string state = LocalServerTrust.NewToken();
+                var cts = new CancellationTokenSource();
+                lock (_oauthGate)
+                {
+                    _oauthLoopback = listener;
+                    _oauthLoopbackCts = cts;
+                }
+                Task.Run(async () =>
+                {
+                    try
+                    {
+                        var timeoutTask = Task.Delay(TimeSpan.FromMinutes(5), cts.Token);
+                        while (!cts.IsCancellationRequested)
+                        {
+                            var acceptTask = listener.AcceptTcpClientAsync();
+                            var done = await Task.WhenAny(acceptTask, timeoutTask);
+                            if (done != acceptTask) break;
+                            var client = acceptTask.Result;
+                            bool handled = await HandleOAuthLoopbackClient(client, state);
+                            if (handled) break;
+                        }
+                    }
+                    catch { }
+                    finally { CancelOAuthLoopback(); }
+                });
+                return Tuple.Create(port, state);
+            }
+            catch
+            {
+                CancelOAuthLoopback();
+                return null;
+            }
+        }
+
+        static async Task<bool> HandleOAuthLoopbackClient(TcpClient client, string expectedState)
+        {
+            using (client)
+            {
+                try
+                {
+                    client.ReceiveTimeout = 5000;
+                    client.SendTimeout = 5000;
+                    var ns = client.GetStream();
+                    var buf = new byte[32768];
+                    int read = await ns.ReadAsync(buf, 0, buf.Length);
+                    if (read <= 0) return false;
+                    string raw = Encoding.UTF8.GetString(buf, 0, read);
+                    int lineEnd = raw.IndexOf("\r\n", StringComparison.Ordinal);
+                    string firstLine = lineEnd > 0 ? raw.Substring(0, lineEnd) : raw;
+                    string[] parts = firstLine.Split(' ');
+                    if (parts.Length < 2 || !string.Equals(parts[0], "GET", StringComparison.OrdinalIgnoreCase)) return false;
+
+                    string target = parts[1];
+                    int qIdx = target.IndexOf('?');
+                    string path = qIdx >= 0 ? target.Substring(0, qIdx) : target;
+                    string query = qIdx >= 0 ? target.Substring(qIdx + 1) : "";
+                    var qp = ParseQueryString(query);
+
+                    string gotState; qp.TryGetValue("state", out gotState);
+                    string token; if (!qp.TryGetValue("token", out token) || string.IsNullOrEmpty(token)) qp.TryGetValue("access_token", out token);
+                    string refresh; qp.TryGetValue("refresh_token", out refresh);
+                    string name; if (!qp.TryGetValue("name", out name) || string.IsNullOrEmpty(name)) qp.TryGetValue("display_name", out name);
+                    string email; qp.TryGetValue("email", out email);
+                    string expStr; qp.TryGetValue("expires_at", out expStr);
+                    double exp = 0; double.TryParse(expStr ?? "", NumberStyles.Float, CultureInfo.InvariantCulture, out exp);
+
+                    bool valid = string.Equals(path, "/oauth-callback", StringComparison.OrdinalIgnoreCase)
+                        && !string.IsNullOrEmpty(token)
+                        && (string.IsNullOrEmpty(expectedState) || LocalServerTrust.ConstantTimeEquals(gotState ?? "", expectedState));
+
+                    string safeEmail = (email ?? "").Replace("<", "").Replace(">", "").Replace("\"", "");
+                    string html;
+                    string statusLine;
+                    if (valid)
+                    {
+                        statusLine = "200 OK";
+                        html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>MicroCode Signed In</title>"
+                            + "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0c;color:#f4f4f5;font-family:Segoe UI,Inter,sans-serif;}"
+                            + ".card{max-width:380px;padding:28px 26px;border-radius:14px;background:#141418;border:1px solid rgba(255,255,255,.1);text-align:center;}"
+                            + "h1{font-size:18px;margin:0 0 8px;}p{font-size:13px;color:#a1a1aa;margin:0;line-height:1.5;}</style></head><body><div class=\"card\">"
+                            + "<h1>Signed in to MicroCode</h1><p>" + (safeEmail.Length > 0 ? ("Connected as <strong>" + safeEmail + "</strong>.") : "Your Dotmini account is connected.")
+                            + "<br/>You can close this browser tab and return to MicroCode.</p></div><script>setTimeout(function(){window.close();},1200);</script></body></html>";
+                    }
+                    else
+                    {
+                        statusLine = "400 Bad Request";
+                        html = "<!DOCTYPE html><html><body style=\"background:#0a0a0c;color:#f4f4f5;font-family:sans-serif;padding:40px;\">Invalid or expired sign-in callback. Please click Continue with Google in MicroCode again.</body></html>";
+                    }
+                    var bodyBytes = Encoding.UTF8.GetBytes(html);
+                    var hdrBytes = Encoding.ASCII.GetBytes("HTTP/1.1 " + statusLine + "\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " + bodyBytes.Length + "\r\nConnection: close\r\n\r\n");
+                    await ns.WriteAsync(hdrBytes, 0, hdrBytes.Length);
+                    await ns.WriteAsync(bodyBytes, 0, bodyBytes.Length);
+                    await ns.FlushAsync();
+
+                    if (valid)
+                    {
+                        string tCopy = token, rCopy = refresh ?? "", nCopy = name ?? "";
+                        double eCopy = exp;
+                        var _ = Task.Run(async () =>
+                        {
+                            DotminiNet.Raise(LocalBridge.BringToFront);
+                            await IngestWebSession(tCopy, rCopy, eCopy, nCopy);
+                        });
+                        return true;
+                    }
+                }
+                catch { }
+                return false;
+            }
+        }
+
+        /// <summary>startBrowserSignIn: opens microcode.dotmini.net auth portal with ephemeral loopback receiver,
+        /// localhost :18888 fallback, AND microcode:// protocol fallback.</summary>
         public static bool StartBrowserSignIn(string provider)
         {
             DotminiNet.EnableTls();
             RegisterUriScheme();
-            MakeOAuthUrl(string.IsNullOrEmpty(provider) ? "google" : provider);
+            ReauthReason = "";
+            string cleanProv = string.IsNullOrEmpty(provider) ? "google" : provider.Trim().ToLowerInvariant();
+            MakeOAuthUrl(cleanProv);
             bool bridge = LocalBridge.Start();
-            string url = Portal + "/auth.html?source=macapp" + (string.IsNullOrEmpty(provider) ? "" : "&provider=" + Uri.EscapeDataString(provider));
+            var loopback = StartEphemeralOAuthLoopback();
+            string url = Portal + "/auth.html?source=macapp&provider=" + Uri.EscapeDataString(cleanProv) + "&reauth=1";
+            if (loopback != null)
+            {
+                url += "&loopback_port=" + loopback.Item1 + "&state=" + Uri.EscapeDataString(loopback.Item2);
+            }
             DotminiNet.OpenExternalUrl(url);
-            return bridge;
+            return bridge || loopback != null;
         }
 
         static async Task<int> UserStatus(string jwt)
@@ -546,9 +712,13 @@ namespace MicroCode.Views
         {
             DotminiNet.EnableTls();
             access = (access ?? "").Trim();
+            string cleanRefreshIn = (refresh ?? "").Trim();
             if (access.Split('.').Length < 3) { LastError = "Invalid access token format"; return false; }
+            if (_lastIngestedToken == access && (DateTime.UtcNow - _lastIngestedAt).TotalSeconds < 15 && (cleanRefreshIn.Length == 0 || (Session != null && Session.RefreshToken == cleanRefreshIn)))
+                return true;
             var cur = Session;
-            if (cur != null && cur.AccessToken == access && Entitlement.Loaded) return true;
+            if (cur != null && cur.AccessToken == access && Entitlement.Loaded && (cleanRefreshIn.Length == 0 || cur.RefreshToken == cleanRefreshIn))
+                return true;
             await Bootstrap();
             Dictionary<string, object> user = null;
             string verifyErr = "";
@@ -571,17 +741,31 @@ namespace MicroCode.Views
             if (string.IsNullOrEmpty(id))
             {
                 LastError = "Could not verify web session with Dotmini ID (" + (verifyErr.Length > 0 ? verifyErr : "unknown") + ")";
+                ReauthReason = "ไม่สามารถยืนยันบัญชีกับเซิร์ฟเวอร์ Dotmini ได้ กรุณาลองเข้าสู่ระบบอีกครั้ง";
                 Notify();
                 return false;
             }
             LastError = "";
             var meta = DJ.Child(user, "user_metadata");
+            string resolvedRefresh = cleanRefreshIn;
+            if (resolvedRefresh.Length == 0 && cur != null && cur.UserId == id && !string.IsNullOrEmpty(cur.RefreshToken))
+                resolvedRefresh = cur.RefreshToken;
+            double normalizedExp = expiresAt;
+            if (normalizedExp > 1e12) normalizedExp /= 1000.0; // normalize ms -> sec
+            if (normalizedExp < 1e9)
+            {
+                double jwtExp = JwtExp(access);
+                normalizedExp = jwtExp > 1e9 ? jwtExp : (DotminiNet.UnixNow() + 3600.0);
+            }
             var s = new DotminiSession
             {
-                AccessToken = access, RefreshToken = (refresh ?? "").Trim(), UserId = id, Email = DJ.Str(user, "email") ?? "",
+                AccessToken = access, RefreshToken = resolvedRefresh, UserId = id, Email = DJ.Str(user, "email") ?? "",
                 DisplayName = !string.IsNullOrWhiteSpace(displayName) ? displayName.Trim() : (DJ.Str(meta, "display_name") ?? DJ.Str(meta, "full_name") ?? DJ.Str(meta, "name") ?? ""),
-                ExpiresAt = expiresAt > 0 ? expiresAt : JwtExp(access)
+                ExpiresAt = normalizedExp
             };
+            CancelOAuthLoopback();
+            _lastIngestedToken = access;
+            _lastIngestedAt = DateTime.UtcNow;
             Persist(s);
             await RefreshEntitlement();
             await DotminiCloud.Refresh(true);
@@ -594,19 +778,26 @@ namespace MicroCode.Views
             var s = Session;
             if (s == null) return Task.FromResult<string>(null);
             if (!force && !s.IsExpired) return Task.FromResult(s.AccessToken);
+            long gen = Interlocked.Read(ref _sessionGen);
             lock (_gate)
             {
-                if (_refreshing == null || _refreshing.IsCompleted) _refreshing = DoRefresh(s);
+                if (_refreshing == null || _refreshing.IsCompleted) _refreshing = DoRefresh(s, gen);
                 return _refreshing;
             }
         }
 
-        static async Task<string> DoRefresh(DotminiSession existing)
+        static async Task<string> DoRefresh(DotminiSession existing, long startGen)
         {
             await Bootstrap();
+            if (Interlocked.Read(ref _sessionGen) != startGen)
+            {
+                var latest = Session;
+                return latest != null ? latest.AccessToken : null;
+            }
             if (string.IsNullOrEmpty(existing.RefreshToken))
             {
                 int st = await UserStatus(existing.AccessToken);
+                if (Interlocked.Read(ref _sessionGen) != startGen) return Session != null ? Session.AccessToken : null;
                 if (st == 200) return existing.AccessToken;
                 if (st == 401 || st == 403) { Expire("เซสชัน Dotmini Cloud หมดอายุแล้ว กรุณาเข้าสู่ระบบใหม่อีกครั้ง"); return null; }
                 return existing.IsExpired ? null : existing.AccessToken;
@@ -617,10 +808,12 @@ namespace MicroCode.Views
                 HttpResponseMessage resp;
                 try { resp = await DotminiNet.Http.SendAsync(Req(HttpMethod.Post, "/auth/v1/token?grant_type=refresh_token", new Dictionary<string, object> { { "refresh_token", token } })); }
                 catch { return existing.IsExpired ? null : existing.AccessToken; } // transient: keep the current token
+                if (Interlocked.Read(ref _sessionGen) != startGen) return Session != null ? Session.AccessToken : null;
                 string raw = await resp.Content.ReadAsStringAsync();
                 if (resp.IsSuccessStatusCode)
                 {
                     var fresh = Decode(DJ.Obj(raw));
+                    if (Interlocked.Read(ref _sessionGen) != startGen) return Session != null ? Session.AccessToken : null;
                     if (fresh != null && (existing.UserId.Length == 0 || fresh.UserId == existing.UserId))
                     {
                         if (string.IsNullOrEmpty(fresh.DisplayName)) fresh.DisplayName = existing.DisplayName;
@@ -643,13 +836,17 @@ namespace MicroCode.Views
                 }
                 break;
             }
+            if (Interlocked.Read(ref _sessionGen) != startGen) return Session != null ? Session.AccessToken : null;
             if (await UserStatus(existing.AccessToken) == 200) return existing.AccessToken;
+            if (Interlocked.Read(ref _sessionGen) != startGen) return Session != null ? Session.AccessToken : null;
             Expire("เซสชัน Dotmini Cloud หมดอายุแล้ว กรุณาเข้าสู่ระบบใหม่อีกครั้ง");
             return null;
         }
 
         static void Expire(string reason)
         {
+            CancelPaymentWatch();
+            Interlocked.Increment(ref _sessionGen);
             _session = null; _loaded = true;
             ReauthReason = reason;
             Entitlement = new DotminiEntitlement();
@@ -657,12 +854,75 @@ namespace MicroCode.Views
             Notify();
         }
 
+        public static void BeginPaymentWatch()
+        {
+            CancelPaymentWatch();
+            string orderRef = Defaults.Str("microcode.lastOrderRef", "");
+            string linkId = Defaults.Str("microcode.lastPaymentLinkID", "");
+            if (orderRef.Length == 0 && linkId.Length == 0)
+            {
+                IsWatchingPayment = false;
+                PaymentWatchMessage = "กดปุ่ม Verify Payment หลังชำระเงินเพื่ออัปเดตสิทธิ์";
+                Notify();
+                return;
+            }
+            var cts = new CancellationTokenSource();
+            _paymentWatchCts = cts;
+            IsWatchingPayment = true;
+            PaymentWatchMessage = "รอการชำระเงิน… สิทธิ์จะเปิดใช้งานให้อัตโนมัติเมื่อชำระสำเร็จ";
+            Notify();
+            Task.Run(async () =>
+            {
+                var started = DateTime.UtcNow;
+                try
+                {
+                    while (!cts.IsCancellationRequested && (DateTime.UtcNow - started).TotalMinutes < 15)
+                    {
+                        int waitMs = (DateTime.UtcNow - started).TotalSeconds < 180 ? 4000 : 10000;
+                        await Task.Delay(waitMs, cts.Token);
+                        if (cts.IsCancellationRequested || !SignedIn) return;
+                        var res = await VerifyLatestPayment();
+                        if (res.Key)
+                        {
+                            IsWatchingPayment = false;
+                            PaymentWatchMessage = res.Value;
+                            Notify();
+                            return;
+                        }
+                    }
+                    if (!cts.IsCancellationRequested)
+                    {
+                        IsWatchingPayment = false;
+                        PaymentWatchMessage = "ยังไม่พบการชำระเงิน — หากชำระแล้วให้กด Verify Payment";
+                        Notify();
+                    }
+                }
+                catch { }
+            });
+        }
+
+        public static void CancelPaymentWatch()
+        {
+            try { if (_paymentWatchCts != null) _paymentWatchCts.Cancel(); } catch { }
+            try { if (_paymentWatchCts != null) _paymentWatchCts.Dispose(); } catch { }
+            _paymentWatchCts = null;
+            IsWatchingPayment = false;
+        }
+
         public static void SignOut()
         {
+            CancelPaymentWatch();
+            CancelOAuthLoopback();
+            PaymentWatchMessage = "";
+            _lastIngestedToken = "";
+            _lastIngestedAt = DateTime.MinValue;
+            Interlocked.Increment(ref _sessionGen);
             _session = null; _loaded = true;
             ReauthReason = "";
             Entitlement = new DotminiEntitlement();
             Defaults.Remove(SessionKey);
+            Defaults.Remove("microcode.lastOrderRef");
+            Defaults.Remove("microcode.lastPaymentLinkID");
             Defaults.Flush();
             Notify();
         }
@@ -825,10 +1085,16 @@ namespace MicroCode.Views
 
         public static void Remove()
         {
+            string prev = Key ?? "";
             Defaults.Remove(KeyName);
             Defaults.Flush();
             Email = ""; KeyId = ""; OmniPlan = ""; MicroCodePlan = "";
             AvailableTHB = null; BalanceUSD = null; DailyUsed = null; DailyLimit = null;
+            if (prev.StartsWith("sk-dotmini-ent-") || Enterprise.Mode == Enterprise.DotminiEnterprise)
+            {
+                Enterprise.SaveDotminiKey("");
+                Enterprise.Mode = Enterprise.Disabled;
+            }
             Message = "Platform key removed from this PC.";
             Notify();
         }
@@ -999,10 +1265,16 @@ namespace MicroCode.Views
 
         public static bool HasCredential { get { return DotminiPlatformKey.IsConfigured || DotminiAuth.SignedIn; } }
 
-        /// <summary>Platform key first (one credential across Omni AI + MicroCode), else the Dotmini ID session token.</summary>
+        /// <summary>Platform key first (one credential across Omni AI + MicroCode), else the Dotmini ID session token.
+        /// When force=true (after a 401/403), falls back from a stale Platform key to a freshly refreshed Dotmini ID JWT.</summary>
         public static async Task<string> Token(bool force)
         {
             var k = DotminiPlatformKey.Key;
+            if (force && k != null && DotminiAuth.SignedIn)
+            {
+                string jwt = await DotminiAuth.AccessToken(true);
+                if (!string.IsNullOrEmpty(jwt)) return jwt;
+            }
             if (k != null) return k;
             return await DotminiAuth.AccessToken(force);
         }
@@ -1491,21 +1763,31 @@ namespace MicroCode.Views
                         else
                         {
                             string access = (DJ.Str(o, "access_token") ?? DJ.Str(o, "token") ?? "").Trim();
-                            bool ok = await DotminiAuth.IngestWebSession(access, DJ.Str(o, "refresh_token"), DJ.Num(o, "expires_at") ?? 0, DJ.Str(o, "display_name") ?? DJ.Str(o, "name"));
+                            string refreshTok = DJ.Str(o, "refresh_token") ?? "";
+                            double expAt = DJ.Num(o, "expires_at") ?? 0;
+                            string dispName = DJ.Str(o, "display_name") ?? DJ.Str(o, "name") ?? "";
+                            bool looksLikeJwt = access.Split('.').Length >= 3;
+                            if (looksLikeJwt)
+                            {
+                                // Acknowledge immediately so the browser's 1400ms fetch timeout never cancels auth sync
+                                var _ = Task.Run(async () =>
+                                {
+                                    bool synced = await DotminiAuth.IngestWebSession(access, refreshTok, expAt, dispName);
+                                    if (synced) DotminiNet.Raise(BringToFront);
+                                });
+                            }
                             var s = DotminiAuth.Session; var e = DotminiAuth.Entitlement;
                             json = DJ.Ser(new Dictionary<string, object> {
-                                { "success", ok }, { "verified", ok }, { "authenticated", s != null }, { "synced_email", s != null ? s.Email : "" }, { "uid", s != null ? s.UserId : "" },
-                                { "plan", e.Plan }, { "role", e.Role }, { "ai_credit_available_thb", e.TotalAvailableTHB }, { "ai_credit_remaining_thb", e.CreditRemainingTHB },
-                                { "ai_topup_balance_thb", e.TopupTHB }, { "app_version", DotminiNet.AppVersion }, { "error", DotminiAuth.LastError ?? "" } });
-                            status = ok ? "200 OK" : "401 Unauthorized";
-                            if (ok) DotminiNet.Raise(BringToFront);
+                                { "success", looksLikeJwt }, { "accepted", looksLikeJwt }, { "authenticated", s != null || looksLikeJwt }, { "synced_email", s != null ? s.Email : (DJ.Str(o, "email") ?? "") }, { "uid", s != null ? s.UserId : "" },
+                                { "plan", e.Plan }, { "role", e.Role }, { "app_version", DotminiNet.AppVersion }, { "error", DotminiAuth.LastError ?? "" } });
+                            status = looksLikeJwt ? "200 OK" : "401 Unauthorized";
                         }
                     }
                     else if (method == "POST" && path.StartsWith("/v1/auth/deeplink"))
                     {
                         var o = DJ.Obj(bodyText) ?? new Dictionary<string, object>();
                         string dlUrl = (DJ.Str(o, "url") ?? "").Trim();
-                        if (dlUrl.StartsWith("microcode://", StringComparison.OrdinalIgnoreCase))
+                        if (dlUrl.StartsWith("microcode://", StringComparison.OrdinalIgnoreCase) || dlUrl.StartsWith("codetuner://", StringComparison.OrdinalIgnoreCase))
                         {
                             // Acknowledge immediately so the short-lived protocol-handler instance exits cleanly
                             // without timing out while network verification runs in the main window.

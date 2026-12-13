@@ -213,7 +213,14 @@ struct SettingsView: View {
             loadCurrentSettings()
         }
         .onChange(of: selectedTab) { newTab in
-            appState.settingsSelectedTab = newTab
+            if appState.settingsSelectedTab != newTab {
+                appState.settingsSelectedTab = newTab
+            }
+        }
+        .onChange(of: appState.settingsSelectedTab) { newTab in
+            if selectedTab != newTab {
+                selectedTab = newTab
+            }
         }
         .sheet(item: $webLoginProvider) { prov in
             WebSubscriptionLoginSheet(provider: prov) {

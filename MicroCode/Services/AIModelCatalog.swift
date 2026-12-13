@@ -1042,9 +1042,20 @@ final class AIModelCatalog: ObservableObject {
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return false }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                cloudSource = cloudGatewayModels.isEmpty
+                    ? (code == 401 ? "Sign in to load Dotmini Cloud models" : "Cloud catalog unavailable (HTTP \(code))")
+                    : "\(cloudGatewayModels.count) cached models"
+                return false
+            }
             let entries = try Self.decodeRemoteModels(data)
-            guard !entries.isEmpty else { return false }
+            guard !entries.isEmpty else {
+                cloudSource = cloudGatewayModels.isEmpty
+                    ? "No Dotmini Cloud models returned"
+                    : "\(cloudGatewayModels.count) cached models"
+                return false
+            }
             var gatewayList: [AIModelDefinition] = []
             var seenGateway = Set<String>()
             var seenProviders = Set<String>()
@@ -1080,6 +1091,9 @@ final class AIModelCatalog: ObservableObject {
             rebuildOmniCloudCatalog()
             return true
         } catch {
+            cloudSource = cloudGatewayModels.isEmpty
+                ? "Unable to reach Dotmini Cloud"
+                : "\(cloudGatewayModels.count) cached models"
             return false
         }
     }

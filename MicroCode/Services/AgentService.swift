@@ -4812,7 +4812,7 @@ class AgentService: ObservableObject {
         case "grep_search", "find_symbol", "list_directory_tree", "file_search", "codebase_search", "repo_map",
              "git_status", "git_diff", "git_log", "slop_check", "lsp_status":
             return ToolAccess(kind: .workspaceRead, paths: [])
-        case "web_fetch":
+        case "web_fetch", "web_search":
             return ToolAccess(kind: .independent, paths: [])
         case "skill_engine":
             return ["match", "search", "list", "read", "distill", "activate"].contains(action)

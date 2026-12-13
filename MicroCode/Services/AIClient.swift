@@ -2536,6 +2536,24 @@ final class AIClient: ObservableObject {
                             onError(self.parseErrorMessage(error))
                             return
                         }
+                        // Dotmini Cloud HTTP 401 self-healing: fall back from a stale/revoked Platform Key
+                        // to the live Supabase session JWT, or force-refresh the Supabase JWT once.
+                        if keyMode == "cloud" && activeBaseURL == provider.cloudBaseURL && error.code == 401 && retryCount < maxRetries {
+                            let usedPlatformKey = (DotminiPlatformKeyService.shared.authorizationToken == requestKey)
+                            if usedPlatformKey,
+                               let jwt = await SupabaseAuthService.shared.refreshAccessTokenIfNeeded(),
+                               !jwt.isEmpty, jwt != requestKey {
+                                requestKey = jwt
+                                retryCount += 1
+                                continue
+                            }
+                            if let refreshed = await SupabaseAuthService.shared.refreshAccessTokenIfNeeded(force: true),
+                               !refreshed.isEmpty, refreshed != requestKey {
+                                requestKey = refreshed
+                                retryCount += 1
+                                continue
+                            }
+                        }
                         // Multi-Node Local LLM Pool Failover: if a Local LLM server fails, fail over to the next connected node in the pool
                         if isLocalCall && retryCount < maxRetries {
                             failedLocalEndpoints.insert(activeBaseURL.lowercased())
@@ -4167,6 +4185,7 @@ final class AIClient: ObservableObject {
         cachedCodeAssistAccessToken = nil
         cachedCodeAssistExpiry = nil
         cachedCodeAssistSourceRefresh = ""
+        cachedGeminiCLIProjectId = nil
     }
 
     /// True ONLY when an Antigravity / Jetski credential (which hosts `gemini-4-argon*` & `claude-*-5-5`) is explicitly configured or present on disk.
@@ -7278,6 +7297,18 @@ final class AIClient: ObservableObject {
             throw NSError(domain: "AIClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "No response from server"])
         }
         
+        if httpResponse.statusCode == 401, baseURL.lowercased().contains("dotmini.net"), !omitReasoningEffort {
+            let platformTok = await MainActor.run { DotminiPlatformKeyService.shared.authorizationToken }
+            var recoveredKey: String?
+            if platformTok == apiKey {
+                recoveredKey = await SupabaseAuthService.shared.refreshAccessTokenIfNeeded()
+            } else {
+                recoveredKey = await SupabaseAuthService.shared.refreshAccessTokenIfNeeded(force: true)
+            }
+            if let recoveredKey, !recoveredKey.isEmpty, recoveredKey != apiKey {
+                return try await syncOpenAI(messages: messages, systemPrompt: systemPrompt, model: model, apiKey: recoveredKey, baseURL: baseURL, tools: tools, maxTokensOverride: maxTokensOverride, omitReasoningEffort: true, useLegacyMaxTokens: useLegacyMaxTokens)
+            }
+        }
         if httpResponse.statusCode == 401, baseURL.contains("api.z.ai"),
            let altBase = Self.glmAlternateRegionBase(baseURL) {
             NSLog("⚠️ [syncOpenAI] GLM HTTP 401 on Z.AI international — retrying BigModel (China) region")

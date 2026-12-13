@@ -35,13 +35,13 @@ namespace MicroCode.Views
     {
         public static readonly List<SubProviderInfo> Providers = new List<SubProviderInfo>
         {
-            new SubProviderInfo("aipass", "AI Pass (Dotmini Omni AI)", "AI Pass", "omni_ai", "https://api.aipass.dotmini.net/v1", true,
+            new SubProviderInfo("aipass", "AI Pass (TH-AI Passport)", "AI Pass", "omni_ai", "https://de.aipass.net", true,
                 "omni-o1x-pro|Omni O1X Pro (3B MoE)|PRO", "omni-o1x-lite|Omni O1X Lite (0.8B)|FAST"),
-            new SubProviderInfo("thai_gemini_enterprise", "Thai Gemini Enterprise", "Thai Gemini", "gemini", "https://generativelanguage.googleapis.com/v1beta", true,
+            new SubProviderInfo("thai_gemini_enterprise", "Thai Gemini Enterprise", "Thai Gemini", "gemini", "https://generativelanguage.googleapis.com/v1beta/openai", true,
                 "gemini-2.5-pro|Gemini 2.5 Pro|PRO", "gemini-2.5-flash|Gemini 2.5 Flash|FAST"),
             new SubProviderInfo("tokenme", "TokenMe (9ARM)", "TokenMe", "tokenme", "https://api.tokenme.limited/api/v1", true,
                 "tokenme/auto|TokenMe Auto (32K)|AUTO", "anthropic/claude-sonnet-4-6|Claude Sonnet 4.6 (TokenMe)|AGENT"),
-            new SubProviderInfo("perch", "Perch AI", "Perch", "perch", "https://api.perch.dev/v1", true,
+            new SubProviderInfo("perch", "Perch AI", "Perch", "perch", "https://api.perchai.app/v1", true,
                 "perch-default|Perch Default|CHAT"),
             new SubProviderInfo("chatgpt", "ChatGPT Plus / Team / Pro", "ChatGPT Plus", "openai", "https://api.openai.com/v1", false,
                 "gpt-6-luna|GPT 6 Luna (Codex Flagship)|FLAGSHIP", "gpt-5.6-terra|GPT 5.6 Terra (Codex Architecture)|AGENT", "gpt-5.6-luna|GPT 5.6 Luna (Codex Fast)|FAST",

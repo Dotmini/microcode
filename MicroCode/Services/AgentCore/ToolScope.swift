@@ -252,7 +252,7 @@ struct ToolScope {
         "mcp_orchestrator": .mcp,
         // Navigation / review
         "git_diff": .navigation, "git_log": .navigation, "mcp__local__git_diff": .navigation,
-        "repo_map": .navigation, "web_fetch": .navigation,
+        "repo_map": .navigation, "web_fetch": .navigation, "web_search": .navigation,
         "editor_control": .navigation, "slop_check": .navigation,
         // Editing (filesystem layout)
         "create_directory": .editing, "rename_file": .editing,
@@ -262,7 +262,6 @@ struct ToolScope {
         "invoke_subagent": .multiAgent, "define_subagent": .multiAgent,
         "send_message": .multiAgent, "manage_subagents": .multiAgent,
         "swarm_orchestrator": .multiAgent, "background_agent": .multiAgent,
-        "pns_nervous_system": .multiAgent,
         // LSP
         "lsp_diagnostics": .lsp, "lsp_hover": .lsp,
         "lsp_definition": .lsp, "lsp_completions": .lsp,

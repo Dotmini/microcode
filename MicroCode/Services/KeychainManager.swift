@@ -192,16 +192,17 @@ class KeychainManager: ObservableObject {
             return deleteIntegrationSecret(account: account)
         }
         let sealedKey = "km_sealed_sec_\(account)"
-        memoryCache["sec:\(account)"] = value
         UserDefaults.standard.removeObject(forKey: "km_secret_\(account)")
-        if let sealed = encryptSecret(value) {
-            UserDefaults.standard.set(sealed, forKey: sealedKey)
-            if Self.isSharedDotminiAccount(account) {
-                for suiteName in Self.sharedAccountSuites {
-                    if let suite = UserDefaults(suiteName: suiteName) {
-                        suite.removeObject(forKey: "km_secret_\(account)")
-                        suite.set(sealed, forKey: sealedKey)
-                    }
+        guard let sealed = encryptSecret(value) else {
+            return false
+        }
+        memoryCache["sec:\(account)"] = value
+        UserDefaults.standard.set(sealed, forKey: sealedKey)
+        if Self.isSharedDotminiAccount(account) {
+            for suiteName in Self.sharedAccountSuites {
+                if let suite = UserDefaults(suiteName: suiteName) {
+                    suite.removeObject(forKey: "km_secret_\(account)")
+                    suite.set(sealed, forKey: sealedKey)
                 }
             }
         }
@@ -237,7 +238,11 @@ class KeychainManager: ObservableObject {
                 }
             }
         }
-        memoryCache[cacheKey] = Self.missingSentinel
+        // Never permanently cache negative misses for shared cross-app Dotmini accounts,
+        // because MicroCode AI / sibling sessions may write a fresh credential at any time.
+        if !Self.isSharedDotminiAccount(account) {
+            memoryCache[cacheKey] = Self.missingSentinel
+        }
         return nil
     }
 

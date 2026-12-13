@@ -59,7 +59,7 @@ namespace MicroCode.Views
                 : "GeminiCLI/0.34.0 (win32; x64)";
         }
 
-        public static void Invalidate() { lock (Gate) { _cachedAccess = null; _cachedExpiry = null; _cachedSource = ""; } }
+        public static void Invalidate() { lock (Gate) { _cachedAccess = null; _cachedExpiry = null; _cachedSource = ""; _gcliProject = null; } }
 
         // ── credentials on disk ────────────────────────────────────────────────
 

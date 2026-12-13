@@ -482,8 +482,8 @@ struct NotebookAIPanel: View {
                 CellPromptInputView(
                     text: $inputText,
                     placeholder: isAgentMode
-                        ? "สั่ง Agent ให้สร้าง แก้ไข หรือรัน Cell… (Enter เพื่อส่ง)"
-                        : "ถามคำถามหรือให้ AI เขียนโค้ด… (Enter เพื่อส่ง)",
+                        ? "สั่ง Agent สร้าง แก้ไข หรือรัน Cell…"
+                        : "ถามคำถามหรือให้ AI เขียนโค้ด…",
                     isDark: isDark,
                     minHeight: 30,
                     maxHeight: 132,

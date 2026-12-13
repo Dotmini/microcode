@@ -1171,6 +1171,7 @@ namespace MicroCode.Views
             if (AIConfig.Mode != "cloud")
                 kids.Add(V.Self(V.H(8, Sym.Icon("globe", 11, t.Accent), V.T("AI Agent is using " + AIConfig.BadgeTitle + ". Switch it to your Dotmini Cloud credits?", 11.5, FontWeights.Normal, t.Secondary), V.Sp(),
                     SmallBtn("Use Dotmini Cloud AI now", null, () => { AIConfig.Mode = "cloud"; _pending.Remove("ai_key_mode"); Defaults.Flush(); _app.Notify("agentBar"); _status = "สลับ AI Agent ไปใช้ Dotmini Cloud แล้ว (โมเดล " + AIConfig.ModelDisplayName + ")"; Rerender(); })), Cross.Stretch));
+            if (_status.StartsWith("Opened ") || _status.StartsWith("Could not start")) _status = "";
             if (_status.Length > 0) kids.Add(StatusText(_status, _status.StartsWith("สลับ") || _status.StartsWith("Signed in")));
             return Card(kids.ToArray());
         }
@@ -1184,22 +1185,14 @@ namespace MicroCode.Views
             var g = new TextBlock { Text = "G", FontSize = 12, FontWeight = FontWeights.Black, Foreground = new LinearGradientBrush(new GradientStopCollection { new GradientStop(Color.FromRgb(66, 133, 245), 0), new GradientStop(Color.FromRgb(52, 168, 83), 0.4), new GradientStop(Color.FromRgb(250, 188, 5), 0.7), new GradientStop(Color.FromRgb(235, 66, 54), 1) }, 45), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             var mark = new Border { Width = 19, Height = 19, CornerRadius = new CornerRadius(9.5), Background = Brushes.White, Child = g };
             var gRow = V.H(8, mark, V.T("Continue with Google", 12.5, FontWeights.SemiBold, t.Primary)); gRow.HorizontalAlignment = HorizontalAlignment.Center;
-            var google = V.Button(V.Size(V.Box(gRow, V.P(0), t.P(0.08), 7, t.P(0.16), 1), double.NaN, 34), () =>
+            var google = V.Button(V.Size(V.Box(gRow, V.P(0), t.P(0.08), 7, t.P(0.16), 1), double.NaN, 36), () =>
             {
                 bool ok = DotminiAuth.StartBrowserSignIn("google");
-                _status = ok ? "Opened Google sign-in in your browser. Finish there — MicroCode picks up the session automatically."
+                _status = ok ? "Opened Google sign-in in your browser. Finish there — MicroCode connects automatically."
                              : "Could not start the local sign-in bridge on 127.0.0.1:" + LocalBridge.Port + " (" + LocalBridge.Error + "). Sign in with email below instead.";
                 Rerender();
             });
-            var bRow = V.H(6, Sym.Icon("safari", 12.5, t.Primary), V.T("Sign in via Web Browser", 12, FontWeights.Medium, t.Primary));
-            var browser = V.Button(V.Size(V.Box(bRow, V.P(14, 0), t.P(0.04), 7, t.P(0.10), 1), double.NaN, 34), () =>
-            {
-                DotminiAuth.StartBrowserSignIn(null);
-                _status = "Opened default web browser. Completing sign-in will sync back to MicroCode automatically.";
-                Rerender();
-            });
-            browser.ToolTip = "Use your default browser if you are already signed in to microcode.dotmini.net";
-            kids.Add(V.Self(V.H(10, V.Flex(google), browser), Cross.Stretch));
+            kids.Add(V.Self(google, Cross.Stretch));
             kids.Add(V.Self(V.H(10, V.Flex(V.Line(t.P(0.08), true)), V.T(_creating ? "or create a Dotmini ID with email" : "or sign in with email", 10.5, FontWeights.Medium, t.Secondary), V.Flex(V.Line(t.P(0.08), true))), Cross.Stretch));
             if (_creating) kids.Add(V.Self(Field("Display Name (optional)", _displayName, false, v => _displayName = v, double.NaN), Cross.Stretch));
             Action submit = SubmitAuth;
@@ -1329,7 +1322,9 @@ namespace MicroCode.Views
                 StartCheckout("ai_topup_custom", amt, "฿" + (int)amt);
             }));
             kids.Add(V.Self(V.Box(topRow, V.P(12, 9), t.P(0.03), 8, t.P(0.06), 1), Cross.Stretch));
-            if (_checkout.Length > 0) kids.Add(StatusText(_checkout, _checkoutOk));
+            string watchMsg = DotminiAuth.PaymentWatchMessage;
+            if (!string.IsNullOrEmpty(watchMsg)) kids.Add(StatusText(watchMsg, watchMsg.Contains("สำเร็จ")));
+            else if (_checkout.Length > 0) kids.Add(StatusText(_checkout, _checkoutOk));
             return Card(kids.ToArray());
         }
 
@@ -1344,7 +1339,12 @@ namespace MicroCode.Views
             {
                 _checkingOut = false;
                 if (tk.IsFaulted) _checkout = tk.Exception.GetBaseException().Message;
-                else { _checkout = "เปิดหน้าชำระเงินแล้ว กรุณาสแกน QR PromptPay หรือชำระผ่านบัตร แล้วกด Verify Payment"; OpenUrl(tk.Result); }
+                else
+                {
+                    _checkout = "เปิดหน้าชำระเงินแล้ว กรุณาสแกน QR PromptPay หรือชำระผ่านบัตร — ระบบจะอัปเดตสิทธิ์ให้อัตโนมัติ";
+                    OpenUrl(tk.Result);
+                    DotminiAuth.BeginPaymentWatch();
+                }
                 Rerender();
             })));
         }

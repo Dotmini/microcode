@@ -2834,10 +2834,12 @@ struct MicroCodeModelPickerPopover: View {
                         }
                     }
 
+                    let hasDotminiCloudAuth = SupabaseAuthService.shared.session != nil
+                        || DotminiPlatformKeyService.shared.authorizationToken != nil
                     let hasDirectOrLocal = !configuredBYOKProviders.isEmpty
                         || !onlineLocalServers.isEmpty
                         || !enterprise.profiles.isEmpty
-                        || (SupabaseAuthService.shared.session != nil && !catalog.dotminiCloudModels.isEmpty)
+                        || (hasDotminiCloudAuth && !catalog.dotminiCloudModels.isEmpty)
 
                     if hasDirectOrLocal {
                         railSectionHeader("API & LOCAL")
@@ -2874,7 +2876,7 @@ struct MicroCodeModelPickerPopover: View {
                                 isActiveNow: currentKeyMode == "enterprise" && enterprise.activeProfileID == prof.id
                             )
                         }
-                        if SupabaseAuthService.shared.session != nil && !catalog.dotminiCloudModels.isEmpty {
+                        if hasDotminiCloudAuth && !catalog.dotminiCloudModels.isEmpty {
                             railRow(
                                 source: .cloud,
                                 brandKey: "microcode",
@@ -3498,7 +3500,9 @@ struct MicroCodeModelPickerPopover: View {
         let enterpriseMatches: [(id: String, profile: EnterpriseAPIProfile, modelID: String)] = enterprise.profiles.flatMap { prof in
             prof.availableModels.filter { matchesQuery($0, prof.name, prof.dialect.shortTitle, "enterprise") }.map { ("\(prof.id)|\($0)", prof, $0) }
         }
-        let cloudMatches: [AIModelDefinition] = (SupabaseAuthService.shared.session != nil)
+        let hasDotminiCloudAuth = SupabaseAuthService.shared.session != nil
+            || DotminiPlatformKeyService.shared.authorizationToken != nil
+        let cloudMatches: [AIModelDefinition] = hasDotminiCloudAuth
             ? catalog.dotminiCloudModels.filter { matchesQuery($0.name, $0.id, "cloud", "dotmini") }
             : []
 
@@ -3757,7 +3761,8 @@ struct MicroCodeModelPickerPopover: View {
         if currentKeyMode == "enterprise", !enterprise.activeProfileID.isEmpty {
             return .enterprise(enterprise.activeProfileID)
         }
-        if currentKeyMode == "cloud", SupabaseAuthService.shared.session != nil {
+        if currentKeyMode == "cloud",
+           (SupabaseAuthService.shared.session != nil || DotminiPlatformKeyService.shared.authorizationToken != nil) {
             return .cloud
         }
         return .quickPick

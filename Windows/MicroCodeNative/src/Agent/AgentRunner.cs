@@ -154,6 +154,8 @@ namespace MicroCode.Views
                     new Dictionary<string, object> { { "path", P("string", "File path relative to the workspace root.") } }, "path"),
                 Tool("web_fetch", "Fetch content from a URL.",
                     new Dictionary<string, object> { { "url", P("string", "URL to fetch (http or https).") } }, "url"),
+                Tool("web_search", "Search the live web for up-to-date information, news, documentation, company data, or statistics. Prefer this over writing curl/python web scrapers in shell.",
+                    new Dictionary<string, object> { { "query", P("string", "Search query (supports Thai, English, and operators like site:)") }, { "max_results", P("integer", "Maximum results to return (default 8, max 15)") } }, "query"),
                 Tool("repo_map", "Build a compact structural map of files and symbols across the workspace.",
                     new Dictionary<string, object> { { "max_chars", P("integer", "Maximum output length (default 6000).") } }),
                 Tool("codebase_search", "Search workspace files and symbols ranked by relevance to a concept, symbol or keyword query (use grep_search for an exact regex).",
@@ -246,6 +248,7 @@ namespace MicroCode.Views
                 case "mkdir": case "make_directory": return "create_directory";
                 case "move_file": case "mv": case "rename": return "rename_file";
                 case "webfetch": case "fetch_url": case "fetch": case "read_url_content": return "web_fetch";
+                case "websearch": case "search_web": case "google_search": case "internet_search": return "web_search";
                 case "find_definition": case "goto_definition": case "search_symbol": return "find_symbol";
                 case "list_cells": case "notebook_list_cells": case "cells_list": return "cell_list";
                 case "read_cell": case "notebook_read_cell": case "get_cell": return "cell_read";
@@ -1424,6 +1427,7 @@ namespace MicroCode.Views
                 case "find_symbol": return Arg(a, "symbol");
                 case "codebase_search": return Arg(a, "query");
                 case "web_fetch": return Arg(a, "url");
+                case "web_search": return Arg(a, "query");
                 case "rename_file": return Arg(a, "old_path") + " → " + Arg(a, "new_path");
                 case "apply_patch": { var files = PatchTargets(Arg(a, "patch")); return files.Count == 0 ? "patch" : string.Join(", ", files); }
                 case "mcp_orchestrator": return (Arg(a, "action") + " " + (Arg(a, "server_name").Length > 0 ? Arg(a, "server_name") : Arg(a, "query"))).Trim();
@@ -1458,6 +1462,7 @@ namespace MicroCode.Views
                 case "get_diagnostics": return "Checked diagnostics in " + FileName(s);
                 case "codebase_search": { string q = s.Target ?? ""; return "Searched codebase " + (q.Length > 44 ? q.Substring(0, 44) : q); }
                 case "web_fetch": { Uri u; return "Fetched " + (Uri.TryCreate(s.Target ?? "", UriKind.Absolute, out u) ? u.Host : (s.Target ?? "")); }
+                case "web_search": { string q = s.Target ?? ""; return "Searched web " + (q.Length > 44 ? q.Substring(0, 44) : q); }
                 case "create_directory": return "Created folder " + FileName(s);
                 case "rename_file": return "Renamed " + (s.Target ?? "");
                 case "shell": { string c = (s.Target ?? "").Trim(); int nl = c.IndexOf('\n'); if (nl >= 0) c = c.Substring(0, nl); return "Ran " + (c.Length > 64 ? c.Substring(0, 64) : c); }
@@ -1499,6 +1504,7 @@ namespace MicroCode.Views
                 case "replace_in_file": case "multi_replace_in_file": case "patch_file": return "Edit " + FileName(s);
                 case "apply_patch": return "Apply patch to " + (s.Target ?? "files");
                 case "web_fetch": return "Fetch " + (s.Target ?? "");
+                case "web_search": return "Search web " + (s.Target ?? "");
                 case "rename_file": return "Rename " + (s.Target ?? "");
                 case "create_directory": return "Create folder " + (s.Target ?? "");
                 case "shell": { string c = (s.Target ?? "").Trim(); int nl = c.IndexOf('\n'); if (nl >= 0) c = c.Substring(0, nl); return "Run " + (c.Length > 64 ? c.Substring(0, 64) + "…" : c); }
@@ -1830,6 +1836,7 @@ namespace MicroCode.Views
                     return output.Trim().Length == 0 ? "Working tree clean (no changes)." : output;
                 }
                 case "web_fetch": return WebFetch(Arg(a, "url"), ct);
+                case "web_search": { int lim = 8; int.TryParse(Arg(a, "max_results"), out lim); return WebSearch(Arg(a, "query"), lim <= 0 ? 8 : lim, ct); }
                 case "git_diff": case "git_log":
                 {
                     string root = Resolve(".");
@@ -2531,6 +2538,130 @@ namespace MicroCode.Views
                 catch (TaskCanceledException) { ct.ThrowIfCancellationRequested(); return "Error: the request timed out."; }
             }
             return "Error: too many redirects";
+        }
+
+        // ── web_search ─────────────────────────────────────────────────────────
+        static string WebSearch(string rawQuery, int maxResults, CancellationToken ct)
+        {
+            string query = (rawQuery ?? "").Trim();
+            if (query.Length == 0) return "Error: query is required";
+            int limit = Math.Max(1, Math.Min(15, maxResults));
+            var hits = SearchDuckDuckGo("https://html.duckduckgo.com/html/?q=" + Uri.EscapeDataString(query) + "&kl=wt-wt",
+                @"<a[^>]*class=""[^""]*result__a[^""]*""[^>]*href=""([^""]+)""[^>]*>([\s\S]*?)</a>",
+                @"<(?:a|div)[^>]*class=""[^""]*result__snippet[^""]*""[^>]*>([\s\S]*?)</(?:a|div)>", limit, ct);
+            if (hits.Count == 0)
+            {
+                hits = SearchDuckDuckGo("https://lite.duckduckgo.com/lite/?q=" + Uri.EscapeDataString(query),
+                    @"<a[^>]*class=['""]result-link['""][^>]*href=['""]([^'""]+)['""][^>]*>([\s\S]*?)</a>",
+                    @"<td[^>]*class=['""]result-snippet['""][^>]*>([\s\S]*?)</td>", limit, ct);
+            }
+            if (hits.Count == 0) hits = SearchWikipediaFallback(query, Math.Min(limit, 6), ct);
+            if (hits.Count == 0) return "No web search results found for: \"" + query + "\". Try simpler keywords or fetch a known URL with web_fetch.";
+            var sb = new StringBuilder();
+            sb.AppendLine("Web search results for \"" + query + "\" (" + hits.Count + " results):");
+            for (int i = 0; i < hits.Count && i < limit; i++)
+            {
+                sb.AppendLine();
+                sb.AppendLine((i + 1) + ". " + hits[i].Item1);
+                sb.AppendLine("   URL: " + hits[i].Item2);
+                if (!string.IsNullOrEmpty(hits[i].Item3)) sb.AppendLine("   Snippet: " + hits[i].Item3);
+            }
+            return sb.ToString();
+        }
+
+        static List<Tuple<string, string, string>> SearchDuckDuckGo(string endpoint, string titlePat, string snipPat, int limit, CancellationToken ct)
+        {
+            var results = new List<Tuple<string, string, string>>();
+            try
+            {
+                using (var req = new HttpRequestMessage(HttpMethod.Get, endpoint))
+                {
+                    req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+                    req.Headers.TryAddWithoutValidation("Accept-Language", "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7");
+                    using (var resp = FetchHttp.SendAsync(req, ct).GetAwaiter().GetResult())
+                    {
+                        if ((int)resp.StatusCode != 200) return results;
+                        string html = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                        var tm = Regex.Matches(html, titlePat, RegexOptions.IgnoreCase);
+                        var sm = Regex.Matches(html, snipPat, RegexOptions.IgnoreCase);
+                        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        for (int i = 0; i < tm.Count && results.Count < limit; i++)
+                        {
+                            string href = ResolveDdgLink(DecodeHtml(tm[i].Groups[1].Value));
+                            if (string.IsNullOrEmpty(href) || !href.StartsWith("http", StringComparison.OrdinalIgnoreCase) || !seen.Add(href)) continue;
+                            string title = StripHtml(tm[i].Groups[2].Value);
+                            if (string.IsNullOrEmpty(title)) continue;
+                            string snip = i < sm.Count ? StripHtml(sm[i].Groups[1].Value) : "";
+                            results.Add(Tuple.Create(title, href, snip));
+                        }
+                    }
+                }
+            }
+            catch { }
+            return results;
+        }
+
+        static List<Tuple<string, string, string>> SearchWikipediaFallback(string query, int limit, CancellationToken ct)
+        {
+            var results = new List<Tuple<string, string, string>>();
+            try
+            {
+                bool hasThai = false;
+                for (int i = 0; i < query.Length; i++) if (query[i] >= '\u0E00' && query[i] <= '\u0E7F') { hasThai = true; break; }
+                string lang = hasThai ? "th" : "en";
+                string ep = "https://" + lang + ".wikipedia.org/w/api.php?action=query&list=search&srsearch=" + Uri.EscapeDataString(query) + "&srlimit=" + limit + "&format=json";
+                using (var req = new HttpRequestMessage(HttpMethod.Get, ep))
+                {
+                    req.Headers.TryAddWithoutValidation("User-Agent", DotminiNet.UserAgent);
+                    using (var resp = FetchHttp.SendAsync(req, ct).GetAwaiter().GetResult())
+                    {
+                        if ((int)resp.StatusCode != 200) return results;
+                        var root = DJ.Obj(resp.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                        var qObj = DJ.Child(root, "query");
+                        var arr = DJ.Arr(qObj, "search");
+                        if (arr == null) return results;
+                        for (int i = 0; i < arr.Count && results.Count < limit; i++)
+                        {
+                            var item = arr[i] as Dictionary<string, object>;
+                            string title = DJ.Str(item, "title");
+                            if (string.IsNullOrEmpty(title)) continue;
+                            string pageUrl = "https://" + lang + ".wikipedia.org/wiki/" + Uri.EscapeDataString(title.Replace(' ', '_'));
+                            string snip = StripHtml(DJ.Str(item, "snippet") ?? "");
+                            results.Add(Tuple.Create(title, pageUrl, snip));
+                        }
+                    }
+                }
+            }
+            catch { }
+            return results;
+        }
+
+        static string ResolveDdgLink(string href)
+        {
+            string s = (href ?? "").Trim();
+            if (s.StartsWith("//")) s = "https:" + s;
+            int idx = s.IndexOf("uddg=", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                string sub = s.Substring(idx + 5);
+                int amp = sub.IndexOf('&');
+                if (amp >= 0) sub = sub.Substring(0, amp);
+                try { return Uri.UnescapeDataString(sub); } catch { }
+            }
+            return s;
+        }
+
+        static string StripHtml(string raw)
+        {
+            string s = Regex.Replace(raw ?? "", "<[^>]+>", " ");
+            return Regex.Replace(DecodeHtml(s), @"\s+", " ").Trim();
+        }
+
+        static string DecodeHtml(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("&amp;", "&").Replace("&quot;", "\"").Replace("&#39;", "'").Replace("&#x27;", "'")
+                .Replace("&apos;", "'").Replace("&lt;", "<").Replace("&gt;", ">").Replace("&nbsp;", " ");
         }
 
         // ── find_symbol ────────────────────────────────────────────────────────

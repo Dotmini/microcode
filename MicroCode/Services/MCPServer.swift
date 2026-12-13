@@ -1495,12 +1495,24 @@ class MCPServer: ObservableObject {
                 self?.handleIncomingConnection(connection)
             }
             
-            listener.stateUpdateHandler = { state in
+            listener.stateUpdateHandler = { [weak self] state in
                 switch state {
                 case .ready:
                     print("⚡ MicroCode Local Daemon Bridge running on http://127.0.0.1:\(port)")
                 case .failed(let err):
                     print("⚠️ MicroCode Local Bridge error: \(err)")
+                    Task { @MainActor in
+                        if self?.httpListener === listener {
+                            self?.httpListener?.cancel()
+                            self?.httpListener = nil
+                        }
+                    }
+                case .cancelled:
+                    Task { @MainActor in
+                        if self?.httpListener === listener {
+                            self?.httpListener = nil
+                        }
+                    }
                 default:
                     break
                 }
@@ -1573,7 +1585,7 @@ class MCPServer: ObservableObject {
                     fastData = ("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"error\": \"Origin not allowed\"}").data(using: .utf8) ?? Data()
                 } else {
                     let acao = hdrs["origin"].map { "Access-Control-Allow-Origin: \($0)\r\nVary: Origin\r\n" } ?? ""
-                    let cors = "HTTP/1.1 200 OK\r\n\(acao)Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Dotmini-Bridge\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    let cors = "HTTP/1.1 200 OK\r\n\(acao)Access-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Dotmini-Bridge\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     fastData = cors.data(using: .utf8) ?? Data()
                 }
                 connection.send(content: fastData, completion: .contentProcessed({ _ in
@@ -1754,33 +1766,34 @@ class MCPServer: ObservableObject {
                 let displayName = ((json["display_name"] as? String) ?? (json["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let expiresAt = (json["expires_at"] as? TimeInterval) ?? (json["expires_at"] as? NSNumber)?.doubleValue
 
-                let verified = await SupabaseAuthService.shared.ingestWebSession(
-                    accessToken: accessToken,
-                    refreshToken: refreshToken,
-                    expiresAtEpoch: expiresAt,
-                    displayName: displayName
-                )
+                let looksLikeJWT = accessToken.split(separator: ".").count >= 3
+                if looksLikeJWT {
+                    // Acknowledge immediately so the browser's 1400ms AbortController timeout never cancels
+                    // the handoff while SupabaseAuthService verifies & refreshes entitlement asynchronously.
+                    Task { @MainActor in
+                        _ = await SupabaseAuthService.shared.ingestWebSession(
+                            accessToken: accessToken,
+                            refreshToken: refreshToken,
+                            expiresAtEpoch: expiresAt,
+                            displayName: displayName
+                        )
+                    }
+                }
                 let auth = SupabaseAuthService.shared
-                let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.5.38"
+                let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.5.51"
                 let resp: [String: Any] = [
-                    "success": verified,
-                    "verified": verified,
-                    "authenticated": auth.session != nil,
-                    "synced_email": auth.session?.email ?? "",
+                    "success": looksLikeJWT,
+                    "accepted": looksLikeJWT,
+                    "authenticated": auth.session != nil || looksLikeJWT,
+                    "synced_email": auth.session?.email ?? (json["email"] as? String ?? ""),
                     "uid": auth.session?.userID ?? "",
                     "plan": auth.entitlement.plan,
                     "role": auth.entitlement.role,
-                    "tokens_remaining": auth.entitlement.tokensRemaining,
-                    "tokens_used": auth.entitlement.tokensUsed,
-                    "ai_credit_available_thb": auth.entitlement.totalAvailableTHB,
-                    "ai_credit_remaining_thb": auth.entitlement.creditRemainingTHB,
-                    "ai_topup_balance_thb": auth.entitlement.aiTopupBalanceTHB,
-                    "wallet_thb": Double(CloudGPUService.shared.walletBalance) / 100.0,
                     "app_version": appVersion
                 ]
-                let statusLine = verified ? "200 OK" : "401 Unauthorized"
+                let statusLine = looksLikeJWT ? "200 OK" : "401 Unauthorized"
                 let respBody = (try? JSONSerialization.data(withJSONObject: resp)) ?? Data()
-                let httpResp = "HTTP/1.1 \(statusLine)\r\n\(acao)Content-Type: application/json\r\nContent-Length: \(respBody.count)\r\nConnection: close\r\n\r\n"
+                let httpResp = "HTTP/1.1 \(statusLine)\r\n\(acao)Access-Control-Allow-Private-Network: true\r\nContent-Type: application/json\r\nContent-Length: \(respBody.count)\r\nConnection: close\r\n\r\n"
                 var data = httpResp.data(using: .utf8) ?? Data()
                 data.append(respBody)
                 return data

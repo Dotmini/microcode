@@ -338,6 +338,7 @@ namespace MicroCode.Views
             var s = await CodeAssist.ResolveSession(tok);
             string model = CodeAssist.ResolveModelId(DJ.Str(chat, "model"), s.Kind);
             var tried = new HashSet<string>();
+            bool authRetried = false;
             for (int attempt = 0; attempt < 12; attempt++)
             {
                 tried.Add(model);
@@ -354,6 +355,12 @@ namespace MicroCode.Views
                     if (code == 401 || code == 403)
                     {
                         CodeAssist.Invalidate();
+                        if (!authRetried)
+                        {
+                            authRetried = true;
+                            s = await CodeAssist.ResolveSession(tok);
+                            continue;
+                        }
                         throw new GatewayError(code, "Google Code Assist session unauthorized or tier ineligible (HTTP " + code + "). Re-run the `gemini` / `agy` login on this PC, or add a Direct Gemini API key.");
                     }
                     if (code == 429 || code == 503 || code == 404)

@@ -187,6 +187,15 @@ namespace MicroCode.Core
             }
         }
 
+        static string StableMutexHash(string input)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] h = sha.ComputeHash(Encoding.UTF8.GetBytes((input ?? "").ToLowerInvariant()));
+                return BitConverter.ToString(h, 0, 4).Replace("-", "");
+            }
+        }
+
         /// <summary>Cross-process lock for read-merge-write of a shared file.</summary>
         public static void WithFileLock(string name, Action body)
         {
@@ -194,7 +203,7 @@ namespace MicroCode.Core
             bool owned = false;
             try
             {
-                m = new System.Threading.Mutex(false, "Local\\MicroCode." + name + "." + (Dir.ToLowerInvariant().GetHashCode() & 0x7fffffff));
+                m = new System.Threading.Mutex(false, "Local\\MicroCode." + name + "." + StableMutexHash(Dir));
                 try { owned = m.WaitOne(3000); } catch (System.Threading.AbandonedMutexException) { owned = true; }
             }
             catch { }

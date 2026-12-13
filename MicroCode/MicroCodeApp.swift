@@ -344,18 +344,13 @@ struct MicroCodeApp: App {
 
         // Supabase OAuth uses the app URL scheme. Its browser callback carries
         // real access/refresh tokens; do not treat it as a human license key.
-        if url.scheme?.lowercased() == "microcode", url.host?.lowercased() == "auth" {
+        if (url.scheme?.lowercased() == "microcode" || url.scheme?.lowercased() == "codetuner"), url.host?.lowercased() == "auth" {
             Task { @MainActor in
+                // SupabaseAuthService.handleCallback -> ingestWebSession is idempotent/deduplicated
+                // and already syncs AuthService/AppState and posts MicroCodeAccountLoggedIn once.
                 guard await SupabaseAuthService.shared.handleCallback(url) else { return }
-                let session = SupabaseAuthService.shared.session
-                appState.syncGoogleOrDotminiAccount(
-                    email: session?.email ?? "",
-                    token: session?.accessToken ?? "",
-                    displayName: session?.email.components(separatedBy: "@").first ?? "User"
-                )
                 TelemetryService.shared.record(name: "account_signed_in")
                 TelemetryService.shared.flush()
-                NotificationCenter.default.post(name: NSNotification.Name("MicroCodeAccountLoggedIn"), object: nil)
             }
             return
         }

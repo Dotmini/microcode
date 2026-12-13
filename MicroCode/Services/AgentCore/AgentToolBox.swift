@@ -118,6 +118,7 @@ class AgentToolBox: ObservableObject {
         register(ShellCommandTool())
         register(GitStatusTool())
         register(WebFetchTool())
+        register(WebSearchTool())
         register(CreateDirectoryTool())
         register(RenameFileTool())
         register(FindSymbolTool())
@@ -5077,6 +5078,232 @@ struct WebFetchTool: AgentTool {
             return String(content.prefix(500_000)) + "\n... (truncated at 500K chars)"
         }
         return content
+    }
+}
+
+struct WebSearchTool: AgentTool {
+    let name = "web_search"
+    let description = "Search the live web for up-to-date information, news, documentation, company data, or statistics. Returns structured titles, URLs, and snippets. Always prefer this over writing curl/python web scraping scripts in shell."
+    let parameters = [
+        ToolParameter(name: "query", type: "string", description: "Search query (supports Thai, English, and operators like site:)", required: true),
+        ToolParameter(name: "max_results", type: "integer", description: "Maximum results to return (default: 8, max: 15)", required: false)
+    ]
+
+    private struct SearchHit {
+        let title: String
+        let url: String
+        let snippet: String
+    }
+
+    func execute(params: [String: Any]) async throws -> String {
+        let rawQuery = ((params["query"] as? String) ?? (params["q"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawQuery.isEmpty else {
+            throw ToolBoxError.invalidParams("query is required")
+        }
+        let requestedMax: Int = {
+            if let n = params["max_results"] as? Int { return n }
+            if let s = params["max_results"] as? String, let n = Int(s) { return n }
+            return 8
+        }()
+        let limit = min(max(requestedMax, 1), 15)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 20
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        var hits = await searchDuckDuckGoHTML(query: rawQuery, limit: limit, session: session)
+        if hits.isEmpty {
+            hits = await searchDuckDuckGoLite(query: rawQuery, limit: limit, session: session)
+        }
+        if hits.isEmpty {
+            hits = await searchWikipediaFallback(query: rawQuery, limit: min(limit, 6), session: session)
+        }
+
+        guard !hits.isEmpty else {
+            return "No web search results found for: \"\(rawQuery)\". Try broader or simpler keywords, or fetch a known URL directly with web_fetch."
+        }
+
+        var lines: [String] = ["Web search results for \"\(rawQuery)\" (\(hits.count) results):"]
+        for (idx, hit) in hits.prefix(limit).enumerated() {
+            lines.append("")
+            lines.append("\(idx + 1). \(hit.title)")
+            lines.append("   URL: \(hit.url)")
+            if !hit.snippet.isEmpty {
+                lines.append("   Snippet: \(hit.snippet)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func searchDuckDuckGoHTML(query: String, limit: Int, session: URLSession) async -> [SearchHit] {
+        var comps = URLComponents(string: "https://html.duckduckgo.com/html/")
+        comps?.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "kl", value: "wt-wt")
+        ]
+        guard let url = comps?.url else { return [] }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.setValue("th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let html = String(data: data, encoding: .utf8), !html.isEmpty else {
+            return []
+        }
+
+        let titleRegex = try? NSRegularExpression(
+            pattern: #"<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#,
+            options: [.caseInsensitive]
+        )
+        let snippetRegex = try? NSRegularExpression(
+            pattern: #"<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</(?:a|div)>"#,
+            options: [.caseInsensitive]
+        )
+        guard let titleRegex else { return [] }
+        let nsHtml = html as NSString
+        let fullRange = NSRange(location: 0, length: nsHtml.length)
+        let titleMatches = titleRegex.matches(in: html, range: fullRange)
+        let snippetMatches = snippetRegex?.matches(in: html, range: fullRange) ?? []
+
+        var results: [SearchHit] = []
+        var seenURLs = Set<String>()
+        for (i, match) in titleMatches.enumerated() {
+            if results.count >= limit { break }
+            guard match.numberOfRanges >= 3 else { continue }
+            let rawHref = Self.decodeHTMLEntities(nsHtml.substring(with: match.range(at: 1)))
+            let resolvedURL = Self.resolveDDGLink(rawHref)
+            guard !resolvedURL.isEmpty, resolvedURL.hasPrefix("http"), !seenURLs.contains(resolvedURL) else { continue }
+            let title = Self.stripHTML(nsHtml.substring(with: match.range(at: 2)))
+            guard !title.isEmpty else { continue }
+            let snippet: String = {
+                guard i < snippetMatches.count, snippetMatches[i].numberOfRanges >= 2 else { return "" }
+                return Self.stripHTML(nsHtml.substring(with: snippetMatches[i].range(at: 1)))
+            }()
+            seenURLs.insert(resolvedURL)
+            results.append(SearchHit(title: title, url: resolvedURL, snippet: snippet))
+        }
+        return results
+    }
+
+    private func searchDuckDuckGoLite(query: String, limit: Int, session: URLSession) async -> [SearchHit] {
+        var comps = URLComponents(string: "https://lite.duckduckgo.com/lite/")
+        comps?.queryItems = [URLQueryItem(name: "q", value: query)]
+        guard let url = comps?.url else { return [] }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+        req.setValue("th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let html = String(data: data, encoding: .utf8), !html.isEmpty else {
+            return []
+        }
+
+        let linkRegex = try? NSRegularExpression(
+            pattern: #"<a[^>]*class=['"]result-link['"][^>]*href=['"]([^'"]+)['"][^>]*>([\s\S]*?)</a>"#,
+            options: [.caseInsensitive]
+        )
+        let snipRegex = try? NSRegularExpression(
+            pattern: #"<td[^>]*class=['"]result-snippet['"][^>]*>([\s\S]*?)</td>"#,
+            options: [.caseInsensitive]
+        )
+        guard let linkRegex else { return [] }
+        let nsHtml = html as NSString
+        let fullRange = NSRange(location: 0, length: nsHtml.length)
+        let links = linkRegex.matches(in: html, range: fullRange)
+        let snips = snipRegex?.matches(in: html, range: fullRange) ?? []
+
+        var results: [SearchHit] = []
+        var seenURLs = Set<String>()
+        for (i, match) in links.enumerated() {
+            if results.count >= limit { break }
+            guard match.numberOfRanges >= 3 else { continue }
+            let rawHref = Self.decodeHTMLEntities(nsHtml.substring(with: match.range(at: 1)))
+            let resolvedURL = Self.resolveDDGLink(rawHref)
+            guard !resolvedURL.isEmpty, resolvedURL.hasPrefix("http"), !seenURLs.contains(resolvedURL) else { continue }
+            let title = Self.stripHTML(nsHtml.substring(with: match.range(at: 2)))
+            guard !title.isEmpty else { continue }
+            let snippet: String = {
+                guard i < snips.count, snips[i].numberOfRanges >= 2 else { return "" }
+                return Self.stripHTML(nsHtml.substring(with: snips[i].range(at: 1)))
+            }()
+            seenURLs.insert(resolvedURL)
+            results.append(SearchHit(title: title, url: resolvedURL, snippet: snippet))
+        }
+        return results
+    }
+
+    private func searchWikipediaFallback(query: String, limit: Int, session: URLSession) async -> [SearchHit] {
+        let hasThai = query.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F }
+        let lang = hasThai ? "th" : "en"
+        var comps = URLComponents(string: "https://\(lang).wikipedia.org/w/api.php")
+        comps?.queryItems = [
+            URLQueryItem(name: "action", value: "query"),
+            URLQueryItem(name: "list", value: "search"),
+            URLQueryItem(name: "srsearch", value: query),
+            URLQueryItem(name: "srlimit", value: String(limit)),
+            URLQueryItem(name: "format", value: "json")
+        ]
+        guard let url = comps?.url else { return [] }
+        var req = URLRequest(url: url)
+        req.setValue("MicroCode/2.5 (https://microcode.dotmini.net)", forHTTPHeaderField: "User-Agent")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let queryObj = json["query"] as? [String: Any],
+              let items = queryObj["search"] as? [[String: Any]] else {
+            return []
+        }
+
+        return items.compactMap { item in
+            guard let title = item["title"] as? String, !title.isEmpty else { return nil }
+            let slug = title.replacingOccurrences(of: " ", with: "_")
+                .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? title
+            let pageURL = "https://\(lang).wikipedia.org/wiki/\(slug)"
+            let snippet = Self.stripHTML(item["snippet"] as? String ?? "")
+            return SearchHit(title: title, url: pageURL, snippet: snippet)
+        }
+    }
+
+    private static func resolveDDGLink(_ href: String) -> String {
+        let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = trimmed.hasPrefix("//") ? "https:\(trimmed)" : trimmed
+        if let comps = URLComponents(string: normalized),
+           let uddg = comps.queryItems?.first(where: { $0.name == "uddg" })?.value,
+           !uddg.isEmpty {
+            return uddg
+        }
+        return normalized
+    }
+
+    private static func stripHTML(_ raw: String) -> String {
+        let withoutTags = raw.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        let decoded = decodeHTMLEntities(withoutTags)
+        return decoded
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func decodeHTMLEntities(_ s: String) -> String {
+        var out = s
+        let map: [(String, String)] = [
+            ("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&#x27;", "'"),
+            ("&apos;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " ")
+        ]
+        for (k, v) in map {
+            out = out.replacingOccurrences(of: k, with: v)
+        }
+        return out
     }
 }
 

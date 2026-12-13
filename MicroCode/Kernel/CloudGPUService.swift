@@ -85,11 +85,12 @@ final class CloudGPUService: ObservableObject {
     ]
 
     static let defaultCatalog: [GPUType] = [
-        GPUType(id: "rtx4090", label: "NVIDIA RTX 4090 24GB", vramGB: 24, pricePerMinute: 48, available: true),
-        GPUType(id: "rtxa6000", label: "NVIDIA RTX A6000 48GB", vramGB: 48, pricePerMinute: 63, available: true),
-        GPUType(id: "a100", label: "NVIDIA A100 SXM4 80GB", vramGB: 80, pricePerMinute: 152, available: true),
-        GPUType(id: "h100", label: "NVIDIA H100 SXM 80GB", vramGB: 80, pricePerMinute: 263, available: true),
-        GPUType(id: "b200", label: "NVIDIA B200 192GB", vramGB: 192, pricePerMinute: 480, available: true)
+        GPUType(id: "rtx_3090", label: "NVIDIA RTX 3090 24GB", vramGB: 24, pricePerMinute: 350, available: true),
+        GPUType(id: "rtx_4090", label: "NVIDIA RTX 4090 24GB", vramGB: 24, pricePerMinute: 350, available: true),
+        GPUType(id: "rtx_a6000", label: "NVIDIA RTX A6000 48GB", vramGB: 48, pricePerMinute: 800, available: true),
+        GPUType(id: "l40s", label: "NVIDIA L40S 48GB", vramGB: 48, pricePerMinute: 1100, available: true),
+        GPUType(id: "a100", label: "NVIDIA A100 80GB", vramGB: 80, pricePerMinute: 1200, available: true),
+        GPUType(id: "h100", label: "NVIDIA H100 80GB", vramGB: 80, pricePerMinute: 4500, available: true)
     ]
 
     struct Session: Codable, Equatable {
@@ -184,7 +185,7 @@ final class CloudGPUService: ObservableObject {
             return session.accessToken
         }
         guard let platformKey = DotminiPlatformKeyService.shared.authorizationToken,
-              platformKey.hasPrefix("mci-live-") else { return nil }
+              (platformKey.hasPrefix("mci-live-") || platformKey.hasPrefix("sk-dotmini-live-") || platformKey.hasPrefix("sk-dotmini-ent-")) else { return nil }
         return platformKey
     }
 
@@ -471,12 +472,13 @@ final class CloudGPUService: ObservableObject {
                         self.status = .running
                         self.lastError = ""
                     }
-                    if st == "stopped" {
-                        let message = st == "error"
+                    if st == "stopped" || st == "error" || st == "failed" {
+                        let isErr = (st == "error" || st == "failed")
+                        let message = isErr
                             ? ((j["error"] as? String) ?? "Cloud GPU session ended on the server.")
                             : "Cloud GPU session stopped."
-                        self.lastError = st == "error" ? message : ""
-                        self.status = st == "error" ? .failed(message) : .stopped
+                        self.lastError = isErr ? message : ""
+                        self.status = isErr ? .failed(message) : .stopped
                         self.clearManagedSession()
                         await self.loadWallet()
                         return

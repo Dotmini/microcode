@@ -408,8 +408,10 @@ struct CellAgentToolStep: Identifiable, Equatable {
         case "file_read", "multi_file_read": return "doc.text"
         case "file_write", "replace_in_file", "patch_file", "apply_patch": return "square.and.pencil"
         case "grep_search", "codebase_search", "file_search": return "magnifyingglass"
-        case "web_fetch": return "globe"
-        case "pns_nervous_system": return "point.3.connected.trianglepath.dotted"
+        case "web_fetch", "web_search": return "globe"
+        case "export_pdf", "export_docx", "extract_pdf": return "doc.richtext"
+        case "slop_check": return "checkmark.seal"
+        case "inspect_image": return "photo"
         case "embedded_list_hardware": return "cable.connector"
         case "embedded_compile": return "hammer.fill"
         case "embedded_flash": return "bolt.fill"
@@ -438,6 +440,11 @@ struct CellAgentToolStep: Identifiable, Equatable {
         case "replace_in_file", "patch_file", "apply_patch": return isRunning ? "Editing" : "Edited"
         case "codebase_search", "grep_search", "file_search": return isRunning ? "Searching" : "Searched"
         case "list_directory_tree": return isRunning ? "Listing" : "Listed"
+        case "web_search": return isRunning ? "Searching web" : "Searched web"
+        case "web_fetch": return isRunning ? "Fetching URL" : "Fetched URL"
+        case "export_pdf": return isRunning ? "Exporting PDF" : "Exported PDF"
+        case "export_docx": return isRunning ? "Exporting Word" : "Exported Word"
+        case "slop_check": return isRunning ? "Auditing quality" : "Audited quality"
         case "embedded_list_hardware": return isRunning ? "Probing hardware" : "Probed hardware"
         case "embedded_compile": return isRunning ? "Cross-compiling firmware" : "Cross-compiled firmware"
         case "embedded_flash": return isRunning ? "Flashing microcontroller" : "Flashed microcontroller"
@@ -1734,8 +1741,9 @@ final class CellAgentCoordinator {
                 "embedded_serial_capture", "embedded_serial_send", "embedded_decode_crash",
                 "file_read", "multi_file_read", "file_write", "replace_in_file", "patch_file",
                 "list_directory_tree", "file_search", "grep_search", "codebase_search",
-                "shell", "web_fetch", "git_status", "get_diagnostics",
-                "pns_nervous_system", "skill_engine", "mcp_orchestrator", "invoke_subagent",
+                "shell", "web_search", "web_fetch", "git_status", "get_diagnostics",
+                "export_pdf", "export_docx", "extract_pdf", "inspect_image", "slop_check",
+                "skill_engine", "mcp_orchestrator", "invoke_subagent",
                 "generate_image", "generate_video", "generate_music"
             ]
             let candidateSchemas = toolBox.toolSchemas().filter { schema in
@@ -2122,13 +2130,15 @@ final class CellAgentCoordinator {
               - `cell_update`: Modify an existing cell's `code`, `language`, or `tag` (`cell_number` 1-based, optional `auto_run`: true).
               - `cell_run`: Execute an existing cell in the live Notebook (`cell_number` 1-based) or run a standalone code snippet (`code` + `language`) and inspect real stdout/stderr/plots.
               - `cell_delete`: Delete a cell by `cell_number`.
-            - You ALSO have full access to **Workspace & OS Tools** (`file_read`, `file_write`, `replace_in_file`, `list_directory_tree`, `grep_search`, `codebase_search`, `shell`, `web_fetch`, `pns_nervous_system`, and connected `mcp__*` tools).
+            - You ALSO have full access to **Workspace, Web & Document Tools** (`file_read`, `file_write`, `replace_in_file`, `list_directory_tree`, `grep_search`, `codebase_search`, `shell`, `web_search`, `web_fetch`, `export_pdf`, `export_docx`, `extract_pdf`, `inspect_image`, `slop_check`, and connected `mcp__*` tools).
 
             ## Execution Rules
             1. When asked to build, analyze, plot, debug, or run cells, **use `cell_create` / `cell_update` / `cell_run` proactively** and verify the real execution output!
             2. If a cell execution fails with a traceback, inspect the error, fix the cell with `cell_update`, and re-run with `cell_run` until it succeeds.
-            3. Never overwrite unrelated user cells unless asked to edit that specific cell; prefer `cell_create` to add new pipeline steps cleanly.
-            4. Respond in Thai when the user writes in Thai, and in English when the user writes in English. Keep summaries concise and technical.
+            3. For web research, ALWAYS use `web_search` and `web_fetch` — NEVER write temporary `/tmp` Python/curl scraping scripts via `shell`.
+            4. For generating PDF or Word reports, ALWAYS use the native `export_pdf` / `export_docx` tools instead of installing external Python/LaTeX packages or probing unrelated tool venvs (like `openthai-ocr-venv`).
+            5. Never overwrite unrelated user cells unless asked to edit that specific cell; prefer `cell_create` to add new pipeline steps cleanly.
+            6. Respond in Thai when the user writes in Thai, and in English when the user writes in English. Keep summaries concise and technical.
 
             \(notebookContext)
             """
@@ -2342,7 +2352,7 @@ final class CellPromptNSTextView: NSTextView {
             height: max(18, bounds.height - inset.height * 2)
         )
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byWordWrapping
+        paragraph.lineBreakMode = .byTruncatingTail
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font ?? NSFont.systemFont(ofSize: 12.5),
             .foregroundColor: placeholderColor,
@@ -2350,7 +2360,7 @@ final class CellPromptNSTextView: NSTextView {
         ]
         (placeholderText as NSString).draw(
             with: rect,
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine],
             attributes: attrs
         )
     }
@@ -2478,6 +2488,14 @@ private struct CellPromptRepresentable: NSViewRepresentable {
             context.coordinator.isProgrammaticUpdate = true
             textView.string = text
             context.coordinator.isProgrammaticUpdate = false
+            if text.isEmpty {
+                textView.setSelectedRange(NSRange(location: 0, length: 0))
+                var resetFrame = textView.frame
+                resetFrame.size.height = minHeight
+                textView.frame = resetFrame
+                nsView.contentView.scroll(to: .zero)
+                nsView.reflectScrolledClipView(nsView.contentView)
+            }
             textView.needsDisplay = true
             context.coordinator.recalculateHeight(for: textView)
         }

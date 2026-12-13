@@ -327,7 +327,7 @@ public final class SubAgentHarness: ObservableObject {
         - Execute the required actions to complete the objective and verify your changes before finishing.
         """
         
-        let universalMetaTools: Set<String> = ["skill_engine", "slop_check", "mcp_orchestrator", "swarm_orchestrator", "pns_nervous_system", "send_message", "get_diagnostics", "git_status"]
+        let universalMetaTools: Set<String> = ["skill_engine", "slop_check", "mcp_orchestrator", "swarm_orchestrator", "web_search", "send_message", "get_diagnostics", "git_status"]
         let baseToolSchemas = toolbox.toolSchemas().filter { dict in
             let name = dict["name"] as? String ?? ""
             if universalMetaTools.contains(name) { return true }

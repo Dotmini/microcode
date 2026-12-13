@@ -5446,12 +5446,19 @@ namespace MicroCode.Views
             return list;
         }
 
-        static HttpRequestMessage AuthReq(HttpMethod m, string url, object body)
+        static async Task<HttpRequestMessage> AuthReqAsync(HttpMethod m, string url, object body)
         {
             var r = new HttpRequestMessage(m, url);
-            var sess = DotminiAuth.Session;
-            if (sess != null && !string.IsNullOrEmpty(sess.AccessToken))
-                r.Headers.TryAddWithoutValidation("Authorization", "Bearer " + sess.AccessToken);
+            string tok = null;
+            try { tok = await DotminiAuth.AccessToken(false); } catch { }
+            if (string.IsNullOrEmpty(tok))
+            {
+                string pk = DotminiPlatformKey.Key;
+                if (!string.IsNullOrEmpty(pk) && (pk.StartsWith("mci-live-") || pk.StartsWith("sk-dotmini-live-") || pk.StartsWith("sk-dotmini-ent-")))
+                    tok = pk;
+            }
+            if (!string.IsNullOrEmpty(tok))
+                r.Headers.TryAddWithoutValidation("Authorization", "Bearer " + tok);
             if (body != null) r.Content = DJ.Body(body);
             return r;
         }
@@ -5460,7 +5467,8 @@ namespace MicroCode.Views
         {
             try
             {
-                var resp = await DotminiNet.Http.SendAsync(AuthReq(HttpMethod.Get, BaseUrl + "/catalog", null));
+                var req = await AuthReqAsync(HttpMethod.Get, BaseUrl + "/catalog", null);
+                var resp = await DotminiNet.Http.SendAsync(req);
                 if (resp.IsSuccessStatusCode)
                 {
                     string json = await resp.Content.ReadAsStringAsync();
@@ -5476,7 +5484,8 @@ namespace MicroCode.Views
         {
             try
             {
-                var resp = await DotminiNet.Http.SendAsync(AuthReq(HttpMethod.Get, BaseUrl + "/wallet", null));
+                var req = await AuthReqAsync(HttpMethod.Get, BaseUrl + "/wallet", null);
+                var resp = await DotminiNet.Http.SendAsync(req);
                 if (resp.IsSuccessStatusCode)
                 {
                     var o = DJ.Obj(await resp.Content.ReadAsStringAsync());
@@ -5518,7 +5527,8 @@ namespace MicroCode.Views
             try
             {
                 var body = packageId != null ? new Dictionary<string, object> { { "packageId", packageId } } : new Dictionary<string, object> { { "amountBaht", amountBaht } };
-                var resp = await DotminiNet.Http.SendAsync(AuthReq(HttpMethod.Post, BaseUrl + "/wallet/topup", body));
+                var req = await AuthReqAsync(HttpMethod.Post, BaseUrl + "/wallet/topup", body);
+                var resp = await DotminiNet.Http.SendAsync(req);
                 string text = await resp.Content.ReadAsStringAsync();
                 var o = DJ.Obj(text);
                 string url = DJ.Str(o, "checkoutURL");
@@ -5534,7 +5544,8 @@ namespace MicroCode.Views
         {
             try
             {
-                var resp = await DotminiNet.Http.SendAsync(AuthReq(HttpMethod.Post, BaseUrl + "/sessions", new Dictionary<string, object> { { "gpuId", gpuId } }));
+                var req = await AuthReqAsync(HttpMethod.Post, BaseUrl + "/sessions", new Dictionary<string, object> { { "gpuId", gpuId } });
+                var resp = await DotminiNet.Http.SendAsync(req);
                 string body = await resp.Content.ReadAsStringAsync();
                 if (!resp.IsSuccessStatusCode)
                     return Tuple.Create((CloudGpuSession)null, DJ.ErrorText(body));
@@ -5558,7 +5569,8 @@ namespace MicroCode.Views
             if (string.IsNullOrEmpty(sessionId)) return false;
             try
             {
-                var resp = await DotminiNet.Http.SendAsync(AuthReq(HttpMethod.Delete, BaseUrl + "/sessions/" + Uri.EscapeDataString(sessionId), null));
+                var req = await AuthReqAsync(HttpMethod.Delete, BaseUrl + "/sessions/" + Uri.EscapeDataString(sessionId), null);
+                var resp = await DotminiNet.Http.SendAsync(req);
                 return resp.IsSuccessStatusCode;
             }
             catch { return false; }

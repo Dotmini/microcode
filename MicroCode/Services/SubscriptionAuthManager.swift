@@ -2282,6 +2282,10 @@ public class SubscriptionAuthManager: ObservableObject {
             guard let existing, existing.isValid else { return true }
             let src = existing.source.lowercased()
             let tok = existing.sessionToken
+            // Never overwrite an explicitly browser-signed-in Google OAuth account with a stale disk CLI file
+            if src.contains("browser") {
+                return false
+            }
             if src.contains("cli") || src.contains("google ai ultra oauth") || src.contains("jetski") || src.contains("vertex claude") {
                 return true
             }

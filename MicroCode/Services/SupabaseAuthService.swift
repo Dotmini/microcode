@@ -11,6 +11,7 @@ import Foundation
 import AppKit
 import Combine
 import CryptoKit
+import Network
 import AuthenticationServices
 
 private final class OAuthPresentationContext: NSObject, ASWebAuthenticationPresentationContextProviding {
@@ -224,6 +225,11 @@ final class SupabaseAuthService: ObservableObject {
     private var webAuthSession: ASWebAuthenticationSession?
     private var webAuthContext: OAuthPresentationContext?
     private var webAuthID: UUID?
+    private var oauthLoopbackListener: NWListener?
+    private var oauthLoopbackState: String?
+    private var oauthLoopbackTimeoutTask: Task<Void, Never>?
+    private var lastIngestedAccessToken: String = ""
+    private var lastIngestedAt: Date = .distantPast
     private var refreshTask: Task<String?, Never>?
     private var sessionGeneration = UUID()
 
@@ -369,6 +375,141 @@ final class SupabaseAuthService: ObservableObject {
         ])
     }
 
+    private func cancelOAuthLoopback() {
+        oauthLoopbackTimeoutTask?.cancel()
+        oauthLoopbackTimeoutTask = nil
+        oauthLoopbackListener?.cancel()
+        oauthLoopbackListener = nil
+        oauthLoopbackState = nil
+    }
+
+    /// Starts a single-use ephemeral localhost HTTP receiver (`127.0.0.1:<random-port>/oauth-callback`)
+    /// so Google OAuth returns directly to this MicroCode instance without ASWebAuthenticationSession
+    /// modal-sheet hangs, Safari CSP upgrades, Chrome PNA CORS blocks, or `microcode://` bundle collisions.
+    private func startEphemeralOAuthLoopback() async -> (port: UInt16, state: String)? {
+        cancelOAuthLoopback()
+        let state = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        do {
+            let params = NWParameters.tcp
+            params.requiredInterfaceType = .loopback
+            let listener = try NWListener(using: params, on: .any)
+            self.oauthLoopbackListener = listener
+            self.oauthLoopbackState = state
+
+            let assignedPort: UInt16? = await withCheckedContinuation { cont in
+                var resumed = false
+                listener.stateUpdateHandler = { [weak self] newState in
+                    switch newState {
+                    case .ready:
+                        if !resumed {
+                            resumed = true
+                            cont.resume(returning: listener.port?.rawValue)
+                        }
+                    case .failed, .cancelled:
+                        if !resumed {
+                            resumed = true
+                            cont.resume(returning: nil)
+                        }
+                        Task { @MainActor in
+                            if self?.oauthLoopbackListener === listener {
+                                self?.cancelOAuthLoopback()
+                            }
+                        }
+                    default:
+                        break
+                    }
+                }
+                listener.newConnectionHandler = { [weak self] conn in
+                    self?.handleOAuthLoopbackConnection(conn, expectedState: state)
+                }
+                listener.start(queue: DispatchQueue.global(qos: .userInitiated))
+            }
+
+            guard let port = assignedPort, port >= 1024 else {
+                cancelOAuthLoopback()
+                return nil
+            }
+            oauthLoopbackTimeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 5 * 60 * 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                self?.cancelOAuthLoopback()
+            }
+            return (port, state)
+        } catch {
+            cancelOAuthLoopback()
+            return nil
+        }
+    }
+
+    private nonisolated func handleOAuthLoopbackConnection(_ conn: NWConnection, expectedState: String) {
+        conn.start(queue: DispatchQueue.global(qos: .userInitiated))
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 32768) { [weak self] data, _, _, _ in
+            guard let self, let data, let raw = String(data: data, encoding: .utf8),
+                  let firstLine = raw.components(separatedBy: "\r\n").first else {
+                conn.cancel()
+                return
+            }
+            let parts = firstLine.components(separatedBy: " ")
+            guard parts.count >= 2, parts[0] == "GET" else {
+                conn.cancel()
+                return
+            }
+            let targetPath = parts[1]
+            let comps = URLComponents(string: "http://127.0.0.1\(targetPath)")
+            var queryMap: [String: String] = [:]
+            for item in comps?.queryItems ?? [] {
+                if let v = item.value { queryMap[item.name] = v }
+            }
+
+            let gotState = queryMap["state"] ?? ""
+            let token = (queryMap["token"] ?? queryMap["access_token"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let refresh = (queryMap["refresh_token"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (queryMap["name"] ?? queryMap["display_name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let email = (queryMap["email"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let expiresAt = queryMap["expires_at"].flatMap(TimeInterval.init)
+
+            let isValidCallback = comps?.path == "/oauth-callback" && !token.isEmpty && (expectedState.isEmpty || gotState == expectedState)
+            let safeEmail = email.replacingOccurrences(of: "<", with: "").replacingOccurrences(of: ">", with: "")
+            let html: String
+            let statusLine: String
+            if isValidCallback {
+                statusLine = "200 OK"
+                html = """
+                <!DOCTYPE html><html><head><meta charset="utf-8"><title>MicroCode Signed In</title>
+                <style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0c;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,Inter,sans-serif;}
+                .card{max-width:380px;padding:28px 26px;border-radius:14px;background:#141418;border:1px solid rgba(255,255,255,.1);text-align:center;}
+                h1{font-size:18px;margin:0 0 8px;}p{font-size:13px;color:#a1a1aa;margin:0;line-height:1.5;}</style>
+                </head><body><div class="card"><h1>Signed in to MicroCode</h1>
+                <p>\(safeEmail.isEmpty ? "Your Dotmini account is connected." : "Connected as <strong>\(safeEmail)</strong>.")<br/>You can close this browser tab and return to MicroCode.</p>
+                </div><script>setTimeout(function(){window.close();},1200);</script></body></html>
+                """
+            } else {
+                statusLine = "400 Bad Request"
+                html = "<!DOCTYPE html><html><body style=\"background:#0a0a0c;color:#f4f4f5;font-family:sans-serif;padding:40px;\">Invalid or expired sign-in callback. Please click Continue with Google in MicroCode again.</body></html>"
+            }
+            let bodyData = Data(html.utf8)
+            let header = "HTTP/1.1 \(statusLine)\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
+            var respData = Data(header.utf8)
+            respData.append(bodyData)
+            conn.send(content: respData, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+
+            if isValidCallback {
+                Task { @MainActor in
+                    self.cancelOAuthLoopback()
+                    NSApp.activate(ignoringOtherApps: true)
+                    _ = await self.ingestWebSession(
+                        accessToken: token,
+                        refreshToken: refresh,
+                        expiresAtEpoch: expiresAt,
+                        displayName: name
+                    )
+                }
+            }
+        }
+    }
+
     func startOAuth(provider: String) async throws {
         guard await bootstrapConfiguration() else { throw AuthError.unconfigured }
         MCPServer.shared.startLocalHttpBridge(port: 18888)
@@ -376,60 +517,32 @@ final class SupabaseAuthService: ObservableObject {
         webAuthSession?.cancel()
         webAuthSession = nil
         webAuthContext = nil
-        _ = try? makeOAuthURL(provider: provider)
+        pendingOAuth = nil
+        reauthReason = ""
 
         let cleanProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let portalURL = try URL(string: "https://microcode.dotmini.net/auth.html?source=macapp&provider=\(cleanProvider)")
-            ?? makeOAuthURL(provider: provider)
+        var comps = URLComponents(string: "https://microcode.dotmini.net/auth.html")!
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "source", value: "macapp"),
+            URLQueryItem(name: "provider", value: cleanProvider),
+            URLQueryItem(name: "reauth", value: "1")
+        ]
+        if let loopback = await startEphemeralOAuthLoopback() {
+            items.append(URLQueryItem(name: "loopback_port", value: String(loopback.port)))
+            items.append(URLQueryItem(name: "state", value: loopback.state))
+        }
+        comps.queryItems = items
 
-        guard let rawWindow = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first else {
-            NSWorkspace.shared.open(portalURL)
-            return
+        guard let portalURL = comps.url else {
+            throw AuthError.unconfigured
         }
-        let hostWindow = rawWindow.sheetParent ?? rawWindow
-        let attemptID = UUID()
-        webAuthID = attemptID
-        let context = OAuthPresentationContext(window: hostWindow)
-        let browserSession = ASWebAuthenticationSession(url: portalURL, callbackURLScheme: "microcode") { [weak self] callbackURL, error in
-            Task { @MainActor in
-                guard let self, self.webAuthID == attemptID else { return }
-                self.webAuthID = nil
-                self.webAuthSession = nil
-                self.webAuthContext = nil
-                if let callbackURL {
-                    _ = await self.handleCallback(callbackURL)
-                    NotificationCenter.default.post(name: Notification.Name("MicroCodeOAuthCallback"), object: callbackURL)
-                } else {
-                    self.pendingOAuth = nil
-                    if let authErr = error as? ASWebAuthenticationSessionError, authErr.code == .canceledLogin {
-                        return
-                    }
-                    if error != nil {
-                        NSWorkspace.shared.open(portalURL)
-                    }
-                }
-            }
-        }
-        browserSession.presentationContextProvider = context
-        browserSession.prefersEphemeralWebBrowserSession = false
-        webAuthContext = context
-        webAuthSession = browserSession
-        if !browserSession.start() {
-            webAuthID = nil
-            webAuthSession = nil
-            webAuthContext = nil
-            pendingOAuth = nil
-            NSWorkspace.shared.open(portalURL)
-        }
+        NSWorkspace.shared.open(portalURL)
     }
 
-    /// Opens the system default browser (Safari/Chrome) to sign in with Google or sync an existing Dotmini session
-    /// back to the Mac app via localhost `:18888/v1/auth/sync` and `microcode://auth`.
+    /// Opens the system default browser (Safari/Chrome) to sign in with Google using the unified loopback flow.
     func startBrowserSignIn(provider: String = "google") {
-        MCPServer.shared.startLocalHttpBridge(port: 18888)
-        let cleanProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let url = URL(string: "https://microcode.dotmini.net/auth.html?source=macapp&provider=\(cleanProvider)") {
-            NSWorkspace.shared.open(url)
+        Task { @MainActor in
+            try? await startOAuth(provider: provider)
         }
     }
 
@@ -462,14 +575,19 @@ final class SupabaseAuthService: ObservableObject {
                     refreshTask = nil
                     try persist(saved)
                     await refreshEntitlement()
+                    let fallbackName = saved.email.components(separatedBy: "@").first ?? "Developer"
+                    AuthService.shared.syncWithWebSession(email: saved.email, token: saved.accessToken, displayName: fallbackName)
+                    AppState.shared?.syncGoogleOrDotminiAccount(email: saved.email, token: saved.accessToken, displayName: fallbackName)
                     await CloudGPUService.shared.refresh()
+                    NotificationCenter.default.post(name: NSNotification.Name("MicroCodeAccountLoggedIn"), object: nil)
                     return true
                 } catch { return false }
             }
         }
 
         // Seamless WebApp -> Desktop IDE deep-link fallback (`microcode://auth?token=...&refresh_token=...` or `#access_token=...`)
-        guard url.scheme?.lowercased() == "microcode",
+        guard let scheme = url.scheme?.lowercased(),
+              (scheme == "microcode" || scheme == "codetuner"),
               url.host?.lowercased() == "auth" else { return false }
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         var params: [String: String] = [:]
@@ -508,7 +626,10 @@ final class SupabaseAuthService: ObservableObject {
         let cleanAccess = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleanAccess.split(separator: ".").count >= 3 else { return false }
 
-        // Skip redundant network round-trip if exact same valid token & loaded entitlement are already active
+        // Skip redundant work if the exact same token was just ingested (e.g., loopback + deep-link race)
+        if lastIngestedAccessToken == cleanAccess && Date().timeIntervalSince(lastIngestedAt) < 15 {
+            return true
+        }
         if let current = session,
            current.accessToken == cleanAccess,
            !current.userID.isEmpty,
@@ -553,6 +674,7 @@ final class SupabaseAuthService: ObservableObject {
 
         guard let verifiedUser,
               let verifiedUID = verifiedUser["id"] as? String, !verifiedUID.isEmpty else {
+            reauthReason = "ไม่สามารถยืนยันบัญชีกับเซิร์ฟเวอร์ Dotmini ได้ กรุณาลองเข้าสู่ระบบอีกครั้ง"
             return false
         }
 
@@ -602,6 +724,9 @@ final class SupabaseAuthService: ObservableObject {
             webAuthContext = nil
             pendingOAuth = nil
             try persist(newSession)
+            lastIngestedAccessToken = cleanAccess
+            lastIngestedAt = Date()
+            reauthReason = ""
             await refreshEntitlement()
             AuthService.shared.syncWithWebSession(
                 email: verifiedEmail,
@@ -832,6 +957,7 @@ final class SupabaseAuthService: ObservableObject {
         session = nil
         entitlement = .unknown
         reauthReason = reason
+        AuthService.shared.currentUser = nil
         if !savedEmail.isEmpty {
             defaults.set(savedEmail, forKey: "dotminiUserEmail")
         }
@@ -905,13 +1031,17 @@ final class SupabaseAuthService: ObservableObject {
 
         // 1. Primary canonical ledger: Dotmini Cloud subscription & Beam payment gateway (`/api/subscription/status`)
         if let jwt = refreshedJWT ?? session?.accessToken, !jwt.isEmpty {
-            let emailParam = (session?.email ?? "").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-            let uidParam = userID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-            let statusURLString = "https://microcode.dotmini.net/api/subscription/status?uid=\(uidParam)&email=\(emailParam)"
+            var statusComps = URLComponents(string: "https://microcode.dotmini.net/api/subscription/status")
+            statusComps?.queryItems = [
+                URLQueryItem(name: "uid", value: userID),
+                URLQueryItem(name: "email", value: session?.email ?? "")
+            ]
+            let statusURL = statusComps?.url
+            let statusURLString = statusURL?.absoluteString ?? "https://microcode.dotmini.net/api/subscription/status"
 
             var statusObj: [String: Any]?
-            if let statusURL = URL(string: statusURLString) {
-                var statusReq = URLRequest(url: statusURL, timeoutInterval: 5)
+            if let statusURL {
+                var statusReq = URLRequest(url: statusURL, timeoutInterval: 6)
                 statusReq.setValue("Bearer \(jwt)", forHTTPHeaderField: "Authorization")
                 statusReq.setValue("application/json", forHTTPHeaderField: "Accept")
                 if let (data, resp) = try? await network.data(for: statusReq),
@@ -1177,14 +1307,28 @@ final class SupabaseAuthService: ObservableObject {
         let bodyData = try JSONSerialization.data(withJSONObject: payload)
         let bodyStr = String(data: bodyData, encoding: .utf8) ?? "{}"
 
-        let responseData = await Task.detached(priority: .userInitiated) {
-            Self.curlIPv4JSON(arguments: [
-                "-X", "POST", "https://microcode.dotmini.net/api/payment/beam-checkout",
-                "-H", "Content-Type: application/json",
-                "-H", "Authorization: Bearer \(jwt)",
-                "-d", bodyStr
-            ])
-        }.value
+        var responseData: Data?
+        if let checkoutEndpoint = URL(string: "https://microcode.dotmini.net/api/payment/beam-checkout") {
+            var req = URLRequest(url: checkoutEndpoint, timeoutInterval: 15)
+            req.httpMethod = "POST"
+            req.httpBody = bodyData
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("Bearer \(jwt)", forHTTPHeaderField: "Authorization")
+            if let (data, _) = try? await network.data(for: req), !data.isEmpty {
+                responseData = data
+            }
+        }
+        if responseData == nil {
+            responseData = await Task.detached(priority: .userInitiated) {
+                Self.curlIPv4JSON(arguments: [
+                    "-X", "POST", "https://microcode.dotmini.net/api/payment/beam-checkout",
+                    "-H", "Content-Type: application/json",
+                    "-H", "Authorization: Bearer \(jwt)",
+                    "-d", bodyStr
+                ])
+            }.value
+        }
 
         guard let responseData,
               let json = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
@@ -1247,14 +1391,28 @@ final class SupabaseAuthService: ObservableObject {
               let bodyStr = String(data: bodyData, encoding: .utf8) else {
             return (false, "ไม่สามารถสร้างคำขอตรวจสอบการชำระเงินได้", nil)
         }
-        let responseData = await Task.detached(priority: .userInitiated) {
-            Self.curlIPv4JSON(arguments: [
-                "-X", "POST", "https://microcode.dotmini.net/api/payment/verify",
-                "-H", "Content-Type: application/json",
-                "-H", "Authorization: Bearer \(jwt)",
-                "-d", bodyStr
-            ])
-        }.value
+        var responseData: Data?
+        if let verifyEndpoint = URL(string: "https://microcode.dotmini.net/api/payment/verify") {
+            var req = URLRequest(url: verifyEndpoint, timeoutInterval: 12)
+            req.httpMethod = "POST"
+            req.httpBody = bodyData
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("Bearer \(jwt)", forHTTPHeaderField: "Authorization")
+            if let (data, _) = try? await network.data(for: req), !data.isEmpty {
+                responseData = data
+            }
+        }
+        if responseData == nil {
+            responseData = await Task.detached(priority: .userInitiated) {
+                Self.curlIPv4JSON(arguments: [
+                    "-X", "POST", "https://microcode.dotmini.net/api/payment/verify",
+                    "-H", "Content-Type: application/json",
+                    "-H", "Authorization: Bearer \(jwt)",
+                    "-d", bodyStr
+                ])
+            }.value
+        }
 
         guard let responseData,
               let json = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
@@ -1330,7 +1488,10 @@ final class SupabaseAuthService: ObservableObject {
 
     func signOut() {
         cancelPaymentWatch()
+        cancelOAuthLoopback()
         paymentWatchMessage = ""
+        lastIngestedAccessToken = ""
+        lastIngestedAt = .distantPast
         sessionGeneration = UUID()
         webAuthID = nil
         webAuthSession?.cancel()
@@ -1344,7 +1505,7 @@ final class SupabaseAuthService: ObservableObject {
         KeychainManager.shared.deleteIntegrationSecret(account: refreshTokenAccount)
         KeychainManager.shared.deleteIntegrationSecret(account: entitlementAccount)
         let defaults = defaults
-        ["cloudGPUAuthToken", "cloudGPURefreshToken", "microRentToken", "dotminiLicenseKey", "dotminiUserEmail"].forEach {
+        ["cloudGPUAuthToken", "cloudGPURefreshToken", "microRentToken", "dotminiLicenseKey", "dotminiUserEmail", "microcode.lastOrderRef", "microcode.lastPaymentLinkID"].forEach {
             defaults.removeObject(forKey: $0)
         }
         for suiteName in ["com.dotmini.microcode", "com.dotmini.microcode.ai"] {
@@ -1353,6 +1514,7 @@ final class SupabaseAuthService: ObservableObject {
         session = nil
         entitlement = .unknown
         reauthReason = ""
+        AuthService.shared.currentUser = nil
         TelemetryService.shared.clearAdminCache()
     }
 

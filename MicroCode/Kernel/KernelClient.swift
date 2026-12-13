@@ -369,7 +369,11 @@ final class LocalPersistentPythonKernel {
             if FileManager.default.isExecutableFile(atPath: pythonExecutable) {
                 return pythonExecutable
             }
-            for candidate in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
+            let preferred = PythonEnvManager.shared.preferredNotebookPythonExecutable
+            if FileManager.default.isExecutableFile(atPath: preferred) {
+                return preferred
+            }
+            for candidate in ["/opt/homebrew/bin/python3.13", "/opt/homebrew/bin/python3.12", "/opt/homebrew/bin/python3.11", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
                 if FileManager.default.isExecutableFile(atPath: candidate) {
                     return candidate
                 }
@@ -956,7 +960,7 @@ final class LocalPersistentPythonKernel {
                         tex_s = o._repr_latex_() if hasattr(o, "_repr_latex_") else getattr(o, "data", "")
                         if isinstance(tex_s, str) and tex_s.strip():
                             s = tex_s.strip()
-                            if not (s.startswith("$$") or s.startswith("\\[") or s.startswith("$")):
+                            if not (s.startswith("$$") or s.startswith(r"\\[") or s.startswith("$")):
                                 s = f"$$\\n{s}\\n$$"
                             p = _mc_next_artifact_path("md")
                             with open(p, "w", encoding="utf-8") as f:

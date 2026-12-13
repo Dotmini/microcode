@@ -67,7 +67,8 @@ struct MicroCodeLicenseSettingsView: View {
             isWorking = false
             status = ""
             Task {
-                _ = await auth.refreshAccessTokenIfNeeded(force: true)
+                // Never force-rotate the brand-new single-use refresh_token immediately after login;
+                // just refresh entitlement and admin cache cleanly.
                 await auth.refreshEntitlement()
                 if auth.isAdminProvider {
                     await telemetry.fetchAllInstallsAndHistory()
@@ -230,65 +231,40 @@ struct MicroCodeLicenseSettingsView: View {
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.28), lineWidth: 1))
             }
 
-            // Primary OAuth Row
-            HStack(spacing: 10) {
-                Button {
-                    isWorking = true
-                    status = "Opening Google sign-in…"
-                    Task { @MainActor in
-                        do {
-                            try await auth.startOAuth(provider: "google")
-                            isWorking = false
-                        } catch {
-                            status = error.localizedDescription
-                            isWorking = false
-                        }
+            // Single Unified Google Sign-In (uses ephemeral localhost loopback in default browser)
+            Button {
+                isWorking = true
+                status = "Opening Google sign-in in your browser…"
+                Task { @MainActor in
+                    do {
+                        try await auth.startOAuth(provider: "google")
+                        status = "Complete sign-in in your browser — MicroCode will connect automatically."
+                        isWorking = false
+                    } catch {
+                        status = error.localizedDescription
+                        isWorking = false
                     }
-                } label: {
-                    HStack(spacing: 8) {
-                        GoogleBrandMark(size: 15)
-                        Text("Continue with Google")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(.primary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 34)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.primary.opacity(0.08))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .stroke(Color.primary.opacity(0.16), lineWidth: 1)
-                    )
                 }
-                .buttonStyle(.plain)
-                .disabled(isWorking)
-
-                Button {
-                    status = "Opened default web browser. Completing sign-in will sync back to MicroCode automatically."
-                    auth.startBrowserSignIn(provider: "google")
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "safari")
-                            .font(.system(size: 12.5, weight: .medium))
-                        Text("Sign in via Web Browser")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(height: 34)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.primary.opacity(0.04))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .stroke(Color.primary.opacity(0.10), lineWidth: 1)
-                    )
+            } label: {
+                HStack(spacing: 8) {
+                    GoogleBrandMark(size: 15)
+                    Text("Continue with Google")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.primary)
                 }
-                .buttonStyle(.plain)
-                .help("Use your default browser (Safari/Chrome) if you are already signed in to microcode.dotmini.net")
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.primary.opacity(0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(Color.primary.opacity(0.16), lineWidth: 1)
+                )
             }
+            .buttonStyle(.plain)
+            .disabled(isWorking)
 
             HStack(spacing: 10) {
                 Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 1)

@@ -527,7 +527,7 @@ final class NotebookViewModel: ObservableObject {
     @Published var isEditingName: Bool = false
     @Published var workingDirectory: URL
     @Published private(set) var scientificProjectURL: URL?
-    @Published var selectedPythonPath: String = PythonEnvManager.shared.systemPythonExecutable  // Can be set from UI
+    @Published var selectedPythonPath: String = PythonEnvManager.shared.preferredNotebookPythonExecutable  // Can be set from UI
     /// The .mic file this notebook is bound to (Quick Save target). nil → not
     /// yet saved to a user-chosen file (autosave still protects the work).
     @Published var currentFileURL: URL?
@@ -4796,8 +4796,8 @@ struct NotebookCellView: View {
                         set: { cell.content = $0 }
                     ),
                     placeholder: cell.agentExecutionMode
-                        ? "สั่ง Agent ให้สร้าง แก้ไข หรือรัน Cell… (กด Enter เพื่อส่ง, Shift+Enter ขึ้นบรรทัดใหม่)"
-                        : "พิมพ์คำถามหรือให้ AI สร้างโค้ด… (กด Enter เพื่อส่ง)",
+                        ? "สั่ง Agent สร้าง แก้ไข หรือรัน Cell…"
+                        : "ถามคำถามหรือให้ AI สร้างโค้ด…",
                     isDark: isDark,
                     minHeight: 36,
                     maxHeight: 160,
