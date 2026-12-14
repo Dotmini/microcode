@@ -22,8 +22,9 @@
 
 <p align="center">
   <a href="https://microcode.dotmini.net"><strong>🌐 Official Website</strong></a> ·
-  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.51)</strong></a> ·
-  <a href="#whats-new-in-v2551"><strong>What's New in v2.5.51</strong></a> ·
+  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.52)</strong></a> ·
+  <a href="https://apps.microsoft.com/detail/9PD5NMPG5JX2"><strong>Microsoft Store</strong></a> ·
+  <a href="#whats-new-in-v2552"><strong>What's New in v2.5.52</strong></a> ·
   <a href="#performance-memory--resource-architecture"><strong>Performance &amp; Benchmarks</strong></a> ·
   <a href="#operational-modes--competitive-advantages"><strong>Operational Modes</strong></a> ·
   <a href="#built-in-mcp-server-tool-surface"><strong>MCP Tool Reference</strong></a> ·
@@ -51,6 +52,16 @@ We built a **fully native macOS IDE from scratch** using SwiftUI, AppKit, Object
 | **AI integration** | Direct Subscriptions + BYOK + Multi-Node Local Pool + ACP + 2-Way MCP | Plugin-dependent / proxy markups |
 | **Multi-Workspace Agent** | Concurrent isolated execution across multiple workspaces | Single-window / blocking |
 | **File indexing & diffs** | Tree-sitter + Rust + Prefix/Suffix-trimmed bounded Myers Diff | JS-based |
+
+---
+
+## What's New in v2.5.52
+
+### 🪟 Microsoft Store MSIX Edition (`9PD5NMPG5JX2`), Dotmini Subscription & Google OAuth Overhaul
+- **Microsoft Store MSIX Package (`Dotmini_MicroCode_Windows_x64.msix`)**: Full Windows 10/11 Desktop Bridge MSIX packaging (`dotmini.MicroCode` / Store ID `9PD5NMPG5JX2`), unified `resources.pri`, native `microcode://` & `codetuner://` protocol handlers, `.mic` notebook association, `microcode` CLI alias, and Microsoft Store Policy 10.2.7 compliance (`Updater.IsStorePackaged` defers updates to Microsoft Store when Store-packaged).
+- **Automated Store CI & Publishing**: Every GitHub Release attaches `Dotmini_MicroCode_Windows_x64.msix` alongside `_Setup.exe` and `.zip`, plus dedicated `.github/workflows/microsoft-store.yml` (`msstore` CLI).
+- **Dotmini Subscription & Google OAuth Login Overhaul (macOS & Windows)**: Isolated desktop OAuth loopback sessions (`persistSession: !isDesktopSource` + `loopback_port`), unified Keychain / DPAPI token sync, zero duplicate login cards in Settings, and live credit/quota refresh across macOS, Windows, and Backend.
+- **Interactive Notebook & Agent Reliability**: Hardened Cell Mode kernel/agent workflows and zero-error Swift & Windows C# builds verified across all CI suites.
 
 ---
 

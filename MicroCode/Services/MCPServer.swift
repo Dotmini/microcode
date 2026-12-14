@@ -1780,7 +1780,7 @@ class MCPServer: ObservableObject {
                     }
                 }
                 let auth = SupabaseAuthService.shared
-                let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.5.51"
+                let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.5.52"
                 let resp: [String: Any] = [
                     "success": looksLikeJWT,
                     "accepted": looksLikeJWT,
