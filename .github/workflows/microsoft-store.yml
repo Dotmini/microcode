@@ -83,6 +83,7 @@ jobs:
         env:
           MS_STORE_PACKAGE_NAME: ${{ vars.MS_STORE_PACKAGE_NAME }}
           MS_STORE_PUBLISHER: ${{ vars.MS_STORE_PUBLISHER }}
+          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ vars.MS_STORE_PUBLISHER_DISPLAY_NAME }}
         run: ./Windows/MicroCodeNative/installer/package-msix.ps1 -Version "${{ inputs.version }}" -BuildDir out-store -DistDir dist-store
 
       - name: Upload Store MSIX artifact

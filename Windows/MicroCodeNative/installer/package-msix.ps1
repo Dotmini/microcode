@@ -14,7 +14,7 @@ param(
     [string]$PackageName = '',
     [string]$Publisher = '',
     [string]$DisplayName = 'MicroCode',
-    [string]$PublisherDisplayName = 'Dotmini Company Limited',
+    [string]$PublisherDisplayName = '',
     [switch]$Sign
 )
 $ErrorActionPreference = 'Stop'
@@ -28,10 +28,13 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 $dist = (Resolve-Path $DistDir).Path
 
 if ([string]::IsNullOrWhiteSpace($PackageName)) {
-    $PackageName = if (-not [string]::IsNullOrWhiteSpace($env:MS_STORE_PACKAGE_NAME)) { $env:MS_STORE_PACKAGE_NAME.Trim() } else { 'DotminiCompanyLimited.MicroCode' }
+    $PackageName = if (-not [string]::IsNullOrWhiteSpace($env:MS_STORE_PACKAGE_NAME)) { $env:MS_STORE_PACKAGE_NAME.Trim() } else { 'dotmini.MicroCode' }
 }
 if ([string]::IsNullOrWhiteSpace($Publisher)) {
-    $Publisher = if (-not [string]::IsNullOrWhiteSpace($env:MS_STORE_PUBLISHER)) { $env:MS_STORE_PUBLISHER.Trim() } else { 'CN=Dotmini Company Limited' }
+    $Publisher = if (-not [string]::IsNullOrWhiteSpace($env:MS_STORE_PUBLISHER)) { $env:MS_STORE_PUBLISHER.Trim() } else { 'CN=1B6DA620-101F-4E25-9E38-1BD704FD5EEA' }
+}
+if ([string]::IsNullOrWhiteSpace($PublisherDisplayName)) {
+    $PublisherDisplayName = if (-not [string]::IsNullOrWhiteSpace($env:MS_STORE_PUBLISHER_DISPLAY_NAME)) { $env:MS_STORE_PUBLISHER_DISPLAY_NAME.Trim() } else { 'dotmini' }
 }
 
 # Microsoft Store MSIX requires strictly 4-part numeric version "Major.Minor.Build.0" with Major >= 1
