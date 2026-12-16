@@ -1216,7 +1216,15 @@ namespace MicroCode.Views
             }
             var msg = new Dictionary<string, object> { { "role", "assistant" }, { "content", turn.Text.Length > 0 || toolCalls.Count == 0 ? (object)turn.Text : null } };
             if (toolCalls.Count > 0) msg["tool_calls"] = toolCalls;
-            if (turn.Thinking.Length > 0 && ep.BaseUrl.Contains("deepseek")) msg["reasoning_content"] = turn.Thinking;
+            string epUrl = ep.BaseUrl ?? "";
+            string epModel = ep.Model ?? "";
+            bool preserveReasoning = ep.IsCloud
+                || epUrl.IndexOf("deepseek", StringComparison.OrdinalIgnoreCase) >= 0
+                || epModel.IndexOf("deepseek", StringComparison.OrdinalIgnoreCase) >= 0
+                || epModel.IndexOf("glm", StringComparison.OrdinalIgnoreCase) >= 0
+                || epModel.IndexOf("reasoner", StringComparison.OrdinalIgnoreCase) >= 0
+                || epModel.IndexOf("qwq", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (turn.Thinking.Length > 0 && preserveReasoning) msg["reasoning_content"] = turn.Thinking;
             turn.Assistant = msg;
             return turn;
         }

@@ -251,16 +251,32 @@ namespace MicroCode.Views
         }
     }
 
-    /// <summary>AgenticWorkspaceSidebar: new conversation, projects with their recent conversations.</summary>
+    /// <summary>AgenticWorkspaceSidebar: macOS-parity sidebar with MicroCode header, New Session, [Agent | Files] toggle,
+    /// collapsible WORKSPACES with per-project + chat buttons, and bottom toolbar (Settings, Ecosystem, History, Phone).</summary>
     public class AgentSidebar : Grid
     {
         readonly AppState _app;
+        readonly FileTreeView _filesTree;
+        readonly Border _bodyHost = new Border();
+        bool _filesTab;
+        bool _workspacesCollapsed;
+        bool _showFilter;
+        string _filterText = "";
+        readonly HashSet<string> _collapsedProjects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         public AgentSidebar(AppState app)
         {
             _app = app;
+            _filesTree = new FileTreeView(app);
+            _filesTree.OnFileOpened = p => { if (_app.Surface != Surface.Editor || _app.Mode != EditorMode.Code) _app.SwitchToMode(EditorMode.Code); };
             AgentStore.Changed += Render;
             ChatRuns.Changed += Render; // running indicators (runningChatIds)
-            app.Changed += w => { if (w == "workspace") Render(); };
+            PhoneCompanionService.Shared.Changed += () => Dispatcher.BeginInvoke(new Action(Render));
+            app.Changed += w =>
+            {
+                if (w == "workspace" || w == "theme" || (w == "tree" && _filesTab)) Render();
+                if (w == "files" && _filesTab && _app.CurrentFile != null) _filesTree.SelectPath(_app.CurrentFile.Path);
+            };
             Render();
         }
 
@@ -269,47 +285,268 @@ namespace MicroCode.Views
             var t = Theme.Current;
             Children.Clear();
             var root = V.VLead(0); root.Align = Cross.Stretch;
-            var top = V.H(2, new Border { Width = 70 }, V.Sp());
-            root.Children.Add(V.Size(V.Box(top, V.P(6, 0, 4, 0), null, 0), double.NaN, 36));
-            var newBtn = V.Button(V.Box(V.H(8, Sym.Icon("square.and.pencil", 12, t.Primary), V.T("New Conversation", 12.5, FontWeights.Medium, t.Primary), V.Sp(), V.T("Ctrl+N", 10.5, FontWeights.Normal, t.Secondary)), V.P(10, 7), Brushes.Transparent, 7), () => AgentStore.NewChat(_app.WorkspaceFolder));
-            newBtn.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.07) : Brushes.Transparent;
-            root.Children.Add(V.Box(newBtn, V.P(8, 2), null, 0));
-            root.Children.Add(V.Box(V.T("PROJECTS", 10, FontWeights.SemiBold, t.Secondary), V.P(16, 12, 16, 4), null, 0));
-            var groups = AgentStore.Sessions.GroupBy(s => s.ProjectPath ?? "").OrderByDescending(g => g.Max(s => s.Updated));
-            var list = V.VLead(1); list.Align = Cross.Stretch;
-            if (!AgentStore.Sessions.Any())
-                list.Children.Add(V.Box(V.T("No conversations yet", 11.5, FontWeights.Normal, t.Secondary), V.P(16, 6), null, 0));
-            foreach (var g in groups)
+
+            // 1. Top Brand Header (36px): "MicroCode" + Search toggle (matches macOS sidebar header)
+            string brand = DotminiNet.StandaloneAI ? "MicroCode AI" : "MicroCode";
+            var searchBtn = V.Button(
+                V.Size(V.Box(Sym.Icon("magnifyingglass", 12, _showFilter ? t.Primary : t.Secondary), V.P(0), _showFilter ? t.P(0.10) : Brushes.Transparent, 5), 24, 24),
+                () => { _showFilter = !_showFilter; if (!_showFilter) _filterText = ""; Render(); });
+            searchBtn.ToolTip = "Filter Conversations & Workspaces";
+            var top = V.H(6, V.T(brand, 13.5, FontWeights.Bold, t.Primary), V.Sp(), searchBtn);
+            root.Children.Add(V.Size(V.Box(top, V.P(14, 0, 10, 0), null, 0), double.NaN, 36));
+
+            // 2. New Session button (full-width bordered pill matching macOS)
+            var newCard = V.Box(
+                V.H(8, Sym.Icon("square.and.pencil", 12, t.Primary), V.T("New Session", 12, FontWeights.Medium, t.Primary), V.Sp(), V.T("Ctrl+N", 10, FontWeights.Normal, t.Secondary)),
+                V.P(10, 7), t.P(0.05), 8, t.P(0.09), 1);
+            var newBtn = V.Button(newCard, () => { _filesTab = false; AgentStore.NewChat(_app.WorkspaceFolder); });
+            newBtn.OnState = b =>
             {
-                string name = g.Key.Length > 0 ? Path.GetFileName(g.Key.TrimEnd('\\')) : "No Project";
-                list.Children.Add(V.Box(V.H(6, Sym.Icon("folder", 11, t.Secondary), V.T(name, 12, FontWeights.SemiBold, t.P(0.9))), V.P(14, 6, 10, 2), null, 0));
-                foreach (var s in g.OrderByDescending(x => x.Updated).Take(5))
+                var box = (Border)b.Child;
+                box.Background = b.IsHover ? t.P(0.10) : t.P(0.05);
+                box.BorderBrush = b.IsHover ? t.P(0.16) : t.P(0.09);
+            };
+            root.Children.Add(V.Box(newBtn, V.P(10, 4, 10, 6), null, 0));
+
+            // 3. [Agent | Files] segmented switcher (exact macOS sidebar toggle)
+            if (!DotminiNet.StandaloneAI)
+            {
+                var segGrid = new Grid();
+                segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var agentTab = SidebarSegTab("brain", "Agent", !_filesTab, () => { if (_filesTab) { _filesTab = false; Render(); } });
+                var filesTab = SidebarSegTab("folder", "Files", _filesTab, () => { if (!_filesTab) { _filesTab = true; Render(); } });
+                Grid.SetColumn(agentTab, 0); Grid.SetColumn(filesTab, 1);
+                segGrid.Children.Add(agentTab); segGrid.Children.Add(filesTab);
+                root.Children.Add(V.Box(V.Box(segGrid, V.P(2), t.P(0.04), 8, t.P(0.08), 1), V.P(10, 0, 10, 6), null, 0));
+            }
+
+            // Optional inline filter box when Search icon is toggled (updates only _bodyHost so TextBox keeps focus)
+            if (_showFilter)
+            {
+                var tb = new TextBox
                 {
-                    var session = s;
-                    bool active = s.Id == AgentStore.ActiveId;
-                    // projectChatRow: a spinner while that chat runs (several can run at once), otherwise the age
-                    UIElement trailing = ChatRuns.IsRunning(s.Id) ? (UIElement)new Spinner(11, t.Secondary) { ToolTip = "Running" } : V.T(Ago(s.Updated), 10.5, FontWeights.Normal, t.Secondary);
-                    var row = V.Button(V.Box(V.H(6, V.Flex(V.T(s.Name, 12, active ? FontWeights.Medium : FontWeights.Normal, active ? t.Primary : t.P(0.8))), trailing), V.P(28, 5, 10, 5), active ? t.P(0.10) : Brushes.Transparent, 6), () => { AgentStore.SwitchChat(session.Id, session.ProjectPath); });
-                    if (!active) row.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.05) : Brushes.Transparent;
-                    row.MenuItems = null;
-                    row.MouseRightButtonUp += (o, e) =>
+                    Text = _filterText,
+                    FontSize = 11.5,
+                    Foreground = t.Primary,
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    CaretBrush = t.Accent,
+                    Padding = new Thickness(0)
+                };
+                tb.TextChanged += delegate { _filterText = tb.Text ?? ""; RefreshBody(); };
+                tb.Loaded += delegate { tb.Focus(); tb.CaretIndex = tb.Text.Length; };
+                var filterBox = V.Box(V.H(6, Sym.Icon("magnifyingglass", 11, t.Secondary), V.Flex(tb)), V.P(8, 5), t.P(0.06), 6, t.P(0.12), 1);
+                root.Children.Add(V.Box(filterBox, V.P(10, 0, 10, 6), null, 0));
+            }
+
+            // 4. Center body: either Workspace Files tree OR WORKSPACES conversation list
+            if (_bodyHost.Parent is Panel) ((Panel)_bodyHost.Parent).Children.Remove(_bodyHost);
+            RefreshBody();
+            root.Children.Add(V.Flex(_bodyHost));
+
+            // 5. Bottom Toolbar (exact macOS 4-action footer: Settings | Ecosystem/MCP | History | Phone)
+            var settingsBtn = V.Button(V.Box(V.H(6, Sym.Icon("gearshape", 12, t.Secondary), V.T("Settings", 11.5, FontWeights.Normal, t.Secondary)), V.P(7, 5), Brushes.Transparent, 6), () => SettingsWindow.Show(_app));
+            settingsBtn.ToolTip = "Settings (Ctrl+,)";
+            settingsBtn.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.07) : Brushes.Transparent;
+
+            var ecoBtn = V.Button(V.Size(V.Box(Sym.Icon("slider.horizontal.3", 11.5, t.Secondary), V.P(0), Brushes.Transparent, 6), 26, 26), () => AgentEcosystemWindow.Show(_app, 0));
+            ecoBtn.ToolTip = "Agent & Ecosystem Settings (MCP, Rules, ACP)";
+            ecoBtn.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.07) : Brushes.Transparent;
+
+            var histBtn = V.Button(V.Size(V.Box(Sym.Icon("clock", 11.5, t.Secondary), V.P(0), Brushes.Transparent, 6), 26, 26), null);
+            histBtn.ToolTip = "Recent Sessions History";
+            histBtn.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.07) : Brushes.Transparent;
+            histBtn.MenuItems = () =>
+            {
+                var items = new List<MenuItemSpec>();
+                foreach (var s in AgentStore.Sessions.OrderByDescending(x => x.Updated).Take(15))
+                {
+                    var ses = s;
+                    string proj = string.IsNullOrEmpty(ses.ProjectPath) ? "" : " · " + Path.GetFileName(ses.ProjectPath.TrimEnd('\\'));
+                    items.Add(MenuItemSpec.Item((ses.Name ?? "Session") + proj, ses.Id == AgentStore.ActiveId ? "checkmark" : "clock", () => AgentStore.SwitchChat(ses.Id, ses.ProjectPath)));
+                }
+                if (items.Count == 0) items.Add(MenuItemSpec.Item("No previous sessions", null, () => { }));
+                return items;
+            };
+
+            bool phoneOn = PhoneCompanionService.Shared.IsEnabled;
+            var phoneContent = V.H(5,
+                Sym.Icon("qrcode", 11, phoneOn ? t.Primary : t.Secondary),
+                V.T("Phone", 11, FontWeights.Medium, phoneOn ? t.Primary : t.Secondary));
+            if (phoneOn) phoneContent.Children.Add(V.Dot(5, t.SysGreen));
+            var phoneBtn = V.Button(
+                V.Box(phoneContent, V.P(8, 4), phoneOn ? t.Op(t.SysGreen, 0.14) : t.P(0.05), 6, phoneOn ? t.Op(t.SysGreen, 0.30) : t.P(0.09), 0.9),
+                () => SettingsWindow.Show(_app, 11));
+            phoneBtn.ToolTip = phoneOn ? "Mobile Connect 2.0 (Active) — Click to view QR & paired devices" : "Connect with Phone (Mobile Connect 2.0)";
+            phoneBtn.OnState = b => ((Border)b.Child).Background = b.IsHover ? (phoneOn ? t.Op(t.SysGreen, 0.22) : t.P(0.10)) : (phoneOn ? t.Op(t.SysGreen, 0.14) : t.P(0.05));
+
+            var footer = new Border
+            {
+                BorderBrush = t.P(0.08),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(6, 6, 8, 8),
+                Child = V.H(4, settingsBtn, V.Sp(), ecoBtn, histBtn, phoneBtn)
+            };
+            root.Children.Add(footer);
+            Children.Add(root);
+        }
+
+        void RefreshBody()
+        {
+            var t = Theme.Current;
+            if (_filesTab && !DotminiNet.StandaloneAI)
+            {
+                _bodyHost.Child = BuildFilesTab(t);
+                return;
+            }
+            var wrap = V.VLead(0); wrap.Align = Cross.Stretch;
+            // WORKSPACES header with Open Folder button + Collapse toggle
+            var openWsBtn = V.Button(V.Size(V.Box(Sym.Icon("folder.badge.plus", 11.5, t.Secondary), V.P(0), Brushes.Transparent, 5), 22, 20), _app.OpenFolderDialog);
+            openWsBtn.ToolTip = "Open Workspace Folder… (Ctrl+O)";
+            openWsBtn.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.08) : Brushes.Transparent;
+            var collapseAllBtn = V.Button(V.Size(V.Box(Sym.Icon(_workspacesCollapsed ? "chevron.right" : "chevron.down", 9.5, t.Secondary), V.P(0), Brushes.Transparent, 5), 20, 20), () => { _workspacesCollapsed = !_workspacesCollapsed; RefreshBody(); });
+            collapseAllBtn.ToolTip = _workspacesCollapsed ? "Expand Workspaces" : "Collapse Workspaces";
+            wrap.Children.Add(V.Box(V.H(4, V.T("WORKSPACES", 10, FontWeights.SemiBold, t.Secondary), V.Sp(), openWsBtn, collapseAllBtn), V.P(14, 6, 10, 4), null, 0));
+
+            var list = V.VLead(1); list.Align = Cross.Stretch;
+            if (!_workspacesCollapsed)
+            {
+                string q = (_filterText ?? "").Trim();
+                var grouped = AgentStore.Sessions
+                    .GroupBy(s => s.ProjectPath ?? "", StringComparer.OrdinalIgnoreCase)
+                    .OrderByDescending(g => g.Max(s => s.Updated))
+                    .ToList();
+
+                // Ensure currently open workspace appears at the top even before its first saved chat
+                string curWs = _app.WorkspaceFolder ?? "";
+                var orderedGroups = new List<Tuple<string, List<ChatSession>>>();
+                if (curWs.Length > 0)
+                {
+                    var curMatch = grouped.FirstOrDefault(g => string.Equals(g.Key, curWs, StringComparison.OrdinalIgnoreCase));
+                    orderedGroups.Add(Tuple.Create(curWs, curMatch != null ? curMatch.OrderByDescending(x => x.Updated).ToList() : new List<ChatSession>()));
+                }
+                foreach (var g in grouped)
+                {
+                    if (curWs.Length > 0 && string.Equals(g.Key, curWs, StringComparison.OrdinalIgnoreCase)) continue;
+                    orderedGroups.Add(Tuple.Create(g.Key, g.OrderByDescending(x => x.Updated).ToList()));
+                }
+
+                if (orderedGroups.Count == 0)
+                    list.Children.Add(V.Box(V.T("No workspaces yet", 11.5, FontWeights.Normal, t.Secondary), V.P(16, 6), null, 0));
+
+                foreach (var grp in orderedGroups)
+                {
+                    string projPath = grp.Item1;
+                    string name = projPath.Length > 0 ? Path.GetFileName(projPath.TrimEnd('\\')) : "No Project";
+                    var sessions = grp.Item2;
+                    if (q.Length > 0)
                     {
-                        e.Handled = true;
-                        MacMenu.ShowAtMouse(new List<MenuItemSpec>
+                        bool projMatch = name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (!projMatch) sessions = sessions.Where(x => (x.Name ?? "").IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0).ToList();
+                        if (!projMatch && sessions.Count == 0) continue;
+                    }
+                    bool isCollapsed = _collapsedProjects.Contains(projPath);
+                    bool isCurrentWs = curWs.Length > 0 && string.Equals(projPath, curWs, StringComparison.OrdinalIgnoreCase);
+
+                    var chevron = Sym.Icon(isCollapsed ? "chevron.right" : "chevron.down", 8.5, t.Secondary);
+                    var folderIco = Sym.Icon(isCurrentWs ? "folder.fill" : "folder", 11, isCurrentWs ? t.Accent : t.Secondary);
+                    var addChatBtn = V.Button(V.Size(V.Box(Sym.Icon("plus", 10.5, t.Secondary), V.P(0), Brushes.Transparent, 5), 20, 20), () =>
+                    {
+                        if (projPath.Length > 0 && !string.Equals(_app.WorkspaceFolder ?? "", projPath, StringComparison.OrdinalIgnoreCase) && Directory.Exists(projPath))
+                            _app.OpenWorkspace(projPath);
+                        AgentStore.NewChat(projPath.Length > 0 ? projPath : _app.WorkspaceFolder);
+                    });
+                    addChatBtn.ToolTip = "New Session in " + name;
+                    addChatBtn.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.10) : Brushes.Transparent;
+
+                    var wsToggle = V.Button(
+                        V.Box(V.H(6, chevron, folderIco, V.Shrink(V.T(name, 12, FontWeights.SemiBold, isCurrentWs ? t.Primary : t.P(0.88)))), V.P(4, 3), Brushes.Transparent, 5),
+                        () => { if (_collapsedProjects.Contains(projPath)) _collapsedProjects.Remove(projPath); else _collapsedProjects.Add(projPath); RefreshBody(); });
+                    wsToggle.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.05) : Brushes.Transparent;
+
+                    list.Children.Add(V.Box(V.H(2, V.Flex(wsToggle), addChatBtn), V.P(8, 4, 8, 2), null, 0));
+
+                    if (!isCollapsed)
+                    {
+                        foreach (var s in sessions.Take(6))
                         {
-                            MenuItemSpec.Item("Rename…", "pencil", () => { var n = Prompt.Ask("Rename Conversation", "Name:", session.Name); if (!string.IsNullOrWhiteSpace(n)) { session.Name = n.Trim(); AgentStore.Save(); AgentStore.Notify(); } }),
-                            MenuItemSpec.Sep(),
-                            new MenuItemSpec { Title = "Delete Conversation", Icon = "trash", Destructive = true, Action = () => { ChatRuns.Remove(session.Id); AgentStore.Sessions.Remove(session); if (AgentStore.ActiveId == session.Id) AgentStore.ActiveId = AgentStore.Sessions.Select(x => x.Id).FirstOrDefault(); AgentStore.Save(); AgentStore.Notify(); } }
-                        });
-                    };
-                    list.Children.Add(V.Box(row, V.P(6, 0), null, 0));
+                            var session = s;
+                            bool active = s.Id == AgentStore.ActiveId;
+                            UIElement trailing = ChatRuns.IsRunning(s.Id)
+                                ? (UIElement)new Spinner(11, t.Accent) { ToolTip = "Running" }
+                                : V.T(Ago(s.Updated), 10.5, FontWeights.Normal, t.Secondary);
+                            var accentBar = new Border
+                            {
+                                Width = 2,
+                                Height = 14,
+                                CornerRadius = new CornerRadius(1),
+                                Background = active ? t.Accent : Brushes.Transparent,
+                                Margin = new Thickness(0, 0, 6, 0),
+                                VerticalAlignment = VerticalAlignment.Center
+                            };
+                            var row = V.Button(
+                                V.Box(V.H(2, accentBar, V.Flex(V.T(s.Name, 11.8, active ? FontWeights.Medium : FontWeights.Normal, active ? t.Primary : t.P(0.78))), trailing), V.P(14, 5, 10, 5), active ? t.P(0.10) : Brushes.Transparent, 6),
+                                () => { AgentStore.SwitchChat(session.Id, session.ProjectPath); });
+                            if (!active) row.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.05) : Brushes.Transparent;
+                            row.MenuItems = null;
+                            row.MouseRightButtonUp += (o, e) =>
+                            {
+                                e.Handled = true;
+                                MacMenu.ShowAtMouse(new List<MenuItemSpec>
+                                {
+                                    MenuItemSpec.Item("Rename…", "pencil", () => { var n = Prompt.Ask("Rename Session", "Name:", session.Name); if (!string.IsNullOrWhiteSpace(n)) { session.Name = n.Trim(); AgentStore.Save(); AgentStore.Notify(); } }),
+                                    MenuItemSpec.Sep(),
+                                    new MenuItemSpec { Title = "Delete Session", Icon = "trash", Destructive = true, Action = () => { ChatRuns.Remove(session.Id); AgentStore.Sessions.Remove(session); if (AgentStore.ActiveId == session.Id) AgentStore.ActiveId = AgentStore.Sessions.Select(x => x.Id).FirstOrDefault(); AgentStore.Save(); AgentStore.Notify(); } }
+                                });
+                            };
+                            list.Children.Add(V.Box(row, V.P(6, 0), null, 0));
+                        }
+                    }
                 }
             }
-            root.Children.Add(V.Flex(new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }));
-            var settings = V.Button(V.Box(V.H(8, Sym.Icon("gearshape", 12, t.Secondary), V.T("Settings", 12, FontWeights.Normal, t.Secondary), V.Sp()), V.P(10, 7), Brushes.Transparent, 7), () => SettingsWindow.Show(_app));
-            settings.OnState = b => ((Border)b.Child).Background = b.IsHover ? t.P(0.06) : Brushes.Transparent;
-            root.Children.Add(V.Box(settings, V.P(8, 4, 8, 10), null, 0));
-            Children.Add(root);
+            wrap.Children.Add(V.Flex(new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }));
+            _bodyHost.Child = wrap;
+        }
+
+        Btn SidebarSegTab(string icon, string label, bool active, Action onClick)
+        {
+            var t = Theme.Current;
+            var box = V.Box(
+                V.H(5, Sym.Icon(icon, 11, active ? t.Primary : t.Secondary), V.T(label, 11.5, active ? FontWeights.SemiBold : FontWeights.Normal, active ? t.Primary : t.Secondary)),
+                V.P(8, 5), active ? t.P(0.11) : Brushes.Transparent, 6, active ? t.P(0.14) : Brushes.Transparent, 0.8);
+            ((Stack)box.Child).HorizontalAlignment = HorizontalAlignment.Center;
+            var b = V.Button(box, onClick);
+            if (!active) b.OnState = x => ((Border)x.Child).Background = x.IsHover ? t.P(0.06) : Brushes.Transparent;
+            return b;
+        }
+
+        UIElement BuildFilesTab(Theme t)
+        {
+            if (string.IsNullOrEmpty(_app.WorkspaceFolder))
+            {
+                var openBtn = V.Button(V.Box(V.H(6, Sym.Icon("folder.badge.plus", 11.5, t.Accent), V.T("Open Folder…", 11.5, FontWeights.Medium, t.Accent)), V.P(12, 6), t.A(0.12), 7), _app.OpenFolderDialog);
+                return V.Box(V.Vs(8, Sym.Icon("folder", 26, t.Secondary), V.T("No workspace open", 12, FontWeights.SemiBold, t.Primary), openBtn), V.P(14, 28), null, 0);
+            }
+            var wrap = new Grid();
+            wrap.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            wrap.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            string wsName = Path.GetFileName(_app.WorkspaceFolder.TrimEnd('\\'));
+            var refreshBtn = V.Button(V.Size(V.Box(Sym.Icon("arrow.clockwise", 10.5, t.Secondary), V.P(0), Brushes.Transparent, 5), 22, 20), _app.RefreshFileTree);
+            refreshBtn.ToolTip = "Refresh Files";
+            var openBtn2 = V.Button(V.Size(V.Box(Sym.Icon("folder.badge.plus", 11, t.Secondary), V.P(0), Brushes.Transparent, 5), 22, 20), _app.OpenFolderDialog);
+            openBtn2.ToolTip = "Open Another Folder…";
+            var header = V.Box(V.H(5, Sym.Icon("folder.fill", 11, t.Accent), V.Shrink(V.T(wsName, 11.5, FontWeights.SemiBold, t.Primary)), V.Sp(), refreshBtn, openBtn2), V.P(12, 4, 8, 4), null, 0);
+            Grid.SetRow(header, 0);
+            wrap.Children.Add(header);
+
+            _filesTree.SetSource(_app.FileTree, false);
+            if (_filesTree.Scroller.Parent is Decorator) ((Decorator)_filesTree.Scroller.Parent).Child = null;
+            else if (_filesTree.Scroller.Parent is Panel) ((Panel)_filesTree.Scroller.Parent).Children.Remove(_filesTree.Scroller);
+            Grid.SetRow(_filesTree.Scroller, 1);
+            wrap.Children.Add(_filesTree.Scroller);
+            return wrap;
         }
 
         static string Ago(DateTime d)

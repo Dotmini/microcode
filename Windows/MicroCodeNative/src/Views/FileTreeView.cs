@@ -22,6 +22,7 @@ namespace MicroCode.Views
         readonly List<Row> _rows = new List<Row>();
         readonly HashSet<string> _expanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public ScrollViewer Scroller;
+        public Action<string> OnFileOpened;
         string _selected;
         List<FileNode> _source;
         bool _filtered;
@@ -176,6 +177,7 @@ namespace MicroCode.Views
             else
             {
                 _app.LoadFile(r.Node.Path);
+                if (OnFileOpened != null) OnFileOpened(r.Node.Path);
             }
             InvalidateVisual();
             e.Handled = true;

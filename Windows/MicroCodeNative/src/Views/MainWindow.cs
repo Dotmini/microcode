@@ -783,14 +783,19 @@ namespace MicroCode.Views
             // the MicroCode AI edition is Agent-only: no surface / mode switcher (README §0.4)
             if (!DotminiNet.StandaloneAI) row.Children.Add(V.Box(seg, V.P(2), t.P(0.04), 6));
 
-            // trailing: [📱] mobile connect, [...] layout menu, [◨] inspector, [⚙] settings
+            // trailing: match macOS top bar — when Agent sidebar is visible (Settings & Phone live in sidebar footer),
+            // keep top-right clean ([...] Layout Menu + [◨] Inspector) so controls never crowd Windows 11 caption buttons.
+            bool sidebarHasFooter = agentSurface && _app.SidebarVisible;
             var trailing = V.H(compact ? 4 : 6);
-            bool phoneOn = PhoneCompanionService.Shared.IsEnabled;
-            var phoneContent = V.H(3, Sym.Icon("iphone.radiowaves.left.and.right", 11.5, phoneOn ? t.SysGreen : t.Secondary));
-            if (phoneOn) phoneContent.Children.Add(V.Dot(5, t.SysGreen));
-            var phoneBtn = V.Button(V.Size(V.Box(phoneContent, V.P(4, 0), phoneOn ? t.Op(t.SysGreen, 0.12) : Brushes.Transparent, 5, phoneOn ? t.Op(t.SysGreen, 0.28) : Brushes.Transparent, 0.8), phoneOn ? 34 : 26, 26), () => SettingsWindow.Show(_app, 11));
-            phoneBtn.ToolTip = phoneOn ? "Mobile Connect 2.0 (Active) — Click to view QR & devices" : "Connect with Phone (Mobile Connect 2.0)";
-            trailing.Children.Add(phoneBtn);
+            if (!sidebarHasFooter)
+            {
+                bool phoneOn = PhoneCompanionService.Shared.IsEnabled;
+                var phoneContent = V.H(3, Sym.Icon("iphone.radiowaves.left.and.right", 11.5, phoneOn ? t.SysGreen : t.Secondary));
+                if (phoneOn) phoneContent.Children.Add(V.Dot(5, t.SysGreen));
+                var phoneBtn = V.Button(V.Size(V.Box(phoneContent, V.P(4, 0), phoneOn ? t.Op(t.SysGreen, 0.12) : Brushes.Transparent, 5, phoneOn ? t.Op(t.SysGreen, 0.28) : Brushes.Transparent, 0.8), phoneOn ? 34 : 26, 26), () => SettingsWindow.Show(_app, 11));
+                phoneBtn.ToolTip = phoneOn ? "Mobile Connect 2.0 (Active) — Click to view QR & devices" : "Connect with Phone (Mobile Connect 2.0)";
+                trailing.Children.Add(phoneBtn);
+            }
             var dots = V.Button(V.Size(new Grid { Children = { Sym.Icon("ellipsis", 12, t.Secondary, FontWeights.Medium) } }, 26, 26), null);
             dots.ToolTip = "Tools & Layout";
             dots.MenuAlignRight = true;
@@ -800,12 +805,15 @@ namespace MicroCode.Views
             var insp = V.Button(V.Size(V.Box(Sym.Icon("sidebar.right", 12, rightOpen ? t.Primary : t.Secondary), V.P(0), rightOpen ? t.P(0.11) : Brushes.Transparent, 5, rightOpen ? t.P(0.16) : Brushes.Transparent, 0.8), 28, 26), _app.ToggleAgenticContext);
             insp.ToolTip = "Toggle Preview & Context Inspector (Ctrl+I)";
             trailing.Children.Add(insp);
-            var gear = V.Button(V.Size(new Grid { Children = { Sym.Icon("gearshape", 12, t.Secondary) } }, 28, 26), () => SettingsWindow.Show(_app));
-            gear.ToolTip = "Settings (Ctrl+,)";
-            trailing.Children.Add(gear);
+            if (!sidebarHasFooter)
+            {
+                var gear = V.Button(V.Size(new Grid { Children = { Sym.Icon("gearshape", 12, t.Secondary) } }, 28, 26), () => SettingsWindow.Show(_app));
+                gear.ToolTip = "Settings (Ctrl+,)";
+                trailing.Children.Add(gear);
+            }
             row.Children.Add(trailing);
-            // Leave 144px on the right for the native Windows 11 caption buttons (— □ ✕)
-            outer.Children.Add(V.Flex(V.Box(row, V.P(0, 0, 144, 0), null, 0)));
+            // Leave 148px on the right for the native Windows 11 caption buttons (— □ ✕)
+            outer.Children.Add(V.Flex(V.Box(row, V.P(0, 0, 148, 0), null, 0)));
             Child = outer;
         }
 
