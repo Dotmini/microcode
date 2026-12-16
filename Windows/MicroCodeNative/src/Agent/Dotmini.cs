@@ -1334,6 +1334,8 @@ namespace MicroCode.Views
             req.Headers.TryAddWithoutValidation("X-MicroCode-Client", "windows");
             req.Headers.TryAddWithoutValidation("X-MicroCode-Feature", feature ?? "Agent");
             req.Headers.TryAddWithoutValidation("X-MicroCode-AI-Provider", "Dotmini Cloud");
+            req.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
+            req.Headers.TryAddWithoutValidation("X-No-Cache", "true");
             string license = AIConfig.KeyFor("license");
             if (!string.IsNullOrEmpty(license)) req.Headers.TryAddWithoutValidation("X-Dotmini-License", license);
             if (!string.IsNullOrEmpty(token)) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
