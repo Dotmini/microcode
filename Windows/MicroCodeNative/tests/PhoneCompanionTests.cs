@@ -66,13 +66,42 @@ static class PhoneCompanionTests
             // 1. TLS configuration (TLS 1.2 = 3072, TLS 1.3 = 12288)
             Check(((int)ServicePointManager.SecurityProtocol & 3072) == 3072, "TLS 1.2 enabled by DotminiNet.EnableTls");
 
-            // 2. ISO/IEC 18004 QR Encoder (finder patterns + square matrix)
+            // 2. ISO/IEC 18004 QR Encoder (finder patterns, format info MSB->LSB on both copies, dark module, V7+ alignment patterns)
             bool[,] qr = QrEncoder.Encode("http://192.168.1.42:8470/?pair=abc123xyz");
             int qn = qr != null ? qr.GetLength(0) : 0;
             Check(qr != null && qn >= 21 && qr.GetLength(1) == qn, "QrEncoder produces valid square matrix (n=" + qn + ")");
             bool finderOk = qr != null && qr[0, 0] && qr[0, 6] && qr[6, 0] && !qr[1, 1] && qr[3, 3]
                 && qr[0, qn - 1] && qr[0, qn - 7] && qr[qn - 1, 0] && qr[qn - 7, 0];
             Check(finderOk, "QrEncoder encodes valid 7x7 finder patterns at TL, TR, BL");
+
+            // Verify ISO/IEC 18004 Format Information (Copy 1 == Copy 2, valid ECC-M BCH codeword, dark module preserved)
+            Func<bool[,], bool> verifyFormat = mat =>
+            {
+                int sz = mat.GetLength(0);
+                if (!mat[sz - 8, 8]) return false; // mandatory dark module
+                int f1 = 0;
+                for (int i = 0; i < 6; i++) f1 = (f1 << 1) | (mat[8, i] ? 1 : 0);
+                f1 = (f1 << 1) | (mat[8, 7] ? 1 : 0);
+                f1 = (f1 << 1) | (mat[8, 8] ? 1 : 0);
+                f1 = (f1 << 1) | (mat[7, 8] ? 1 : 0);
+                for (int i = 5; i >= 0; i--) f1 = (f1 << 1) | (mat[i, 8] ? 1 : 0);
+
+                int f2 = 0;
+                for (int i = 0; i < 7; i++) f2 = (f2 << 1) | (mat[sz - 1 - i, 8] ? 1 : 0);
+                for (int i = 0; i < 8; i++) f2 = (f2 << 1) | (mat[8, sz - 8 + i] ? 1 : 0);
+
+                int[] validM = { 0x5412, 0x5125, 0x5E7C, 0x5B4B, 0x45F9, 0x40CE, 0x4F97, 0x4AA0 };
+                return f1 == f2 && Array.IndexOf(validM, f1) >= 0;
+            };
+            Check(qr != null && verifyFormat(qr), "QrEncoder writes ISO/IEC 18004 MSB->LSB format bits on both copies and preserves dark module");
+
+            // Verify V7+ (long CloudAI URL) places alignment patterns on timing row 6 / col 6 instead of skipping them
+            bool[,] qrV7 = QrEncoder.Encode("https://cloudai.dotmini.net/r/long-tunnel-subdomain-1234567890/?pair=0123456789abcdef0123456789abcdef0123456789abcdef");
+            int qn7 = qrV7 != null ? qrV7.GetLength(0) : 0;
+            bool v7AlignOk = qrV7 != null && qn7 >= 45 && verifyFormat(qrV7)
+                && qrV7[6, 22] && !qrV7[5, 22] && qrV7[4, 22] && qrV7[8, 22]
+                && qrV7[22, 6] && !qrV7[22, 5] && qrV7[22, 4] && qrV7[22, 8];
+            Check(v7AlignOk, "QrEncoder V7+ encodes valid format bits and row-6/col-6 alignment patterns (n=" + qn7 + ")");
 
             // 3. PhoneCompanionService start + loopback HTTP routes
             var pc = PhoneCompanionService.Shared;

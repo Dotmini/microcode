@@ -792,19 +792,25 @@ namespace MicroCode.Views
             root.Children.Add(Card(connKids.ToArray()));
 
             // QR Code + Pairing URL + 6-Digit PIN Card
-            string pairUrl = pc.ActivePairingUrl ?? "";
-            string baseUrl = pc.ActiveBaseUrl ?? "";
+            bool waitingOnlineRelay = pc.ConnectionMode == PhoneConnectionMode.Online && string.IsNullOrEmpty(pc.PublicTunnelUrl);
+            string pairUrl = waitingOnlineRelay ? "" : (pc.ActivePairingUrl ?? "");
+            string baseUrl = waitingOnlineRelay ? "" : (pc.ActiveBaseUrl ?? "");
             UIElement qrBox;
-            if (!string.IsNullOrEmpty(pairUrl))
+            if (waitingOnlineRelay)
             {
-                var bmp = QrEncoder.RenderBitmap(pairUrl, 6);
-                var img = new System.Windows.Controls.Image { Source = bmp, Width = 156, Height = 156, Stretch = Stretch.Uniform };
+                string waitMsg = pc.TunnelStatus == "failed" ? "Relay offline.\nClick Reconnect or use LAN." : "Connecting to CloudAI Relay…";
+                qrBox = V.Size(V.Box(V.Vs(6, Sym.Icon(pc.TunnelStatus == "failed" ? "wifi.slash" : "arrow.triangle.2.circlepath", 22, t.Secondary), V.Wrap(V.T(waitMsg, 10.5, FontWeights.Normal, t.Secondary), TextAlignment.Center)), V.P(12), t.P(0.05), 12), 192, 192);
+            }
+            else if (!string.IsNullOrEmpty(pairUrl))
+            {
+                var bmp = QrEncoder.RenderBitmap(pairUrl, 8);
+                var img = new System.Windows.Controls.Image { Source = bmp, Width = 176, Height = 176, Stretch = Stretch.Uniform };
                 RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.NearestNeighbor);
-                qrBox = V.Box(img, V.P(10), Brushes.White, 12, t.P(0.12), 1);
+                qrBox = V.Box(img, V.P(8), Brushes.White, 12, t.P(0.12), 1);
             }
             else
             {
-                qrBox = V.Size(V.Box(V.Vs(6, Sym.Icon("wifi.slash", 22, t.Secondary), V.T("Waiting for URL…", 11, FontWeights.Normal, t.Secondary)), V.P(12), t.P(0.05), 12), 176, 176);
+                qrBox = V.Size(V.Box(V.Vs(6, Sym.Icon("wifi.slash", 22, t.Secondary), V.T("Waiting for URL…", 11, FontWeights.Normal, t.Secondary)), V.P(12), t.P(0.05), 12), 192, 192);
             }
 
             var pinBox = V.Box(V.H(10,
@@ -814,13 +820,16 @@ namespace MicroCode.Views
                 V.P(12, 9), t.P(0.06), 8, t.P(0.10), 1);
 
             var urlActions = V.H(6,
-                SmallBtn("Copy Link", "doc.on.doc", () => { try { if (pairUrl.Length > 0) Clipboard.SetText(pairUrl); _phoneCopyNotice = "Pairing URL copied."; Rerender(); } catch { } }),
+                SmallBtn("Copy Link", "doc.on.doc", () => { try { if (pairUrl.Length > 0) { Clipboard.SetText(pairUrl); _phoneCopyNotice = "Pairing URL copied."; Rerender(); } } catch { } }),
                 SmallBtn("Open Web UI", "safari", () => { if (pairUrl.Length > 0) OpenUrl(pairUrl); }),
                 SmallBtn("New QR & PIN", "arrow.clockwise", () => { pc.RotateTokenAndUrl(); _phoneCopyNotice = "Rotated pairing token & PIN."; Rerender(); }));
 
+            string urlDisplay = baseUrl.Length > 0
+                ? baseUrl
+                : (waitingOnlineRelay ? (pc.TunnelStatus == "failed" ? "(CloudAI Relay disconnected)" : "Connecting to CloudAI Relay…") : "(no network interface active)");
             var pairRight = V.VLead(8,
                 V.T("PAIRING URL", 9.5, FontWeights.Bold, t.Secondary),
-                V.Wrap(V.Mono(baseUrl.Length > 0 ? baseUrl : "(no network interface active)", 11.5, FontWeights.Medium, t.Accent), TextAlignment.Left),
+                V.Wrap(V.Mono(urlDisplay, 11.5, FontWeights.Medium, t.Accent), TextAlignment.Left),
                 urlActions,
                 pinBox,
                 V.Wrap(V.T("Scan the QR code with your phone camera, or open the link and enter the 6-digit PIN.", 10.5, FontWeights.Normal, t.Secondary), TextAlignment.Left));

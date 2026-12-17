@@ -268,19 +268,19 @@ namespace MicroCode.Views
             PlaceFinder(size, mod, fn, 0, 0);
             PlaceFinder(size, mod, fn, 0, size - 7);
             PlaceFinder(size, mod, fn, size - 7, 0);
-            for (int i = 8; i < size - 8; i++)
-            {
-                fn[6, i] = true; mod[6, i] = (i % 2 == 0);
-                fn[i, 6] = true; mod[i, 6] = (i % 2 == 0);
-            }
             var ac = AlignCoords[ver];
+            int lastAlign = ac.Length - 1;
             for (int iy = 0; iy < ac.Length; iy++)
                 for (int ix = 0; ix < ac.Length; ix++)
                 {
-                    int cy = ac[iy], cx = ac[ix];
-                    if (fn[cy, cx]) continue;
-                    PlaceAlign(mod, fn, cx, cy);
+                    if ((iy == 0 && ix == 0) || (iy == 0 && ix == lastAlign) || (iy == lastAlign && ix == 0)) continue;
+                    PlaceAlign(mod, fn, ac[ix], ac[iy]);
                 }
+            for (int i = 8; i < size - 8; i++)
+            {
+                if (!fn[6, i]) { fn[6, i] = true; mod[6, i] = (i % 2 == 0); }
+                if (!fn[i, 6]) { fn[i, 6] = true; mod[i, 6] = (i % 2 == 0); }
+            }
             for (int i = 0; i <= 8; i++)
             {
                 if (i != 6) { fn[8, i] = true; fn[i, 8] = true; }
@@ -356,14 +356,19 @@ namespace MicroCode.Views
 
         static void WriteFormatBits(int size, bool[,] mod, int fmt)
         {
-            for (int i = 0; i < 6; i++) mod[8, i] = ((fmt >> i) & 1) != 0;
-            mod[8, 7] = ((fmt >> 6) & 1) != 0;
+            // ISO/IEC 18004 Fig. 25: bit 14 (MSB) down to bit 0 (LSB).
+            // Copy 1: around top-left finder (row 8 cols 0..5, 7, 8; then col 8 rows 7, 5..0)
+            for (int i = 0; i < 6; i++) mod[8, i] = ((fmt >> (14 - i)) & 1) != 0;
+            mod[8, 7] = ((fmt >> 8) & 1) != 0;
             mod[8, 8] = ((fmt >> 7) & 1) != 0;
-            mod[7, 8] = ((fmt >> 8) & 1) != 0;
-            for (int i = 9; i < 15; i++) mod[14 - i, 8] = ((fmt >> i) & 1) != 0;
+            mod[7, 8] = ((fmt >> 6) & 1) != 0;
+            for (int i = 0; i < 6; i++) mod[5 - i, 8] = ((fmt >> (5 - i)) & 1) != 0;
 
-            for (int i = 0; i < 8; i++) mod[size - 1 - i, 8] = ((fmt >> i) & 1) != 0;
-            for (int i = 8; i < 15; i++) mod[8, size - 15 + i] = ((fmt >> i) & 1) != 0;
+            // Copy 2: bottom-left (bits 14..8 at rows size-1..size-7, col 8; dark module stays at size-8, 8)
+            for (int i = 0; i < 7; i++) mod[size - 1 - i, 8] = ((fmt >> (14 - i)) & 1) != 0;
+            mod[size - 8, 8] = true;
+            // Copy 2: top-right (bits 7..0 at row 8, cols size-8..size-1)
+            for (int i = 0; i < 8; i++) mod[8, size - 8 + i] = ((fmt >> (7 - i)) & 1) != 0;
         }
 
         static void WriteVersionBits(int size, bool[,] mod, int verBits)
@@ -413,7 +418,7 @@ namespace MicroCode.Views
         {
             var grid = Encode(text);
             int n = grid.GetLength(0);
-            int quiet = 2;
+            int quiet = 4; // ISO/IEC 18004 mandatory 4-module quiet zone
             int total = (n + quiet * 2) * scale;
             var wb = new WriteableBitmap(total, total, 96, 96, PixelFormats.Bgra32, null);
             var pixels = new byte[total * total * 4];
@@ -427,7 +432,7 @@ namespace MicroCode.Views
                         for (int dx = 0; dx < scale; dx++)
                         {
                             int idx = ((y0 + dy) * total + (x0 + dx)) * 4;
-                            pixels[idx] = 16; pixels[idx + 1] = 16; pixels[idx + 2] = 19; pixels[idx + 3] = 255;
+                            pixels[idx] = 0; pixels[idx + 1] = 0; pixels[idx + 2] = 0; pixels[idx + 3] = 255;
                         }
                 }
             wb.WritePixels(new Int32Rect(0, 0, total, total), pixels, total * 4, 0);
