@@ -223,7 +223,7 @@ cat > "$BUNDLE_NAME/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key>
     <string>MicroCode</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.5.53</string>
+    <string>2.5.54</string>
     <key>CFBundleVersion</key>
     <string>50</string>
     <key>CFBundlePackageType</key>

@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Store release version (3-part X.Y.Z, e.g. 2.5.53; MSIX becomes X.Y.Z.0)"
+        description: "Store release version (3-part X.Y.Z, e.g. 2.5.54; MSIX becomes X.Y.Z.0)"
         required: true
-        default: "2.5.53"
+        default: "2.5.54"
       publish_to_store:
         description: "Auto-submit to Microsoft Partner Center via msstore CLI (requires MS_STORE_* secrets)"
         type: boolean

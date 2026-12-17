@@ -22,9 +22,9 @@
 
 <p align="center">
   <a href="https://microcode.dotmini.net"><strong>🌐 Official Website</strong></a> ·
-  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.53)</strong></a> ·
+  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.54)</strong></a> ·
   <a href="https://apps.microsoft.com/detail/9PD5NMPG5JX2"><strong>Microsoft Store</strong></a> ·
-  <a href="#whats-new-in-v2553"><strong>What's New in v2.5.53</strong></a> ·
+  <a href="#whats-new-in-v2554"><strong>What's New in v2.5.54</strong></a> ·
   <a href="#performance-memory--resource-architecture"><strong>Performance &amp; Benchmarks</strong></a> ·
   <a href="#operational-modes--competitive-advantages"><strong>Operational Modes</strong></a> ·
   <a href="#built-in-mcp-server-tool-surface"><strong>MCP Tool Reference</strong></a> ·
@@ -52,6 +52,19 @@ We built a **fully native macOS IDE from scratch** using SwiftUI, AppKit, Object
 | **AI integration** | Direct Subscriptions + BYOK + Multi-Node Local Pool + ACP + 2-Way MCP | Plugin-dependent / proxy markups |
 | **Multi-Workspace Agent** | Concurrent isolated execution across multiple workspaces | Single-window / blocking |
 | **File indexing & diffs** | Tree-sitter + Rust + Prefix/Suffix-trimmed bounded Myers Diff | JS-based |
+
+---
+
+## What's New in v2.5.54
+
+### 🪟 Windows Mobile Connect QR Scanner Fix + Anti-Loop Autonomous Agent Upgrade + macOS-Parity UI
+- **Mobile Connect 2.0 ISO/IEC 18004 QR Fix (Windows)**: Fixed MSB→LSB Format Information bit order on both copies, preserved the mandatory dark module `(size-8, 8)`, fixed Version 7–10 alignment patterns overlapping row/col 6 timing patterns for long CloudAI Relay URLs, upgraded quiet zone to 4 modules with pure `#000000` high contrast (`176×176`), and added `"Connecting to CloudAI Relay…"` state before relay connects (verified 100% scannable across V1–V10 & Masks 0–7).
+- **Windows AI Anti-Loop Harness Upgrade**:
+  - **`shell` Toolchain & Multiline Upgrade**: Fresh Registry `Machine + User` `PATH` merge + automatic discovery of MSYS2/MinGW, CMake, LLVM, Git, Node, Python, Cargo, dotnet, WinGet, Scoop & Choco on every call (eliminating `$env:Path` wrapper spam & `0xC0000135 STATUS_DLL_NOT_FOUND`), plus optional `cwd` and temp `.cmd` UTF-8 support for multi-line scripts.
+  - **Full `max_tokens` Output Ceiling (32K–64K)** for OpenAI-compatible & Dotmini Cloud models (with automatic HTTP 400 fallback), eliminating mid-edit truncation and fragmented tiny-edit loops.
+  - **`SmartReplace` for `replace_in_file`** (indentation-tolerant + trailing-whitespace-tolerant + line-number stripping, 100% macOS parity).
+  - **Hardened `AgentStallGuard`**: Detects Edit → Same-Error-Fail loops (warn 3 / stop 5) and unrecovered failure spirals across varying errors (warn 6 / stop 10).
+- **macOS-Parity Windows `AgentSidebar` & Zero-Overlap Windows 11 Title Bar**: Full-width `HeaderBar` above both Editor/Agent and Right Inspector (fixing Inspector `×` vs Windows `— □ ×` overlap), `[Agent | Files]` live `FileTreeView` toggle, inline Search, and preserved `reasoning_content` + no-cache headers on Dotmini Cloud.
 
 ---
 
