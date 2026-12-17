@@ -22,9 +22,9 @@
 
 <p align="center">
   <a href="https://microcode.dotmini.net"><strong>🌐 Official Website</strong></a> ·
-  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.52)</strong></a> ·
+  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.53)</strong></a> ·
   <a href="https://apps.microsoft.com/detail/9PD5NMPG5JX2"><strong>Microsoft Store</strong></a> ·
-  <a href="#whats-new-in-v2552"><strong>What's New in v2.5.52</strong></a> ·
+  <a href="#whats-new-in-v2553"><strong>What's New in v2.5.53</strong></a> ·
   <a href="#performance-memory--resource-architecture"><strong>Performance &amp; Benchmarks</strong></a> ·
   <a href="#operational-modes--competitive-advantages"><strong>Operational Modes</strong></a> ·
   <a href="#built-in-mcp-server-tool-surface"><strong>MCP Tool Reference</strong></a> ·
@@ -52,6 +52,15 @@ We built a **fully native macOS IDE from scratch** using SwiftUI, AppKit, Object
 | **AI integration** | Direct Subscriptions + BYOK + Multi-Node Local Pool + ACP + 2-Way MCP | Plugin-dependent / proxy markups |
 | **Multi-Workspace Agent** | Concurrent isolated execution across multiple workspaces | Single-window / blocking |
 | **File indexing & diffs** | Tree-sitter + Rust + Prefix/Suffix-trimmed bounded Myers Diff | JS-based |
+
+---
+
+## What's New in v2.5.53
+
+### 🪟 Live on Microsoft Store (`9PD5NMPG5JX2`) + macOS-Parity Windows UI & Cloud Agent Polish
+- **Windows macOS-Parity `AgentSidebar`**: `MicroCode` brand header + inline Search filter, bordered `New Session`, `[Agent | Files]` live `FileTreeView` toggle (click any file to open in Editor), collapsible `WORKSPACES` with Open Folder & per-project `+` buttons, and full 4-action bottom bar (`Settings · Ecosystem/MCP · History · Phone`).
+- **Zero-Overlap Windows 11 Title Bar & Right Inspector**: Full-width `HeaderBar` spanning above both Editor/Agent and the Right Inspector so Inspector's `×` close button sits cleanly below Windows' `— □ ×` caption buttons; removed stray top-left spacer in `XcodeSidebar`.
+- **Dotmini Cloud Multi-Model Agent Reliability**: Preserved `reasoning_content` across DeepSeek/GLM tool turns on Dotmini Cloud + explicit `Cache-Control: no-cache` & `X-No-Cache: true` headers (paired with backend Claude tool-calling translation and agent tool-loop cache bypass).
 
 ---
 
