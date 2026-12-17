@@ -22,9 +22,9 @@
 
 <p align="center">
   <a href="https://microcode.dotmini.net"><strong>🌐 Official Website</strong></a> ·
-  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.54)</strong></a> ·
+  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.55)</strong></a> ·
   <a href="https://apps.microsoft.com/detail/9PD5NMPG5JX2"><strong>Microsoft Store</strong></a> ·
-  <a href="#whats-new-in-v2554"><strong>What's New in v2.5.54</strong></a> ·
+  <a href="#whats-new-in-v2555"><strong>What's New in v2.5.55</strong></a> ·
   <a href="#performance-memory--resource-architecture"><strong>Performance &amp; Benchmarks</strong></a> ·
   <a href="#operational-modes--competitive-advantages"><strong>Operational Modes</strong></a> ·
   <a href="#built-in-mcp-server-tool-surface"><strong>MCP Tool Reference</strong></a> ·
@@ -52,6 +52,14 @@ We built a **fully native macOS IDE from scratch** using SwiftUI, AppKit, Object
 | **AI integration** | Direct Subscriptions + BYOK + Multi-Node Local Pool + ACP + 2-Way MCP | Plugin-dependent / proxy markups |
 | **Multi-Workspace Agent** | Concurrent isolated execution across multiple workspaces | Single-window / blocking |
 | **File indexing & diffs** | Tree-sitter + Rust + Prefix/Suffix-trimmed bounded Myers Diff | JS-based |
+
+---
+
+## What's New in v2.5.55
+
+### 📱 100% macOS-Parity Mobile Connect 2.0 Web UI on Windows + QR Fix + Anti-Loop Agent
+- **Exact macOS Mobile Connect 2.0 PWA on Windows (`PhoneCompanionPortal.g.cs`)**: Extracted the full 136 KB macOS Mobile Connect 2.0 web interface (Markdown + syntax-highlighted code blocks + collapsible `<thought>` accordions + rich tool activity cards + Workspaces/Sessions drawer + grouped Model Picker with brand SVG icons + Tools Hub: Live Preview, Git Stage/Diff/Commit/Pull/Push, Quick Scripts & Terminal, File Explorer & Viewer, Voice/Camera uploads, and Offline Standby Queue) and aligned 100% of Windows HTTP/SSE API routes (`/api/state`, `/api/models`, `/api/git/*`, `/api/terminal/*`, `/api/preview/*`, `/api/devices`, `/api/run/*`, `/api/pair/status`).
+- **Windows ISO/IEC 18004 QR Fix + Anti-Loop Autonomous Agent + macOS-Parity Sidebar**: Includes all `v2.5.54` fixes (scannable V1–V10 QR codes, fresh Registry `PATH` & multiline `shell`, full 32K–64K `max_tokens`, `SmartReplace` for `replace_in_file`, hardened `AgentStallGuard`, and zero-overlap Windows 11 title bar).
 
 ---
 

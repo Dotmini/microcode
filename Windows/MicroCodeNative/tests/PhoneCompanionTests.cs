@@ -130,7 +130,7 @@ static class PhoneCompanionTests
             // 3d. One-time ?pair= QR code grants access AND rotates OneTimePairingCode
             string firstPair = pc.OneTimePairingCode;
             var pairHit = HttpReq(hc, HttpMethod.Get, baseUrl + "/?pair=" + firstPair, null, null, "192.168.1.97");
-            Check(pairHit.Item1 == 200 && pairHit.Item2.Contains("MicroCode AI") && pairHit.Item2.Contains("mc_outbox_queue_v1"), "One-time QR ?pair= serves monochrome PWA shell");
+            Check(pairHit.Item1 == 200 && pairHit.Item2.Length > 100000 && pairHit.Item2.Contains("MicroCode AI") && pairHit.Item2.Contains("mc_outbox_queue_v1") && pairHit.Item2.Contains("ide-navbar") && pairHit.Item2.Contains("openModelModal"), "One-time QR ?pair= serves full macOS-parity Mobile Connect 2.0 PWA shell");
             Check(pc.OneTimePairingCode != firstPair, "One-time ?pair= rotates immediately after first scan");
 
             // 3e. Reuse of consumed ?pair= rejected
@@ -147,13 +147,21 @@ static class PhoneCompanionTests
 
             AppState.Shared.WorkspaceFolder = wsDir;
             var st = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, tok, "192.168.1.97");
-            Check(st.Item1 == 200 && st.Item2.Contains("\"workspaces\"") && st.Item2.Contains("\"messages\""), "GET /api/state returns workspaces and messages");
+            Check(st.Item1 == 200 && st.Item2.Contains("\"workspaces\"") && st.Item2.Contains("\"messages\"") && st.Item2.Contains("\"sessions\"") && st.Item2.Contains("\"detectedPorts\""), "GET /api/state returns full macOS-parity workspaces, sessions, detectedPorts, and messages");
 
             var fsearch = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/files/search?q=hello", null, tok, "192.168.1.97");
             Check(fsearch.Item1 == 200 && fsearch.Item2.Contains("hello.cs"), "GET /api/files/search finds workspace files");
 
             var mods = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/models", null, tok, "192.168.1.97");
-            Check(mods.Item1 == 200 && mods.Item2.Contains("\"models\""), "GET /api/models returns model catalog");
+            Check(mods.Item1 == 200 && mods.Item2.Contains("\"models\"") && mods.Item2.Contains("\"group\"") && mods.Item2.Contains("\"modelId\"") && mods.Item2.Contains("\"iconId\""), "GET /api/models returns macOS-parity grouped model catalog");
+
+            var pstat = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/pair/status", null, tok, "192.168.1.97");
+            Check(pstat.Item1 == 200 && pstat.Item2.Contains("\"approved\":true"), "GET /api/pair/status reports approved session");
+
+            var devs = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/devices", null, tok, "192.168.1.97");
+            var runSt = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/run/status", null, tok, "192.168.1.97");
+            var prevPorts = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/preview/ports", null, tok, "192.168.1.97");
+            Check(devs.Item1 == 200 && devs.Item2.Contains("\"devices\"") && runSt.Item1 == 200 && runSt.Item2.Contains("\"isWorking\"") && prevPorts.Item1 == 200 && prevPorts.Item2.Contains("\"recommendedPort\""), "GET /api/devices, /api/run/status, and /api/preview/ports match macOS PWA contract");
 
             // 3g. RequireApproval workflow (Pending -> 403 -> ApproveDevice -> 200)
             pc.SetRequireApproval(true);

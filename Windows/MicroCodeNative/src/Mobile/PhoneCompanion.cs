@@ -1469,11 +1469,18 @@ namespace MicroCode.Views
 
             // Record & check device approval
             var dev = RecordConnectedDevice(hdrs, remoteIp, isLocalPc);
+            if (method == "GET" && path == "/api/pair/status")
+            {
+                if (dev.ApprovalState == PhoneDeviceApprovalState.Rejected)
+                    return MakeJson(new Dictionary<string, object> { { "ok", false }, { "approved", false }, { "state", "rejected" } }, "403 Forbidden");
+                bool isApp = dev.ApprovalState == PhoneDeviceApprovalState.Approved;
+                return MakeJson(new Dictionary<string, object> { { "ok", true }, { "approved", isApp }, { "state", isApp ? "approved" : "pending" } });
+            }
             if (dev.ApprovalState == PhoneDeviceApprovalState.Pending)
             {
                 bool viaHttps = string.Equals(Hdr(hdrs, "X-Forwarded-Proto"), "https", StringComparison.OrdinalIgnoreCase);
                 string sc = "mc_token=" + PairingToken + "; Path=/; SameSite=Lax; HttpOnly" + (viaHttps ? "; Secure" : "");
-                if (method == "GET" && path == "/") return MakeHttp("403 Forbidden", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(BuildPendingApprovalHtml(dev)), sc);
+                if (method == "GET" && path == "/") return MakeHttp("403 Forbidden", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(BuildPendingApprovalHtml(dev, PairingToken)), sc);
                 return MakeJson(new Dictionary<string, object> { { "ok", false }, { "pendingApproval", true }, { "error", "Approve this phone on your Windows PC." } }, "403 Forbidden", sc);
             }
             if (dev.ApprovalState == PhoneDeviceApprovalState.Rejected)
@@ -1607,7 +1614,8 @@ namespace MicroCode.Views
 
                 case "GET /api/git/diff":
                     string dp; query.TryGetValue("path", out dp);
-                    return MakeJson(HandleGitDiff(dp ?? ""));
+                    string stagedStr; query.TryGetValue("staged", out stagedStr);
+                    return MakeJson(HandleGitDiff(dp ?? "", stagedStr == "1" || string.Equals(stagedStr, "true", StringComparison.OrdinalIgnoreCase)));
 
                 case "POST /api/git/action":
                     var gaObj = DJ.Obj(Encoding.UTF8.GetString(body)) ?? new Dictionary<string, object>();
@@ -1622,6 +1630,22 @@ namespace MicroCode.Views
 
                 case "GET /api/preview/ports":
                     return MakeJson(BuildPreviewPortsPayload());
+
+                case "POST /api/preview/start":
+                    return MakeJson(HandlePreviewStart());
+
+                case "POST /api/preview/tunnel":
+                    return MakeJson(new Dictionary<string, object> { { "ok", false }, { "error", "Use Dotmini Cloud (Online) mode in Settings → Connect with Phone for HTTPS remote preview." } });
+
+                case "GET /api/devices":
+                    return MakeJson(new Dictionary<string, object> { { "ok", true }, { "devices", BuildRunDevices() } });
+
+                case "GET /api/run/status":
+                    return MakeJson(BuildRunStatus());
+
+                case "POST /api/run":
+                    var rObj = DJ.Obj(Encoding.UTF8.GetString(body)) ?? new Dictionary<string, object>();
+                    return MakeJson(StartWorkspaceRun(DJ.Str(rObj, "deviceId") ?? "win-pc"));
 
                 default:
                     return MakeJson(new Dictionary<string, object> { { "ok", false }, { "error", "Not found" } }, "404 Not Found");
@@ -1716,6 +1740,164 @@ namespace MicroCode.Views
             return BuildStateObject(out unused);
         }
 
+        static readonly System.Text.RegularExpressions.Regex ThinkPairRe = new System.Text.RegularExpressions.Regex(@"<(?:thought|thinking|think)>([\s\S]*?)</(?:thought|thinking|think)>", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+        static readonly System.Text.RegularExpressions.Regex ThinkOpenRe = new System.Text.RegularExpressions.Regex(@"<(?:thought|thinking|think)>([\s\S]*)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        static void ExtractThoughts(string raw, string existingThought, out string clean, out string thought, out bool streamingThought)
+        {
+            string work = raw ?? "";
+            var parts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(existingThought)) parts.Add(existingThought.Trim());
+            work = ThinkPairRe.Replace(work, m =>
+            {
+                string t = m.Groups[1].Value.Trim();
+                if (t.Length > 0) parts.Add(t);
+                return "";
+            });
+            streamingThought = false;
+            var openM = ThinkOpenRe.Match(work);
+            if (openM.Success)
+            {
+                streamingThought = true;
+                string t = openM.Groups[1].Value.Trim();
+                if (t.Length > 0) parts.Add(t);
+                work = work.Substring(0, openM.Index);
+            }
+            clean = work.Trim();
+            string joined = string.Join("\n\n", parts.Distinct());
+            thought = joined.Length > 3000 ? joined.Substring(joined.Length - 3000) : joined;
+        }
+
+        static Dictionary<string, object> FormatToolActivityItem(ToolStep st, int idx)
+        {
+            string name = (st.Name ?? "").ToLowerInvariant();
+            string fileName = "";
+            string rawPath = !string.IsNullOrEmpty(st.Path) ? st.Path : (st.Target ?? "");
+            try { if (rawPath.Length > 0 && rawPath != ".") fileName = Path.GetFileName(rawPath.TrimEnd('/', '\\')); } catch { fileName = rawPath; }
+            string ext = fileName.Contains(".") ? Path.GetExtension(fileName).TrimStart('.').ToUpperInvariant() : "FILE";
+            string id = "win-step-" + idx;
+            string outStr = Trunc(st.Result ?? "", 1200);
+
+            if (name == "file_read" || name == "multi_file_read")
+            {
+                string target = fileName.Length > 0 ? fileName : "source file";
+                string lineRange = "";
+                int hashIdx = (st.Target ?? "").IndexOf("#L", StringComparison.Ordinal);
+                if (hashIdx >= 0) lineRange = st.Target.Substring(hashIdx);
+                else if (st.Lines > 1) lineRange = "#L1-" + Math.Min(350, st.Lines);
+                return new Dictionary<string, object> {
+                    { "id", id }, { "kind", "analyze" }, { "verb", "Analyzed" }, { "target", target },
+                    { "ext", ext }, { "lineRange", lineRange }, { "success", st.Ok }, { "output", outStr }
+                };
+            }
+            if (AgentRunner.IsFileEdit(name))
+            {
+                string target = fileName.Length > 0 ? fileName : "file";
+                return new Dictionary<string, object> {
+                    { "id", id }, { "kind", "edit" }, { "verb", "Edited" }, { "target", target },
+                    { "ext", ext }, { "added", st.Added }, { "removed", st.Removed }, { "diff", "" },
+                    { "success", st.Ok }, { "output", outStr }
+                };
+            }
+            if (name == "shell")
+            {
+                string cmd = (st.Target ?? "command").Trim();
+                int nl = cmd.IndexOf('\n'); if (nl >= 0) cmd = cmd.Substring(0, nl);
+                if (cmd.Length > 68) cmd = cmd.Substring(0, 68);
+                return new Dictionary<string, object> {
+                    { "id", id }, { "kind", "command" }, { "verb", "Ran" }, { "target", cmd },
+                    { "exitNote", st.Ok ? "" : "Exited with code 1" }, { "success", st.Ok }, { "output", Trunc(st.Result ?? "", 1500) }
+                };
+            }
+            if (name == "grep_search" || name == "file_search" || name == "find_symbol" || name == "codebase_search")
+            {
+                string q = st.Target ?? "workspace"; if (q.Length > 48) q = q.Substring(0, 48);
+                return new Dictionary<string, object> {
+                    { "id", id }, { "kind", "generic" }, { "verb", "Searched" }, { "target", q },
+                    { "success", st.Ok }, { "output", outStr }
+                };
+            }
+            if (name == "list_directory_tree")
+            {
+                return new Dictionary<string, object> {
+                    { "id", id }, { "kind", "generic" }, { "verb", "Listed" }, { "target", fileName.Length > 0 ? fileName : "workspace" },
+                    { "success", st.Ok }, { "output", outStr }
+                };
+            }
+            return new Dictionary<string, object> {
+                { "id", id }, { "kind", "generic" }, { "verb", "Executed" }, { "target", (st.Name ?? "tool").Replace('_', ' ') },
+                { "success", st.Ok }, { "output", outStr }
+            };
+        }
+
+        static string InferBrandIconId(string modelId, string fallbackProvider)
+        {
+            string m = (modelId ?? "").ToLowerInvariant();
+            if (m.Contains("claude") || m.Contains("opus") || m.Contains("sonnet") || m.Contains("haiku")) return "anthropic";
+            if (m.Contains("gemini") || m.Contains("gemma") || m.Contains("argon")) return "gemini";
+            if (m.StartsWith("gpt") || m.StartsWith("o1") || m.StartsWith("o3") || m.StartsWith("o4") || m.Contains("codex")) return "openai";
+            if (m.Contains("deepseek")) return "deepseek";
+            if (m.Contains("glm")) return "glm";
+            if (m.Contains("qwen") || m.Contains("qwq")) return "qwen";
+            if (m.Contains("grok")) return "grok";
+            if (m.Contains("omni")) return "omni";
+            string p = (fallbackProvider ?? "").ToLowerInvariant();
+            if (p.Length > 0) return p;
+            return "microcode";
+        }
+
+        static Tuple<string, string, List<string>> DetectWorkspaceLang(string ws)
+        {
+            var langs = new List<string>();
+            if (!string.IsNullOrEmpty(ws) && Directory.Exists(ws))
+            {
+                try
+                {
+                    if (File.Exists(Path.Combine(ws, "package.json"))) langs.Add("ts");
+                    if (File.Exists(Path.Combine(ws, "Cargo.toml"))) langs.Add("rust");
+                    if (File.Exists(Path.Combine(ws, "go.mod"))) langs.Add("go");
+                    if (File.Exists(Path.Combine(ws, "pyproject.toml")) || File.Exists(Path.Combine(ws, "requirements.txt"))) langs.Add("python");
+                    if (File.Exists(Path.Combine(ws, "CMakeLists.txt"))) langs.Add("cpp");
+                    if (Directory.GetFiles(ws, "*.csproj").Length > 0 || Directory.GetFiles(ws, "*.sln").Length > 0) langs.Add("csharp");
+                    if (File.Exists(Path.Combine(ws, "Package.swift"))) langs.Add("swift");
+                    if (File.Exists(Path.Combine(ws, "index.html"))) langs.Add("html");
+                }
+                catch { }
+            }
+            if (langs.Count == 0) langs.Add("code");
+            string primary = langs[0];
+            string label = primary == "ts" ? "TypeScript" : primary == "rust" ? "Rust" : primary == "go" ? "Go" : primary == "python" ? "Python" : primary == "cpp" ? "C++" : primary == "csharp" ? "C#" : primary == "swift" ? "Swift" : primary == "html" ? "Web" : "Code";
+            return Tuple.Create(primary, label, langs);
+        }
+
+        List<Dictionary<string, object>> DetectActiveDevPorts()
+        {
+            var ports = new List<Dictionary<string, object>>();
+            try
+            {
+                var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+                var seen = new HashSet<int>();
+                foreach (var ep in listeners)
+                {
+                    int p = ep.Port;
+                    if (p < 3000 || p > 9999) continue;
+                    if (p == ListeningPort || p == LocalBridge.Port) continue;
+                    if (!seen.Add(p)) continue;
+                    bool commonDev = p == 3000 || p == 3001 || p == 4173 || p == 4200 || p == 5000 || p == 5173 || p == 5174 || p == 8000 || p == 8080 || p == 8081 || p == 8888;
+                    if (commonDev || ports.Count < 8)
+                        ports.Add(new Dictionary<string, object> { { "port", p }, { "name", "localhost" }, { "isWorkspace", commonDev } });
+                }
+            }
+            catch { }
+            return ports.OrderByDescending(x => (bool)x["isWorkspace"]).ThenBy(x => (int)x["port"]).Take(12).ToList();
+        }
+
+        bool HasLocalStaticPreview(string ws)
+        {
+            if (string.IsNullOrEmpty(ws) || !Directory.Exists(ws)) return false;
+            return File.Exists(Path.Combine(ws, "index.html")) || File.Exists(Path.Combine(ws, "dist", "index.html")) || File.Exists(Path.Combine(ws, "public", "index.html"));
+        }
+
         Dictionary<string, object> BuildStateObject(out string fp)
         {
             Dictionary<string, object> res = null;
@@ -1731,15 +1913,26 @@ namespace MicroCode.Views
                 {
                     foreach (var m in sess.Messages.Skip(Math.Max(0, sess.Messages.Count - 30)))
                     {
-                        var steps = m.Steps.Select(st => new Dictionary<string, object> {
-                            { "name", st.Name ?? "" }, { "target", st.Target ?? "" }, { "ok", st.Ok }, { "result", Trunc(st.Result ?? "", 800) }
-                        }).ToList();
+                        var steps = new List<Dictionary<string, object>>();
+                        int sIdx = 0;
+                        foreach (var st in m.Steps.Skip(Math.Max(0, m.Steps.Count - 24)))
+                            steps.Add(FormatToolActivityItem(st, sIdx++));
+                        string cleanContent, thoughtText;
+                        bool thoughtStreaming;
+                        ExtractThoughts(m.Content, m.Thinking, out cleanContent, out thoughtText, out thoughtStreaming);
+                        var atts = new List<Dictionary<string, object>>();
+                        if (m.Attachments != null)
+                            foreach (var a in m.Attachments)
+                            {
+                                string an = ""; try { an = Path.GetFileName(a); } catch { an = a; }
+                                atts.Add(new Dictionary<string, object> { { "name", an }, { "badge", Path.GetExtension(an).TrimStart('.').ToUpperInvariant() } });
+                            }
                         msgs.Add(new Dictionary<string, object> {
                             { "id", m.Id }, { "role", m.Role ?? "assistant" },
-                            { "content", m.Content ?? "" }, { "thought", m.Thinking ?? "" },
-                            { "toolCount", steps.Count }, { "tools", steps },
+                            { "content", cleanContent }, { "thought", thoughtText }, { "thoughtStreaming", thoughtStreaming },
+                            { "toolCount", steps.Count }, { "tools", steps }, { "attachments", atts },
                             { "modelLabel", !string.IsNullOrEmpty(m.Model) ? m.Model : AIConfig.ModelDisplayName },
-                            { "providerId", AIConfig.Provider },
+                            { "providerId", InferBrandIconId(m.Model ?? AIConfig.Model, AIConfig.Provider) },
                             { "planState", m.PlanState ?? "" }
                         });
                     }
@@ -1750,8 +1943,10 @@ namespace MicroCode.Views
                 {
                     string gPath = grp.Key;
                     string gName = gPath == "__general__" ? "General" : Path.GetFileName(gPath.TrimEnd('\\'));
+                    var gLang = DetectWorkspaceLang(gPath == "__general__" ? null : gPath);
                     workspaces.Add(new Dictionary<string, object> {
-                        { "id", gPath }, { "name", gName }, { "path", gPath }, { "lang", "code" }, { "langLabel", "Code" },
+                        { "id", gPath }, { "name", gName }, { "path", gPath },
+                        { "lang", gLang.Item1 }, { "langLabel", gLang.Item2 },
                         { "active", string.Equals(gPath, ws ?? "__general__", StringComparison.OrdinalIgnoreCase) },
                         { "chatCount", grp.Count() },
                         { "chats", grp.Take(30).Select(c => new Dictionary<string, object> {
@@ -1761,47 +1956,76 @@ namespace MicroCode.Views
                 }
                 if (!string.IsNullOrEmpty(ws) && !workspaces.Any(x => string.Equals(Convert.ToString(x["path"]), ws, StringComparison.OrdinalIgnoreCase)))
                 {
+                    var wLang = DetectWorkspaceLang(ws);
                     workspaces.Insert(0, new Dictionary<string, object> {
                         { "id", ws }, { "name", Path.GetFileName(ws.TrimEnd('\\')) }, { "path", ws },
-                        { "lang", "code" }, { "langLabel", "Code" }, { "active", true }, { "chatCount", 0 }, { "chats", new object[0] }
+                        { "lang", wLang.Item1 }, { "langLabel", wLang.Item2 }, { "active", true }, { "chatCount", 0 }, { "chats", new object[0] }
                     });
                 }
+                string activeWsKey = string.IsNullOrEmpty(ws) ? "__general__" : ws;
+                var scopedSessions = AgentStore.Sessions
+                    .Where(c => string.Equals(c.ProjectPath ?? "__general__", activeWsKey, StringComparison.OrdinalIgnoreCase))
+                    .Take(40)
+                    .Select(c => new Dictionary<string, object> {
+                        { "id", c.Id }, { "name", c.Name ?? "Chat" }, { "active", sess != null && c.Id == sess.Id }
+                    }).ToList();
 
-                string wsTitle = !string.IsNullOrEmpty(ws) ? Path.GetFileName(ws.TrimEnd('\\')) : "Workspace";
+                var activeLang = DetectWorkspaceLang(ws);
+                var detPorts = DetectActiveDevPorts();
+                int activeDevPort = detPorts.Count > 0 ? (int)detPorts[0]["port"] : 0;
+                bool hasLocalPrev = activeDevPort == 0 && HasLocalStaticPreview(ws);
+                string wsTitle = !string.IsNullOrEmpty(ws) ? Path.GetFileName(ws.TrimEnd('\\')) : "General";
+                string activeProvBrand = InferBrandIconId(AIConfig.Model, AIConfig.Provider);
                 var d = new Dictionary<string, object> {
                     { "macName", Environment.MachineName },
                     { "os", "windows" },
                     { "workspace", wsTitle },
-                    { "workspacePath", ws ?? "" },
-                    { "workspaceLang", "code" },
-                    { "sessionTitle", sess != null ? (sess.Name ?? "Chat") : "New Chat" },
+                    { "workspacePath", activeWsKey },
+                    { "workspaceLang", activeLang.Item1 },
+                    { "workspaceLangLabel", activeLang.Item2 },
+                    { "workspaceLangs", activeLang.Item3 },
+                    { "sessionTitle", sess != null ? (sess.Name ?? "Conversation") : "New Chat" },
                     { "activeChatId", sess != null ? sess.Id : "" },
                     { "modelLabel", AIConfig.BadgeTitle + " · " + AIConfig.ModelDisplayName },
-                    { "providerId", AIConfig.Provider },
+                    { "providerId", activeProvBrand },
+                    { "previewReloadSeq", 0 },
+                    { "hasLocalPreview", hasLocalPrev },
+                    { "detectedPorts", detPorts },
                     { "isLoading", isLoading },
                     { "phase", isLoading ? "Running agent step…" : "Ready" },
                     { "currentTool", "" },
                     { "stepCount", sess != null && sess.Messages.Count > 0 ? sess.Messages.Last().Steps.Count : 0 },
                     { "queueCount", av != null ? av.QueuedCount : 0 },
                     { "workspaces", workspaces },
+                    { "sessions", scopedSessions },
                     { "messages", msgs },
                     { "macOnline", true },
                     { "cloudMode", false },
                     { "executionMode", "pc" }
                 };
+                if (activeDevPort > 0)
+                {
+                    d["activeDevPort"] = activeDevPort;
+                    d["webPreviewProxyURL"] = "/preview/" + activeDevPort + "/";
+                    if (LanIpAddress != "127.0.0.1") d["webPreviewLANURL"] = "http://" + LanIpAddress + ":" + activeDevPort + "/";
+                }
+                else if (hasLocalPrev)
+                {
+                    d["webPreviewProxyURL"] = "/preview/local/";
+                }
                 if (av != null && !string.IsNullOrEmpty(av.PendingApprovalToolName))
                 {
                     d["pendingTool"] = new Dictionary<string, object> {
-                        { "id", "win-tool" }, { "toolName", av.PendingApprovalToolName }, { "description", av.PendingApprovalDescription ?? "" }
+                        { "id", "win-tool" }, { "toolName", av.PendingApprovalToolName }, { "description", av.PendingApprovalDescription ?? "" }, { "risk", "moderate" }
                     };
                 }
                 var pendingPlan = sess != null ? sess.Messages.LastOrDefault(x => x.PlanState == "pending") : null;
                 if (pendingPlan != null)
                 {
-                    d["plan"] = new Dictionary<string, object> { { "state", "pending" }, { "title", sess.Name ?? "Plan" }, { "totalSteps", 1 } };
+                    d["plan"] = new Dictionary<string, object> { { "state", "pending" }, { "title", sess.Name ?? "Implementation Plan" }, { "summary", "" }, { "totalSteps", 1 }, { "completedSteps", 0 } };
                 }
                 var lastMsg = msgs.Count > 0 ? msgs[msgs.Count - 1] : null;
-                fpOut = (ws ?? "") + "|" + (sess != null ? sess.Id : "") + "|" + msgs.Count + "|" + (lastMsg != null ? Convert.ToString(lastMsg["content"]).Length.ToString() : "0") + "|" + isLoading + "|" + (av != null ? av.PendingApprovalToolName : "");
+                fpOut = (ws ?? "") + "|" + (sess != null ? sess.Id : "") + "|" + msgs.Count + "|" + (lastMsg != null ? Convert.ToString(lastMsg["content"]).Length.ToString() : "0") + "|" + isLoading + "|" + (av != null ? av.PendingApprovalToolName : "") + "|" + activeDevPort;
                 return d;
             };
             var app = Application.Current;
@@ -1821,9 +2045,14 @@ namespace MicroCode.Views
             string activeId = AIConfig.Model;
             foreach (var cm in DotminiCloud.Models.Take(40))
             {
+                bool act = activeMode == "cloud" && string.Equals(cm.Id, activeId, StringComparison.OrdinalIgnoreCase);
+                string icon = InferBrandIconId(cm.Id, cm.Provider);
                 list.Add(new Dictionary<string, object> {
-                    { "id", cm.Id }, { "name", cm.Name }, { "mode", "cloud" }, { "provider", cm.Provider },
-                    { "providerIconId", cm.Provider }, { "selected", activeMode == "cloud" && cm.Id == activeId }
+                    { "group", "Dotmini Cloud · " + DotminiCloud.ProviderName(cm.Provider) },
+                    { "id", cm.Id }, { "modelId", cm.Id }, { "name", cm.Name },
+                    { "mode", "cloud" }, { "provider", cm.Provider }, { "iconId", icon }, { "providerIconId", icon },
+                    { "badge", !string.IsNullOrEmpty(cm.Tier) ? cm.Tier : "Cloud" },
+                    { "active", act }, { "selected", act }
                 });
             }
             foreach (var p in AIConfig.Catalog)
@@ -1831,16 +2060,23 @@ namespace MicroCode.Views
                 if (string.IsNullOrEmpty(AIConfig.KeyFor(p.Id))) continue;
                 foreach (var m in p.Models)
                 {
+                    bool act = activeMode == "direct" && AIConfig.SelectedProvider == p.Id && string.Equals(m, activeId, StringComparison.OrdinalIgnoreCase);
+                    string icon = InferBrandIconId(m, p.Id);
                     list.Add(new Dictionary<string, object> {
-                        { "id", m }, { "name", AIConfig.FormatModelName(m) }, { "mode", "direct" }, { "provider", p.Id },
-                        { "providerIconId", p.Id }, { "selected", activeMode == "direct" && AIConfig.SelectedProvider == p.Id && m == activeId }
+                        { "group", "BYOK · " + p.Name },
+                        { "id", m }, { "modelId", m }, { "name", AIConfig.FormatModelName(m) },
+                        { "mode", "direct" }, { "provider", p.Id }, { "iconId", icon }, { "providerIconId", icon },
+                        { "badge", "BYOK" }, { "active", act }, { "selected", act }
                     });
                 }
             }
+            string locModel = AIConfig.ModelFor("local");
+            bool locAct = activeMode == "local";
             list.Add(new Dictionary<string, object> {
-                { "id", AIConfig.ModelFor("local") }, { "name", "Local LLM · " + AIConfig.ModelFor("local") },
-                { "mode", "local" }, { "provider", "local" }, { "providerIconId", "ollama" },
-                { "selected", activeMode == "local" }
+                { "group", "Local LLM" },
+                { "id", locModel }, { "modelId", locModel }, { "name", "Local · " + locModel },
+                { "mode", "local" }, { "provider", "local" }, { "iconId", "local" }, { "providerIconId", "ollama" },
+                { "badge", "Local" }, { "active", locAct }, { "selected", locAct }
             });
             return list;
         }
@@ -1948,22 +2184,37 @@ namespace MicroCode.Views
         Dictionary<string, object> HandleGitStatus()
         {
             string ws = AppState.Shared.WorkspaceFolder;
-            if (string.IsNullOrEmpty(ws)) return new Dictionary<string, object> { { "ok", false }, { "error", "No workspace" } };
+            if (string.IsNullOrEmpty(ws)) return new Dictionary<string, object> { { "ok", false }, { "error", "No workspace open." } };
             string branch = RunProcess("git", "rev-parse --abbrev-ref HEAD", ws).Trim();
+            if (branch.StartsWith("fatal:", StringComparison.OrdinalIgnoreCase))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Not a git repository." } };
+            int ahead = 0, behind = 0;
+            string ab = RunProcess("git", "rev-list --left-right --count HEAD...@{u}", ws).Trim();
+            var abParts = ab.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (abParts.Length == 2) { int.TryParse(abParts[0], out ahead); int.TryParse(abParts[1], out behind); }
             string status = RunProcess("git", "status --porcelain", ws);
-            var changed = new List<Dictionary<string, object>>();
+            var files = new List<Dictionary<string, object>>();
             foreach (var raw in status.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 if (raw.Length < 4) continue;
-                changed.Add(new Dictionary<string, object> { { "status", raw.Substring(0, 2).Trim() }, { "path", raw.Substring(3).Trim() } });
+                char x = raw[0], y = raw[1];
+                string rel = raw.Substring(3).Trim().Trim('"');
+                bool staged = x != ' ' && x != '?';
+                string code = x == '?' ? "U" : (staged ? x.ToString() : y.ToString()).Trim();
+                if (code.Length == 0) code = "M";
+                files.Add(new Dictionary<string, object> { { "status", code }, { "path", rel }, { "staged", staged } });
             }
-            return new Dictionary<string, object> { { "ok", true }, { "branch", string.IsNullOrEmpty(branch) ? "HEAD" : branch }, { "changed", changed } };
+            return new Dictionary<string, object> {
+                { "ok", true }, { "branch", string.IsNullOrEmpty(branch) ? "HEAD" : branch },
+                { "ahead", ahead }, { "behind", behind }, { "files", files }, { "changed", files }
+            };
         }
 
-        Dictionary<string, object> HandleGitDiff(string relPath)
+        Dictionary<string, object> HandleGitDiff(string relPath, bool staged)
         {
             string ws = AppState.Shared.WorkspaceFolder ?? Environment.CurrentDirectory;
-            string args = string.IsNullOrEmpty(relPath) ? "diff" : ("diff -- \"" + relPath.Replace("\"", "") + "\"");
+            string flag = staged ? "diff --cached" : "diff";
+            string args = string.IsNullOrEmpty(relPath) ? flag : (flag + " -- \"" + relPath.Replace("\"", "") + "\"");
             return new Dictionary<string, object> { { "ok", true }, { "diff", RunProcess("git", args, ws) } };
         }
 
@@ -1971,17 +2222,28 @@ namespace MicroCode.Views
         {
             string ws = AppState.Shared.WorkspaceFolder;
             if (string.IsNullOrEmpty(ws)) return new Dictionary<string, object> { { "ok", false }, { "error", "No workspace" } };
+            string targetPath = (DJ.Str(body, "path") ?? "").Replace("\"", "");
             string outText = "";
             if (action == "pull") outText = RunProcess("git", "pull", ws);
             else if (action == "push") outText = RunProcess("git", "push", ws);
             else if (action == "stage_all") outText = RunProcess("git", "add -A", ws);
+            else if (action == "stage" && targetPath.Length > 0) outText = RunProcess("git", "add -- \"" + targetPath + "\"", ws);
+            else if (action == "unstage" && targetPath.Length > 0) outText = RunProcess("git", "reset HEAD -- \"" + targetPath + "\"", ws);
+            else if (action == "revert" && targetPath.Length > 0) outText = RunProcess("git", "checkout -- \"" + targetPath + "\"", ws);
+            else if (action == "ai-message")
+            {
+                string st = RunProcess("git", "status --short", ws).Trim();
+                int count = st.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Length;
+                string suggested = count == 0 ? "chore: update workspace" : ("chore: update " + count + " workspace file" + (count == 1 ? "" : "s"));
+                return new Dictionary<string, object> { { "ok", true }, { "message", suggested } };
+            }
             else if (action == "commit")
             {
                 string msg = (DJ.Str(body, "message") ?? "Update from Mobile Connect").Replace("\"", "\\\"");
                 RunProcess("git", "add -A", ws);
                 outText = RunProcess("git", "commit -m \"" + msg + "\"", ws);
             }
-            return new Dictionary<string, object> { { "ok", true }, { "output", outText } };
+            return new Dictionary<string, object> { { "ok", true }, { "message", string.IsNullOrEmpty(outText) ? ("git " + action + " completed.") : outText }, { "output", outText } };
         }
 
         List<Dictionary<string, object>> DiscoverQuickScripts()
@@ -1994,11 +2256,12 @@ namespace MicroCode.Views
             {
                 var o = DJ.Obj(File.ReadAllText(pkg));
                 var sc = DJ.Child(o, "scripts");
-                if (sc != null) foreach (var kv in sc) list.Add(new Dictionary<string, object> { { "label", "npm run " + kv.Key }, { "command", "npm run " + kv.Key } });
+                if (sc != null) foreach (var kv in sc) list.Add(new Dictionary<string, object> { { "label", "npm run " + kv.Key }, { "cmd", "npm run " + kv.Key }, { "command", "npm run " + kv.Key } });
             }
-            if (File.Exists(Path.Combine(ws, "build.cmd"))) list.Add(new Dictionary<string, object> { { "label", "build.cmd" }, { "command", "build.cmd" } });
-            if (File.Exists(Path.Combine(ws, "go.mod"))) list.Add(new Dictionary<string, object> { { "label", "go test ./..." }, { "command", "go test ./..." } });
-            if (File.Exists(Path.Combine(ws, "Cargo.toml"))) list.Add(new Dictionary<string, object> { { "label", "cargo test" }, { "command", "cargo test" } });
+            if (File.Exists(Path.Combine(ws, "build.cmd"))) list.Add(new Dictionary<string, object> { { "label", "build.cmd" }, { "cmd", "build.cmd" }, { "command", "build.cmd" } });
+            if (File.Exists(Path.Combine(ws, "go.mod"))) list.Add(new Dictionary<string, object> { { "label", "go test ./..." }, { "cmd", "go test ./..." }, { "command", "go test ./..." } });
+            if (File.Exists(Path.Combine(ws, "Cargo.toml"))) list.Add(new Dictionary<string, object> { { "label", "cargo test" }, { "cmd", "cargo test" }, { "command", "cargo test" } });
+            if (File.Exists(Path.Combine(ws, "CMakeLists.txt"))) list.Add(new Dictionary<string, object> { { "label", "cmake --build build" }, { "cmd", "cmake --build build" }, { "command", "cmake --build build" } });
             return list;
         }
 
@@ -2006,15 +2269,74 @@ namespace MicroCode.Views
         {
             if (string.IsNullOrWhiteSpace(cmd)) return new Dictionary<string, object> { { "ok", false }, { "error", "Empty command" } };
             string ws = AppState.Shared.WorkspaceFolder ?? Environment.CurrentDirectory;
-            string res = RunProcess("cmd.exe", "/c " + cmd, ws);
-            return new Dictionary<string, object> { { "ok", true }, { "output", res } };
+            var sw = Stopwatch.StartNew();
+            int exitCode;
+            string res = RunProcessWithExit("cmd.exe", "/d /s /c \"" + cmd + "\"", ws, out exitCode);
+            sw.Stop();
+            return new Dictionary<string, object> {
+                { "ok", exitCode == 0 }, { "exitCode", exitCode }, { "durationMs", (int)sw.ElapsedMilliseconds }, { "output", res }
+            };
+        }
+
+        volatile bool _remoteRunWorking;
+        string _remoteRunStatus = "Ready";
+        string _remoteRunOutput = "";
+
+        List<Dictionary<string, object>> BuildRunDevices()
+        {
+            return new List<Dictionary<string, object>> {
+                new Dictionary<string, object> {
+                    { "id", "win-pc" }, { "name", Environment.MachineName + " (Windows x64)" },
+                    { "kind", "Windows PC" }, { "ready", true }, { "selected", true }
+                }
+            };
+        }
+
+        Dictionary<string, object> BuildRunStatus()
+        {
+            return new Dictionary<string, object> {
+                { "ok", true }, { "isWorking", _remoteRunWorking }, { "status", _remoteRunStatus }, { "outputTail", _remoteRunOutput }
+            };
+        }
+
+        Dictionary<string, object> StartWorkspaceRun(string deviceId)
+        {
+            if (_remoteRunWorking) return new Dictionary<string, object> { { "ok", true }, { "message", "Build/run already in progress." } };
+            var scripts = DiscoverQuickScripts();
+            string cmd = scripts.Count > 0 ? Convert.ToString(scripts[0]["cmd"]) : "dir";
+            _remoteRunWorking = true;
+            _remoteRunStatus = "Running " + cmd + "…";
+            _remoteRunOutput = "$ " + cmd + "\n";
+            Task.Run(() =>
+            {
+                try
+                {
+                    int ec;
+                    string outTxt = RunProcessWithExit("cmd.exe", "/d /s /c \"" + cmd + "\"", AppState.Shared.WorkspaceFolder ?? Environment.CurrentDirectory, out ec);
+                    _remoteRunOutput = "$ " + cmd + "\n" + outTxt;
+                    _remoteRunStatus = ec == 0 ? "Succeeded (exit 0)" : ("Failed (exit " + ec + ")");
+                }
+                catch (Exception ex) { _remoteRunStatus = "Error: " + ex.Message; }
+                finally { _remoteRunWorking = false; }
+            });
+            return new Dictionary<string, object> { { "ok", true }, { "message", "Started: " + cmd } };
         }
 
         Dictionary<string, object> BuildPreviewPortsPayload()
         {
+            string ws = AppState.Shared.WorkspaceFolder;
+            var ports = DetectActiveDevPorts();
+            int rec = ports.Count > 0 ? (int)ports[0]["port"] : 0;
+            bool hasLocal = HasLocalStaticPreview(ws);
             return new Dictionary<string, object> {
-                { "ok", true }, { "ports", new object[0] }, { "localPath", "/preview/local/" }
+                { "ok", true }, { "ports", ports }, { "recommendedPort", rec },
+                { "hasLocalStaticPreview", hasLocal }, { "localPreviewPath", "/preview/local/" }, { "localPath", "/preview/local/" }
             };
+        }
+
+        Dictionary<string, object> HandlePreviewStart()
+        {
+            return BuildPreviewPortsPayload();
         }
 
         byte[] HandlePreviewReverseProxy(string method, string rawTarget, Dictionary<string, string> hdrs, byte[] body)
@@ -2029,8 +2351,14 @@ namespace MicroCode.Views
                 if (!string.IsNullOrEmpty(ws))
                 {
                     string rel = sub.TrimStart('/').Split('?')[0];
+                    string baseDir = ws;
+                    if (!File.Exists(Path.Combine(ws, "index.html")))
+                    {
+                        if (File.Exists(Path.Combine(ws, "dist", "index.html"))) baseDir = Path.Combine(ws, "dist");
+                        else if (File.Exists(Path.Combine(ws, "public", "index.html"))) baseDir = Path.Combine(ws, "public");
+                    }
                     if (rel.Length == 0) rel = "index.html";
-                    string full = Path.GetFullPath(Path.Combine(ws, rel.Replace('/', '\\')));
+                    string full = Path.GetFullPath(Path.Combine(baseDir, rel.Replace('/', '\\')));
                     if (full.StartsWith(Path.GetFullPath(ws), StringComparison.OrdinalIgnoreCase) && File.Exists(full))
                         return MakeHttp("200 OK", MimeFromExt(full), File.ReadAllBytes(full));
                 }
@@ -2055,24 +2383,35 @@ namespace MicroCode.Views
 
         static string RunProcess(string file, string args, string cwd)
         {
+            int unused;
+            return RunProcessWithExit(file, args, cwd, out unused);
+        }
+
+        static string RunProcessWithExit(string file, string args, string cwd, out int exitCode)
+        {
+            exitCode = -1;
             try
             {
-                var p = new Process
+                var psi = new ProcessStartInfo(file, args)
                 {
-                    StartInfo = new ProcessStartInfo(file, args)
-                    {
-                        WorkingDirectory = cwd,
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        CreateNoWindow = true
-                    }
+                    WorkingDirectory = cwd,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
                 };
-                p.Start();
-                string stdout = p.StandardOutput.ReadToEnd();
-                string stderr = p.StandardError.ReadToEnd();
-                p.WaitForExit(15000);
-                return (stdout + "\n" + stderr).Trim();
+                string freshPath = AgentRunner.BuildWindowsShellPath();
+                if (!string.IsNullOrEmpty(freshPath)) psi.EnvironmentVariables["PATH"] = freshPath;
+                using (var p = Process.Start(psi))
+                {
+                    var o = p.StandardOutput.ReadToEndAsync();
+                    var e = p.StandardError.ReadToEndAsync();
+                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return "Command timed out after 15s."; }
+                    exitCode = p.ExitCode;
+                    return (o.Result + (e.Result.Length > 0 ? "\n" + e.Result : "")).Trim();
+                }
             }
             catch (Exception ex) { return ex.Message; }
         }
@@ -2122,10 +2461,24 @@ namespace MicroCode.Views
 
         static byte[] MakeSvgProviderIcon(string id)
         {
-            string lbl = (id ?? "MC").Trim().ToUpperInvariant();
-            if (lbl.Length > 2) lbl = lbl.Substring(0, 2);
-            if (lbl.Length == 0) lbl = "MC";
-            string svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\" viewBox=\"0 0 40 40\"><rect width=\"40\" height=\"40\" rx=\"10\" fill=\"#1b1b20\" stroke=\"#303038\"/><text x=\"20\" y=\"25\" text-anchor=\"middle\" fill=\"#ededf0\" font-family=\"Segoe UI,sans-serif\" font-size=\"14\" font-weight=\"600\">" + WebUtility.HtmlEncode(lbl) + "</text></svg>";
+            string k = (id ?? "microcode").Trim().ToLowerInvariant();
+            string bg = "#1b1b20", fg = "#ededf0", lbl = "MC";
+            if (k.Contains("anthropic") || k.Contains("claude")) { bg = "#d97757"; fg = "#ffffff"; lbl = "A\\"; }
+            else if (k.Contains("openai") || k.Contains("chatgpt") || k.Contains("codex")) { bg = "#10a37f"; fg = "#ffffff"; lbl = "OA"; }
+            else if (k.Contains("gemini") || k.Contains("google")) { bg = "#4285f4"; fg = "#ffffff"; lbl = "G"; }
+            else if (k.Contains("deepseek")) { bg = "#4d6bfe"; fg = "#ffffff"; lbl = "DS"; }
+            else if (k.Contains("glm") || k.Contains("zhipu")) { bg = "#3b82f6"; fg = "#ffffff"; lbl = "Z"; }
+            else if (k.Contains("qwen")) { bg = "#6366f1"; fg = "#ffffff"; lbl = "Q"; }
+            else if (k.Contains("grok")) { bg = "#18181b"; fg = "#ffffff"; lbl = "X"; }
+            else if (k.Contains("local") || k.Contains("ollama")) { bg = "#27272a"; fg = "#e4e4e7"; lbl = "LO"; }
+            else if (k.Contains("omni") || k.Contains("dotmini") || k.Contains("microcode")) { bg = "#141417"; fg = "#ffffff"; lbl = "M"; }
+            else
+            {
+                lbl = k.ToUpperInvariant();
+                if (lbl.Length > 2) lbl = lbl.Substring(0, 2);
+                if (lbl.Length == 0) lbl = "MC";
+            }
+            string svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\" viewBox=\"0 0 40 40\"><rect width=\"40\" height=\"40\" rx=\"10\" fill=\"" + bg + "\" stroke=\"rgba(255,255,255,0.14)\"/><text x=\"20\" y=\"25\" text-anchor=\"middle\" fill=\"" + fg + "\" font-family=\"-apple-system,Segoe UI,sans-serif\" font-size=\"15\" font-weight=\"700\">" + WebUtility.HtmlEncode(lbl) + "</text></svg>";
             return MakeHttp("200 OK", "image/svg+xml; charset=utf-8", Encoding.UTF8.GetBytes(svg));
         }
 
@@ -2145,92 +2498,24 @@ namespace MicroCode.Views
 
         static string BuildPinUnlockHtml()
         {
-            return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1\"><title>MicroCode Companion</title>" +
-                "<style>body{background:#09090b;color:#f4f4f5;font-family:-apple-system,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;min-height:92vh;margin:0;padding:24px;text-align:center}" +
-                ".card{width:100%;max-width:360px;background:#121215;border:1px solid rgba(255,255,255,.1);border-radius:14px;padding:26px}" +
-                "input{width:100%;box-sizing:border-box;background:#09090b;color:#fff;border:1px solid rgba(255,255,255,.16);border-radius:9px;padding:10px;font-size:20px;font-family:monospace;letter-spacing:.26em;text-align:center;outline:none;margin-bottom:8px}" +
-                "button{width:100%;background:#f4f4f5;color:#09090b;border:none;border-radius:9px;padding:10px;font-size:13.5px;font-weight:600;cursor:pointer}#err{color:#f87171;font-size:12px;margin-top:8px}</style></head>" +
-                "<body><div class=\"card\"><h3>Unlock MicroCode Mobile</h3><p style=\"color:#a1a1aa;font-size:13px\">Enter the 6-digit Pairing PIN from Settings &rarr; Connect with Phone:</p>" +
-                "<input id=\"pinBox\" type=\"tel\" inputmode=\"numeric\" maxlength=\"7\" placeholder=\"000 000\"><button onclick=\"unlock()\">Unlock</button><div id=\"err\"></div></div>" +
-                "<script>async function unlock(){const pin=document.getElementById('pinBox').value.replace(/\\D/g,'');const err=document.getElementById('err');if(pin.length!==6){err.textContent='Enter 6 digits';return;}const r=await fetch('/api/pair/verify-pin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin})});const j=await r.json();if(j&&j.ok)location.href='/';else err.textContent=(j&&j.error)||'Invalid PIN';}</script></body></html>";
+            return PhoneCompanionPortal.PinUnlock;
         }
 
-        static string BuildPendingApprovalHtml(ConnectedPhoneDevice d)
+        static string BuildPendingApprovalHtml(ConnectedPhoneDevice d, string tokenValue)
         {
-            return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"refresh\" content=\"3\"><title>Waiting Approval</title>" +
-                "<style>body{background:#09090b;color:#f4f4f5;font-family:-apple-system,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;min-height:90vh;margin:0;text-align:center;padding:24px}.card{max-width:340px;background:#121215;border:1px solid rgba(255,255,255,.1);border-radius:14px;padding:24px}</style></head>" +
-                "<body><div class=\"card\"><h3>Approval Requested</h3><p style=\"color:#a1a1aa;font-size:13px\">Click <b>Approve</b> for <b>" + WebUtility.HtmlEncode(d.Name) + "</b> (" + WebUtility.HtmlEncode(d.IpAddress) + ") inside MicroCode on your PC.</p></div></body></html>";
+            return PhoneCompanionPortal.PendingApproval
+                .Replace("{{DEVICE_NAME}}", WebUtility.HtmlEncode(d.Name ?? "Mobile Browser"))
+                .Replace("{{DEVICE_IP}}", WebUtility.HtmlEncode(d.IpAddress ?? ""))
+                .Replace("{{TOKEN}}", tokenValue ?? "");
         }
 
         static string BuildCompanionHtml(string tokenValue)
         {
-            return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover\">" +
-                "<meta name=\"apple-mobile-web-app-capable\" content=\"yes\"><meta name=\"theme-color\" content=\"#141417\"><link rel=\"manifest\" href=\"/manifest.json\"><link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">" +
-                "<title>MicroCode AI</title><style>" +
-                ":root{--bg:#0d0d0f;--panel:#141417;--surface:#1b1b20;--border:rgba(255,255,255,.08);--text:#ededf0;--secondary:#9898a0;--muted:#686870;--green:#22c55e;--mono:ui-monospace,Consolas,monospace;--sans:-apple-system,Segoe UI,Inter,sans-serif}" +
-                "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);display:flex;flex-direction:column;height:100dvh;overflow:hidden}" +
-                "header{padding:max(8px,env(safe-area-inset-top)) 10px 8px;background:var(--panel);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:6px}" +
-                ".pill{background:var(--surface);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:5px 9px;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;max-width:45vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +
-                "#chat{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:10px}" +
-                ".turn-user{align-self:flex-end;background:#24242b;border:1px solid var(--border);padding:10px 13px;border-radius:12px;max-width:86%;font-size:14px;white-space:pre-wrap;word-break:break-word}" +
-                ".turn-assistant{align-self:flex-start;background:var(--panel);border:1px solid var(--border);padding:11px 13px;border-radius:12px;max-width:94%;font-size:14px;line-height:1.5;white-space:pre-wrap;word-break:break-word}" +
-                ".hdr{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--secondary);margin-bottom:5px}" +
-                ".card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin:0 12px 6px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}" +
-                "footer{padding:8px 10px max(10px,env(safe-area-inset-bottom));background:var(--panel);border-top:1px solid var(--border);display:flex;gap:6px;align-items:flex-end}" +
-                "textarea{flex:1;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:9px 11px;font-size:14px;resize:none;font-family:inherit;outline:none;max-height:120px}" +
-                ".btn{background:var(--text);color:var(--bg);border:none;border-radius:9px;padding:8px 13px;font-weight:600;font-size:13px;cursor:pointer}" +
-                ".btn-sec{background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:5px 9px;font-size:11.5px;cursor:pointer}" +
-                ".modal{position:fixed;inset:0;background:rgba(0,0,0,.65);display:none;align-items:flex-end;justify-content:center;z-index:50}" +
-                ".sheet{width:100%;max-width:560px;max-height:76vh;background:var(--panel);border-top:1px solid var(--border);border-radius:14px 14px 0 0;padding:14px;overflow-y:auto;display:flex;flex-direction:column;gap:8px}" +
-                "</style></head><body>" +
-                "<header><div style=\"display:flex;align-items:center;gap:6px;min-width:0\">" +
-                "<span id=\"connDot\" style=\"width:8px;height:8px;border-radius:50%;background:#22c55e;flex-shrink:0\"></span>" +
-                "<button class=\"pill\" onclick=\"openWsModal()\"><span id=\"wsLbl\">Workspace</span></button>" +
-                "</div><div style=\"display:flex;align-items:center;gap:6px\">" +
-                "<button class=\"pill\" onclick=\"openModelModal()\"><span id=\"modelLbl\">Model</span></button>" +
-                "<button class=\"btn-sec\" onclick=\"openToolsModal()\">Tools</button></div></header>" +
-                "<div id=\"banners\"></div><div id=\"chat\"></div>" +
-                "<footer><input id=\"fileInp\" type=\"file\" multiple style=\"display:none\" onchange=\"stageFiles(this.files)\"><button class=\"btn-sec\" onclick=\"document.getElementById('fileInp').click()\">+</button>" +
-                "<textarea id=\"promptInput\" rows=\"1\" placeholder=\"Message MicroCode…\"></textarea>" +
-                "<button id=\"stopBtn\" class=\"btn-sec\" style=\"display:none\" onclick=\"api('/api/stop',{})\">Stop</button>" +
-                "<button id=\"sendBtn\" class=\"btn\" onclick=\"sendPrompt()\">Send</button></footer>" +
-                "<div id=\"wsModal\" class=\"modal\" onclick=\"if(event.target===this)this.style.display='none'\"><div class=\"sheet\"><div style=\"display:flex;justify-content:space-between;align-items:center\"><b>Workspaces &amp; Chats</b><button class=\"btn-sec\" onclick=\"api('/api/session/new',{}).then(()=>{document.getElementById('wsModal').style.display='none';pollState();})\">+ New Chat</button></div><div id=\"wsBody\"></div></div></div>" +
-                "<div id=\"modelModal\" class=\"modal\" onclick=\"if(event.target===this)this.style.display='none'\"><div class=\"sheet\"><b>Select Model</b><div id=\"modelBody\"></div></div></div>" +
-                "<div id=\"toolsModal\" class=\"modal\" onclick=\"if(event.target===this)this.style.display='none'\"><div class=\"sheet\"><b>PC Tools (Git · Terminal · Files)</b>" +
-                "<div style=\"display:flex;gap:6px\"><input id=\"cmdInp\" placeholder=\"Command (e.g. git status)\" style=\"flex:1;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px\"><button class=\"btn-sec\" onclick=\"runTerm()\">Run</button></div>" +
-                "<pre id=\"toolOut\" style=\"background:#09090b;padding:10px;border-radius:8px;font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;margin:0\"></pre>" +
-                "<div style=\"display:flex;gap:6px\"><button class=\"btn-sec\" onclick=\"gitAct('pull')\">git pull</button><button class=\"btn-sec\" onclick=\"gitAct('push')\">git push</button><button class=\"btn-sec\" onclick=\"searchFiles()\">Browse Files</button></div></div></div>" +
-                "<script>" +
-                "const TOKEN = \"" + tokenValue + "\";" +
-                "const CACHE_KEY='mc_cached_state_v1', OUTBOX_KEY='mc_outbox_queue_v1';" +
-                "let sseConnected=false, failCount=0, lastKey='', lastState=null, staged=[];" +
-                "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
-                "async function api(p,b){const sep=p.includes('?')?'&':'?';const r=await fetch(p+sep+'token='+encodeURIComponent(TOKEN),{method:b?'POST':'GET',headers:{'Content-Type':'application/json','X-Companion-Token':TOKEN},body:b?JSON.stringify(b):undefined});return r.json();}" +
-                "function loadOutbox(){try{return JSON.parse(localStorage.getItem(OUTBOX_KEY)||'[]')||[];}catch(_){return[];}}" +
-                "function saveOutbox(x){try{localStorage.setItem(OUTBOX_KEY,JSON.stringify(x||[]));}catch(_){}}" +
-                "async function flushOutbox(){const q=loadOutbox();if(!q.length)return;const rem=[];for(let i=0;i<q.length;i++){try{const res=await api('/api/send',q[i]);if(!res||!res.ok)rem.push(q[i]);}catch(_){for(let j=i;j<q.length;j++)rem.push(q[j]);break;}}saveOutbox(rem);pollState();}" +
-                "function stageFiles(files){for(const f of files){const fr=new FileReader();fr.onload=()=>{const b64=String(fr.result||'').split(',')[1]||'';staged.push({name:f.name,mimeType:f.type||'application/octet-stream',dataBase64:b64});};fr.readAsDataURL(f);}}" +
-                "function applyState(s){lastState=s;failCount=0;try{localStorage.setItem(CACHE_KEY,JSON.stringify(s));}catch(_){}document.getElementById('connDot').style.background='#22c55e';" +
-                "document.getElementById('wsLbl').textContent=(s.workspace||'Workspace')+' · '+(s.sessionTitle||'Chat');document.getElementById('modelLbl').textContent=s.modelLabel||'Model';" +
-                "document.getElementById('stopBtn').style.display=s.isLoading?'inline-block':'none';" +
-                "let bHtml='';if(s.pendingTool)bHtml+='<div class=\"card\"><span>Approve <b>'+esc(s.pendingTool.toolName)+'</b>?</span><div style=\"display:flex;gap:6px\"><button class=\"btn-sec\" onclick=\"api(\\'/api/tool/reject\\',{})\">Deny</button><button class=\"btn\" onclick=\"api(\\'/api/tool/approve\\',{})\">Allow</button></div></div>';" +
-                "if(s.plan&&s.plan.state==='pending')bHtml+='<div class=\"card\"><span>Plan Ready</span><div style=\"display:flex;gap:6px\"><button class=\"btn-sec\" onclick=\"api(\\'/api/plan/reject\\',{})\">Reject</button><button class=\"btn\" onclick=\"api(\\'/api/plan/approve\\',{})\">Proceed</button></div></div>';" +
-                "document.getElementById('banners').innerHTML=bHtml;" +
-                "const q=loadOutbox();const key=JSON.stringify(s.messages||[])+'|'+JSON.stringify(q);if(key!==lastKey){lastKey=key;const msgs=(s.messages||[]).slice();for(const x of q)msgs.push({role:'user',content:x.prompt+'\\n[queued offline]'});" +
-                "const el=document.getElementById('chat');el.innerHTML=msgs.map(m=>m.role==='user'?('<div class=\"turn-user\">'+esc(m.content)+'</div>'):('<div class=\"turn-assistant\"><div class=\"hdr\"><span>'+esc(m.modelLabel||s.modelLabel||'')+'</span></div>'+esc(m.content)+'</div>')).join('');el.scrollTop=el.scrollHeight;}}" +
-                "async function sendPrompt(){const inp=document.getElementById('promptInput');const t=inp.value.trim();if(!t&&!staged.length)return;const atts=staged.slice();staged=[];inp.value='';try{const r=await api('/api/send',{prompt:t,attachments:atts});if(!r||!r.ok)throw 0;pollState();}catch(_){const q=loadOutbox();q.push({prompt:t,attachments:atts});saveOutbox(q);if(lastState)applyState(lastState);}}" +
-                "async function pollState(){try{const s=await api('/api/state');applyState(s);if(loadOutbox().length)flushOutbox();}catch(_){failCount++;if(!sseConnected&&failCount>=3)document.getElementById('connDot').style.background='#f59e0b';}}" +
-                "function connectSSE(){if(typeof EventSource==='undefined')return;try{const es=new EventSource('/api/stream?token='+encodeURIComponent(TOKEN));es.onopen=()=>{sseConnected=true;flushOutbox();};es.onmessage=(e)=>{try{applyState(JSON.parse(e.data));}catch(_){}};es.onerror=()=>{sseConnected=false;es.close();setTimeout(connectSSE,1100);};}catch(_){}}" +
-                "function openWsModal(){document.getElementById('wsModal').style.display='flex';const wb=document.getElementById('wsBody');const ws=(lastState&&lastState.workspaces)||[];wb.innerHTML=ws.map(w=>'<div><b>'+esc(w.name)+'</b>'+(w.chats||[]).map(c=>'<div style=\"padding:6px;border-bottom:1px solid var(--border);cursor:pointer\" onclick=\"api(\\'/api/session/switch\\',{sessionId:\\''+esc(c.id)+'\\'}).then(()=>{document.getElementById(\\'wsModal\\').style.display=\\'none\\';pollState();})\">'+esc(c.name)+'</div>').join('')+'</div>').join('');}" +
-                "async function openModelModal(){document.getElementById('modelModal').style.display='flex';const res=await api('/api/models');const ms=(res&&res.models)||[];document.getElementById('modelBody').innerHTML=ms.map(m=>'<div style=\"padding:8px;border-bottom:1px solid var(--border);cursor:pointer\" onclick=\"api(\\'/api/model/select\\',{mode:\\''+esc(m.mode)+'\\',provider:\\''+esc(m.provider)+'\\',modelId:\\''+esc(m.id)+'\\'}).then(()=>{document.getElementById(\\'modelModal\\').style.display=\\'none\\';pollState();})\"><b>'+esc(m.name)+'</b> <span style=\"color:var(--secondary);font-size:11px\">('+esc(m.provider)+')</span></div>').join('');}" +
-                "function openToolsModal(){document.getElementById('toolsModal').style.display='flex';}" +
-                "async function runTerm(){const c=document.getElementById('cmdInp').value;const r=await api('/api/terminal/exec',{command:c});document.getElementById('toolOut').textContent=(r&&r.output)||'';}" +
-                "async function gitAct(a){const r=await api('/api/git/action',{action:a});document.getElementById('toolOut').textContent=(r&&r.output)||'Done';}" +
-                "async function searchFiles(){const r=await api('/api/files/search?q=');document.getElementById('toolOut').textContent=((r&&r.files)||[]).map(f=>f.path).join('\\n');}" +
-                "if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});" +
-                "window.addEventListener('online',flushOutbox);try{const cr=localStorage.getItem(CACHE_KEY);if(cr)applyState(JSON.parse(cr));}catch(_){}" +
-                "connectSSE();pollState();setInterval(()=>{if(!document.hidden&&!sseConnected)pollState();},1500);" +
-                "</script></body></html>";
+            return PhoneCompanionPortal.Companion
+                .Replace("{{BRAND_TITLE}}", "MicroCode AI")
+                .Replace("{{TOKEN}}", tokenValue ?? "")
+                .Replace("{{API_KEY}}", tokenValue ?? "")
+                .Replace("{{NODE_NAME}}", WebUtility.HtmlEncode(Environment.MachineName ?? "Windows PC"));
         }
     }
 }
