@@ -199,9 +199,9 @@ namespace MicroCode.Views
                     new Dictionary<string, object> { { "connection", P("string", "Path to .sqlite/.db or connection string") }, { "sql", P("string", "SQL query") } }, "connection", "sql")
             };
             list.Add(Tool("shell", readOnly
-                    ? "Run a READ-ONLY command in the workspace on Windows (cmd.exe /c): dir, type, findstr, where, tree, git status / diff / log / show. Commands that change files or state are refused until the plan is approved."
-                    : "Run a command in the workspace on Windows (cmd.exe /c). Returns the exit code and output. Use it for builds, tests, git and package managers; never for interactive programs.",
-                new Dictionary<string, object> { { "command", P("string", "Command line to execute.") }, { "timeout_seconds", P("integer", "Kill the command after this many seconds (default 120, max 600).") } }, "command"));
+                    ? "Run a READ-ONLY command in the workspace on Windows (cmd.exe with fresh Machine+User PATH and installed dev toolchains already loaded): dir, type, findstr, where, tree, git status / diff / log / show. Commands that change files or state are refused until the plan is approved."
+                    : "Run a command in the workspace on Windows (cmd.exe with fresh Machine+User PATH and installed dev toolchains such as MinGW/MSYS2/CMake/Git/Node/Python/Cargo/dotnet already loaded; supports optional cwd and multi-line commands). Returns exit code and output. Never wrap commands in PowerShell just to reload PATH.",
+                new Dictionary<string, object> { { "command", P("string", "Command line (or multi-line Windows batch commands) to execute.") }, { "cwd", P("string", "Optional working directory relative to the workspace root.") }, { "timeout_seconds", P("integer", "Kill the command after this many seconds (default 120, max 600).") } }, "command"));
             if (!readOnly)
             {
                 list.Add(Tool("file_write", "Create a new file or overwrite an existing one with the complete new content.",
@@ -998,42 +998,46 @@ namespace MicroCode.Views
                 ? AIReasoning.OpenAIReasoningEffortValue(ep.Model, effort)
                 : null;
 
-            for (int compatPass = 0; compatPass < 4; compatPass++)
+            int maxTokOverride = MaxTokens(ep.Model);
+            for (int compatPass = 0; compatPass < 6; compatPass++)
             {
                 try
                 {
-                    return await StreamTurnOnce(ep, system, msgs, schemas, xml, sessionId, cb, ct, effort, useThinking, useOutputConfig, useMaxCompletion, oaEffort);
+                    return await StreamTurnOnce(ep, system, msgs, schemas, xml, sessionId, cb, ct, effort, useThinking, useOutputConfig, useMaxCompletion, oaEffort, maxTokOverride);
                 }
                 catch (AIException ex)
                 {
-                    if (ex.Status != 400 || compatPass >= 3) throw;
+                    if (ex.Status != 400 || compatPass >= 5) throw;
                     if (anthropic)
                     {
                         if (useOutputConfig) { useOutputConfig = false; continue; }
                         if (useThinking) { useThinking = false; continue; }
+                        if (maxTokOverride > 8192) { maxTokOverride = 8192; continue; }
                     }
                     else
                     {
                         if (oaEffort == "xhigh") { oaEffort = "high"; continue; }
                         if (oaEffort != null) { oaEffort = null; continue; }
                         if (useMaxCompletion) { useMaxCompletion = false; continue; }
+                        if (maxTokOverride > 8192) { maxTokOverride = 8192; continue; }
+                        if (maxTokOverride > 0) { maxTokOverride = 0; continue; }
                     }
                     throw;
                 }
             }
-            return await StreamTurnOnce(ep, system, msgs, schemas, xml, sessionId, cb, ct, effort, false, false, false, null);
+            return await StreamTurnOnce(ep, system, msgs, schemas, xml, sessionId, cb, ct, effort, false, false, false, null, 0);
         }
 
         static async Task<Turn> StreamTurnOnce(
             AIEndpoint ep, string system, List<object> msgs, List<Dictionary<string, object>> schemas, bool xml, string sessionId,
             AgentCallbacks cb, CancellationToken ct,
-            AIReasoningEffort effort, bool useThinking, bool useOutputConfig, bool useMaxCompletion, string oaEffort)
+            AIReasoningEffort effort, bool useThinking, bool useOutputConfig, bool useMaxCompletion, string oaEffort, int maxTok)
         {
             bool anthropic = ep.Format == "anthropic";
             List<object> sendMsgs;
             string sysText = ApplyPromptLayout(system, msgs, anthropic, out sendMsgs);
             string sys = xml && schemas != null ? sysText + "\n\n" + XmlInstructions(schemas) : sysText;
-            int maxTok = MaxTokens(ep.Model);
+            if (anthropic && maxTok <= 0) maxTok = 8192;
             HttpRequestMessage req;
             if (anthropic)
             {
@@ -1062,7 +1066,8 @@ namespace MicroCode.Views
                 var all = new List<object> { new Dictionary<string, object> { { "role", "system" }, { "content", sys } } };
                 all.AddRange(sendMsgs);
                 var body = new Dictionary<string, object> { { "model", ep.Model }, { "messages", all }, { "stream", true } };
-                if (useMaxCompletion) body["max_completion_tokens"] = maxTok;
+                if (useMaxCompletion && maxTok > 0) body["max_completion_tokens"] = maxTok;
+                else if (!useMaxCompletion && maxTok > 0) body["max_tokens"] = maxTok;
                 if (!string.IsNullOrEmpty(oaEffort)) body["reasoning_effort"] = oaEffort;
                 if (schemas != null && !xml) body["tools"] = schemas.Select(s => new Dictionary<string, object> { { "type", "function" }, { "function", s } }).ToList();
                 // OpenAI prompt caching: a stable per-conversation routing key (only api.openai.com accepts the field)
@@ -1647,44 +1652,82 @@ namespace MicroCode.Views
                     string text = before.Replace("\r\n", "\n");
                     string oldS = Arg(a, "old_string").Replace("\r\n", "\n"), newS = Arg(a, "new_string").Replace("\r\n", "\n");
                     if (oldS.Length == 0) return "Error: old_string is empty.";
-                    int count = Regex.Matches(text, Regex.Escape(oldS)).Count;
-                    if (count == 0) return "Error: old_string was not found in " + Arg(a, "path") + ". Read the file again and copy the exact text (including indentation).";
                     bool all = Arg(a, "replace_all").ToLowerInvariant() == "true";
-                    if (count > 1 && !all) return "Error: old_string matches " + count + " places in " + Arg(a, "path") + ". Include more surrounding lines to make it unique, or set replace_all.";
-                    string after = all ? text.Replace(oldS, newS) : ReplaceFirst(text, oldS, newS);
+                    string after;
+                    int appliedCount = 1;
+                    if (all)
+                    {
+                        int count = Regex.Matches(text, Regex.Escape(oldS)).Count;
+                        if (count == 0) return "Error: old_string was not found in " + Arg(a, "path") + ". Read the file again and copy the exact text (including indentation).";
+                        after = text.Replace(oldS, newS);
+                        appliedCount = count;
+                    }
+                    else
+                    {
+                        var sm = SmartReplace(text, oldS, newS);
+                        if (sm.Count == 0) return "Error: old_string was not found in " + Arg(a, "path") + ". Read the file again and copy the exact text (including indentation).";
+                        if (sm.Count > 1) return "Error: old_string matches " + sm.Count + " places in " + Arg(a, "path") + ". Include more surrounding lines to make it unique, or set replace_all.";
+                        after = sm.Content;
+                    }
                     Checkpoint(step, sessionId, f, before);
                     File.WriteAllText(f, crlf ? after.Replace("\n", "\r\n") : after, new UTF8Encoding(false));
                     FileFreshness.NoteObserved(f);
                     SaveAfter(step, sessionId, crlf ? after.Replace("\n", "\r\n") : after);
                     Diff(oldS, newS, step);
                     Reload(f, after);
-                    return "Edited " + Arg(a, "path") + " (+" + step.Added + " -" + step.Removed + (all && count > 1 ? ", " + count + " replacements" : "") + ").";
+                    return "Edited " + Arg(a, "path") + " (+" + step.Added + " -" + step.Removed + (all && appliedCount > 1 ? ", " + appliedCount + " replacements" : "") + ").";
                 }
                 case "shell":
                 {
-                    string ws = Resolve(".");
+                    string rawCwd = Arg(a, "cwd").Trim();
+                    string ws = rawCwd.Length > 0 ? Resolve(rawCwd) : Resolve(".");
+                    if (!Directory.Exists(ws)) return "Error: working directory not found: " + rawCwd;
                     int timeout = 120; int.TryParse(Arg(a, "timeout_seconds"), out timeout); timeout = Math.Max(5, Math.Min(600, timeout == 0 ? 120 : timeout));
-                    var psi = new ProcessStartInfo("cmd.exe", "/d /s /c \"" + Arg(a, "command") + "\"") { WorkingDirectory = ws, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
+                    string cmd = Arg(a, "command") ?? "";
+                    bool multiline = cmd.IndexOf('\n') >= 0 || cmd.IndexOf('\r') >= 0;
+                    string tempBatch = null;
+                    string shellArgs;
+                    if (multiline)
+                    {
+                        tempBatch = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "microcode_cmd_" + Guid.NewGuid().ToString("N") + ".cmd");
+                        string norm = cmd.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n");
+                        File.WriteAllText(tempBatch, "@echo off\r\nchcp 65001 >nul\r\n" + norm + "\r\n", new UTF8Encoding(false));
+                        shellArgs = "/d /c \"" + tempBatch + "\"";
+                    }
+                    else
+                    {
+                        shellArgs = "/d /s /c \"" + cmd + "\"";
+                    }
+                    var psi = new ProcessStartInfo("cmd.exe", shellArgs) { WorkingDirectory = ws, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
+                    string freshPath = BuildWindowsShellPath();
+                    if (!string.IsNullOrEmpty(freshPath)) psi.EnvironmentVariables["PATH"] = freshPath;
                     psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
                     psi.EnvironmentVariables["PYTHONUTF8"] = "1";
-                    using (var proc = Process.Start(psi))
+                    try
                     {
-                        try { proc.StandardInput.Close(); } catch { }
-                        var o = proc.StandardOutput.ReadToEndAsync(); var e = proc.StandardError.ReadToEndAsync();
-                        var sw = Stopwatch.StartNew();
-                        while (!proc.WaitForExit(200))
+                        using (var proc = Process.Start(psi))
                         {
-                            if (ct.IsCancellationRequested || sw.Elapsed.TotalSeconds > timeout)
+                            try { proc.StandardInput.Close(); } catch { }
+                            var o = proc.StandardOutput.ReadToEndAsync(); var e = proc.StandardError.ReadToEndAsync();
+                            var sw = Stopwatch.StartNew();
+                            while (!proc.WaitForExit(200))
                             {
-                                try { Process.Start(new ProcessStartInfo("taskkill", "/T /F /PID " + proc.Id) { CreateNoWindow = true, UseShellExecute = false }).WaitForExit(3000); } catch { }
-                                ct.ThrowIfCancellationRequested();
-                                return "Error: command timed out after " + timeout + "s and was stopped.";
+                                if (ct.IsCancellationRequested || sw.Elapsed.TotalSeconds > timeout)
+                                {
+                                    try { Process.Start(new ProcessStartInfo("taskkill", "/T /F /PID " + proc.Id) { CreateNoWindow = true, UseShellExecute = false }).WaitForExit(3000); } catch { }
+                                    ct.ThrowIfCancellationRequested();
+                                    return "Error: command timed out after " + timeout + "s and was stopped.";
+                                }
                             }
+                            string res = (o.Result + (e.Result.Length > 0 ? (o.Result.Length > 0 ? "\n" : "") + "[stderr]\n" + e.Result : "")).Trim();
+                            string body = "exit code " + proc.ExitCode + "\n" + (res.Length > 30000 ? "…\n" + res.Substring(res.Length - 30000) : res);
+                            if (!InIsolation && Application.Current != null) Application.Current.Dispatcher.BeginInvoke(new Action(() => AppState.Shared.RefreshFileTree()));
+                            return proc.ExitCode == 0 ? body : "Error: " + body;
                         }
-                        string res = (o.Result + (e.Result.Length > 0 ? (o.Result.Length > 0 ? "\n" : "") + "[stderr]\n" + e.Result : "")).Trim();
-                        string body = "exit code " + proc.ExitCode + "\n" + (res.Length > 30000 ? "…\n" + res.Substring(res.Length - 30000) : res);
-                        if (!InIsolation && Application.Current != null) Application.Current.Dispatcher.BeginInvoke(new Action(() => AppState.Shared.RefreshFileTree()));
-                        return proc.ExitCode == 0 ? body : "Error: " + body;
+                    }
+                    finally
+                    {
+                        if (tempBatch != null) { try { File.Delete(tempBatch); } catch { } }
                     }
                 }
                 case "grep_search":
@@ -2743,6 +2786,81 @@ namespace MicroCode.Views
         }
 
         static string ReplaceFirst(string text, string oldS, string newS) { int i = text.IndexOf(oldS, StringComparison.Ordinal); return text.Substring(0, i) + newS + text.Substring(i + oldS.Length); }
+
+        /// <summary>Merges fresh Machine + User Registry PATH with current process PATH and existing common Windows
+        /// developer toolchains (MSYS2/MinGW, CMake, LLVM, Git, Cargo, Node, Python, dotnet, Scoop, WinGet, Choco)
+        /// so newly installed compilers/DLLs work immediately without restarting MicroCode or running PowerShell PATH hacks.</summary>
+        public static string BuildWindowsShellPath()
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var dirs = new List<string>();
+            Action<string> addList = raw =>
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                foreach (var part in raw.Split(';'))
+                {
+                    string d = (part ?? "").Trim().Trim('"');
+                    if (d.Length > 0 && seen.Add(d)) dirs.Add(d);
+                }
+            };
+            Action<string> addIfExists = dir =>
+            {
+                if (string.IsNullOrWhiteSpace(dir)) return;
+                try { if (Directory.Exists(dir) && seen.Add(dir)) dirs.Add(dir); } catch { }
+            };
+            try { addList(Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine)); } catch { }
+            try { addList(Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User)); } catch { }
+            try { addList(Environment.GetEnvironmentVariable("PATH")); } catch { }
+
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) ?? "";
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) ?? "";
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData) ?? "";
+            string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles) ?? @"C:\Program Files";
+            string progX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) ?? @"C:\Program Files (x86)";
+
+            string[] commonBins = {
+                @"C:\msys64\ucrt64\bin",
+                @"C:\msys64\mingw64\bin",
+                @"C:\msys64\clang64\bin",
+                @"C:\msys64\usr\bin",
+                @"C:\mingw64\bin",
+                @"C:\mingw32\bin",
+                @"C:\TDM-GCC-64\bin",
+                System.IO.Path.Combine(progFiles, @"CMake\bin"),
+                System.IO.Path.Combine(progFiles, @"LLVM\bin"),
+                System.IO.Path.Combine(progFiles, @"Git\cmd"),
+                System.IO.Path.Combine(progFiles, @"Git\usr\bin"),
+                System.IO.Path.Combine(progFiles, "nodejs"),
+                System.IO.Path.Combine(progFiles, "dotnet"),
+                System.IO.Path.Combine(progFiles, @"Go\bin"),
+                System.IO.Path.Combine(progX86, @"CMake\bin"),
+                @"C:\ProgramData\chocolatey\bin",
+                profile.Length > 0 ? System.IO.Path.Combine(profile, @".cargo\bin") : null,
+                profile.Length > 0 ? System.IO.Path.Combine(profile, @".dotnet\tools") : null,
+                profile.Length > 0 ? System.IO.Path.Combine(profile, @"scoop\shims") : null,
+                profile.Length > 0 ? System.IO.Path.Combine(profile, @"go\bin") : null,
+                localApp.Length > 0 ? System.IO.Path.Combine(localApp, @"Microsoft\WinGet\Links") : null,
+                appData.Length > 0 ? System.IO.Path.Combine(appData, "npm") : null
+            };
+            foreach (var d in commonBins) addIfExists(d);
+
+            // Auto-discover WinLibs / MSYS2 / Python installations under LocalAppData\Programs\Python or WinGet packages
+            if (localApp.Length > 0)
+            {
+                try
+                {
+                    string pyRoot = System.IO.Path.Combine(localApp, @"Programs\Python");
+                    if (Directory.Exists(pyRoot))
+                        foreach (var sub in Directory.GetDirectories(pyRoot, "Python3*").OrderByDescending(x => x))
+                        {
+                            addIfExists(sub);
+                            addIfExists(System.IO.Path.Combine(sub, "Scripts"));
+                        }
+                }
+                catch { }
+            }
+            return string.Join(";", dirs);
+        }
 
         /// <summary>File freshness guard: refuse an edit computed from a copy that changed on disk after the agent read it.</summary>
         static void Fresh(string full)

@@ -153,10 +153,11 @@ static class HarnessTests
         string ok = Run(ws, "patch_file", A("path", "c.cs", "edits", new object[] { A("old", "int x = 1;", "new", "int x = 2;"), A("old", "void F()", "new", "void G()") }), out ps);
         string c = File.ReadAllText(Path.Combine(ws, "c.cs"));
         Check(ok.StartsWith("✅ Applied all 2 edit(s) atomically to c.cs") && c.Contains("int x = 2;") && c.Contains("void G()") && c.Contains("\r\n") && !c.Replace("\r\n", "").Contains("\n") && ps.Added == 2 && ps.Removed == 2, "patch_file: edits as JSON string or array, CRLF kept, +/- stats");
-        // indentation-insensitive match re-indents the replacement
+        // replace_in_file uses SmartReplace (indentation-insensitive match + re-indent, macOS parity) while still rejecting missing text
         Run(ws, "patch_file", A("path", "c.cs", "edits", "[{\"old\":\"int x = 2;\\nreturn;\",\"new\":\"int x = 3;\"}]"));
-        string ind = Run(ws, "replace_in_file", A("path", "c.cs", "old_string", "void G() {\nint x = 2;", "new_string", "void G() {\nint x = 9;\nint y = 0;"));
-        Check(ind.StartsWith("Error:"), "replace_in_file keeps exact matching (only the new patch tools use smart matching)");
+        string ind = Run(ws, "replace_in_file", A("path", "c.cs", "old_string", "void G() {\n    int x = 2;", "new_string", "void G() {\n    int x = 9;\n    int y = 0;"));
+        string cAfter = File.ReadAllText(Path.Combine(ws, "c.cs"));
+        Check(ind.StartsWith("Edited c.cs") && cAfter.Contains("    void G() {\r\n        int x = 9;\r\n        int y = 0;\r\n") && Run(ws, "replace_in_file", A("path", "c.cs", "old_string", "does_not_exist", "new_string", "z")).StartsWith("Error:"), "replace_in_file uses SmartReplace (indentation-tolerant, keeps CRLF) and rejects genuinely missing text");
         var sm = AgentRunner.SmartReplace("class A {\n    void G() {\n        int x = 2;\n    }\n}", "void G() {\n    int x = 2;", "void G() {\n    int x = 9;\n    int y = 0;");
         Check(sm.Count == 1 && sm.Content.Contains("    void G() {\n        int x = 9;\n        int y = 0;\n    }"), "Smart match: indentation-insensitive lines, replacement re-indented to the target");
         Check(AgentRunner.SmartReplace("a  \nb\n", "a\nb", "z").Content == "z\n" && AgentRunner.SmartReplace("x\nx\n", "x", "y").Count == 2 && AgentRunner.SmartReplace("q", "12: q", "13: r").Content == "r", "Smart match: trailing whitespace, ambiguity count, copied line-number prefixes");

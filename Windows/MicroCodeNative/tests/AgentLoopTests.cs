@@ -107,6 +107,34 @@ static class AgentLoopTests
         g = new AgentStallGuard();
         for (int i = 0; i < 8; i++) v = g.Record(new List<ToolOutcome> { O("file_read", true, "same", true) });
         Check(v.Stop == null && v.Warning == null, "Stall guard: repeated read-only batches never stop the run");
+
+        // Edit -> Same-Error-Fail loop (intermediate edits must NOT reset persistent same-error detection)
+        g = new AgentStallGuard();
+        StallVerdict warnEdit = null, stopEdit = null;
+        for (int i = 1; i <= 5; i++)
+        {
+            g.Record(new List<ToolOutcome> { new ToolOutcome { Name = "replace_in_file", Ok = true, Mutates = true, Signature = "edit|" + i } });
+            var cur = g.Record(new List<ToolOutcome> { new ToolOutcome { Name = "shell", Ok = false, Output = "Error: STATUS_DLL_NOT_FOUND run " + i, Signature = "shell|" + i } });
+            if (i == 3) warnEdit = cur;
+            if (i == 5) stopEdit = cur;
+        }
+        Check(warnEdit != null && warnEdit.Warning != null && warnEdit.Stop == null && stopEdit != null && stopEdit.Stop != null && stopEdit.Stop.Contains("5"),
+            "Stall guard: Edit -> Same-Error-Fail loop warns at 3 and stops at 5 even with different edits between runs");
+
+        // Unrecovered failure spiral across varying error messages warns at 6, stops at 10, and resets on clean verify
+        g = new AgentStallGuard();
+        StallVerdict warnSpiral = null, stopSpiral = null;
+        for (int i = 1; i <= 10; i++)
+        {
+            var cur = g.Record(new List<ToolOutcome> { new ToolOutcome { Name = "shell", Ok = false, Output = "Error: unique failure kind " + (char)('a' + i), Signature = "shell|u" + i } });
+            if (i == 6) warnSpiral = cur;
+            if (i == 10) stopSpiral = cur;
+        }
+        Check(warnSpiral != null && warnSpiral.Warning != null && warnSpiral.Stop == null && stopSpiral != null && stopSpiral.Stop != null && stopSpiral.Stop.Contains("10"),
+            "Stall guard: unrecovered failure spiral across varying errors warns at 6 and stops at 10");
+
+        string mergedPath = AgentRunner.BuildWindowsShellPath();
+        Check(!string.IsNullOrWhiteSpace(mergedPath), "BuildWindowsShellPath returns a non-empty merged PATH");
     }
 
     static void AccumulatorTests()

@@ -122,6 +122,11 @@ namespace MicroCode.Views
     {
         string _lastFailure;
         int _identical;
+        // Tracks repeated identical failures EVEN across intermediate file edits (catches Edit -> Same-Error-Fail loops)
+        string _persistentFailure;
+        int _persistentFailureCount;
+        // Tracks unrecovered failure turns across edits even when error text shifts slightly
+        int _unrecoveredFailures;
         readonly List<string> _batches = new List<string>();
 
         public static string Signature(string name, Dictionary<string, object> args)
@@ -173,15 +178,19 @@ namespace MicroCode.Views
             return (name ?? "") + "|" + new string(head.Where(c => !char.IsDigit(c)).ToArray());
         }
 
-        /// <summary>One tool batch: identical failure warns at 3 and stops at 5; a verified-clean batch resets every
-        /// counter; an identical batch of uncached (shell / mutating) calls 4× or an A↔B cycle over 6 batches stops.</summary>
+        /// <summary>One tool batch: identical failure warns at 3 and stops at 5; persistent identical failure across edits
+        /// warns at 3 and stops at 5; unrecovered failure spirals warn at 6 and stop at 10; a verified-clean batch resets
+        /// every counter; an identical batch of uncached (shell / mutating) calls 4× or an A↔B cycle over 6 batches stops.</summary>
         public StallVerdict Record(List<ToolOutcome> batch)
         {
             var v = new StallVerdict();
             bool verifiedClean = batch.Any(o => o.Ok && o.Verifies && !o.Mutates);
             if (verifiedClean)
             {
-                _identical = 0; _lastFailure = null; _batches.Clear();
+                _identical = 0; _lastFailure = null;
+                _persistentFailure = null; _persistentFailureCount = 0;
+                _unrecoveredFailures = 0;
+                _batches.Clear();
                 return v;
             }
             var failure = batch.FirstOrDefault(o => !o.Ok);
@@ -189,11 +198,26 @@ namespace MicroCode.Views
             {
                 string sig = FailureSignature(failure.Name, failure.Output);
                 if (sig == _lastFailure) _identical++; else { _lastFailure = sig; _identical = 1; }
-                if (_identical >= 5) v.Stop = "Stall guard paused execution: identical failure in `" + failure.Name + "` repeated " + _identical + " consecutive times without recovery.";
-                else if (_identical >= 3) v.Warning = "STALL GUARD WARNING: `" + failure.Name + "` failed with the exact same error " + _identical + " times in a row. Stop repeating the same edit or command — diagnose the root cause carefully or change your implementation strategy.";
+                if (sig == _persistentFailure) _persistentFailureCount++; else { _persistentFailure = sig; _persistentFailureCount = 1; }
+                _unrecoveredFailures++;
+
+                if (_identical >= 5)
+                    v.Stop = "Stall guard paused execution: identical failure in `" + failure.Name + "` repeated " + _identical + " consecutive times without recovery.";
+                else if (_persistentFailureCount >= 5)
+                    v.Stop = "Stall guard paused execution: `" + failure.Name + "` hit the exact same error " + _persistentFailureCount + " times despite intermediate edits without passing verification.";
+                else if (_unrecoveredFailures >= 10)
+                    v.Stop = "Stall guard paused execution: " + _unrecoveredFailures + " failed tool steps without a passing build/test verification. Summarize the root cause and ask the user before retrying further.";
+                else if (_identical >= 3)
+                    v.Warning = "STALL GUARD WARNING: `" + failure.Name + "` failed with the exact same error " + _identical + " times in a row. Stop repeating the same edit or command — diagnose the root cause carefully or change your implementation strategy.";
+                else if (_persistentFailureCount >= 3)
+                    v.Warning = "STALL GUARD WARNING: `" + failure.Name + "` failed with the same error " + _persistentFailureCount + " times across edits. Your patches are not fixing the real root cause — inspect the exact environment/error or change strategy instead of looping.";
+                else if (_unrecoveredFailures >= 6)
+                    v.Warning = "STALL GUARD WARNING: " + _unrecoveredFailures + " failed steps in this turn without a passing verification. Step back, check what is missing in the environment, and fix cleanly instead of guessing.";
             }
             else if (batch.Any(o => o.Ok && o.Mutates))
             {
+                // A fresh source edit resets the consecutive non-mutating streak, while _persistentFailureCount
+                // stays armed until verification actually passes or the error changes.
                 _identical = 0; _lastFailure = null;
             }
             if (batch.Any(o => !o.ReadOnly))
