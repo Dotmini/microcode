@@ -60,9 +60,9 @@ namespace MicroCode.Views
         public void Render()
         {
             var t = Theme.Current;
-            // MARK: navigatorTabBar — 70pt leading inset reserves the (auto-hidden) traffic lights
+            // MARK: navigatorTabBar — Windows caption buttons are on top-right, so navigator tabs sit flush on top-left
             var bar = V.H(2);
-            bar.Children.Add(new Border { Width = 70 });
+            bar.Children.Add(new Border { Width = 6 });
             foreach (Tab tab in Enum.GetValues(typeof(Tab)))
             {
                 var tb = tab;

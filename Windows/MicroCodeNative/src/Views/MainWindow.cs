@@ -327,21 +327,33 @@ namespace MicroCode.Views
             Grid.SetColumn(_sidebarClip, 0);
             _workspace.Children.Add(_sidebarClip);
 
-            // main: unified 36pt header + active surface (+ right inspector)
+            // main: Row 0 = unified 36pt header spanning full width (leaving 148px on right for Windows caption — □ ✕),
+            // Row 1 = active surface (Col 0) + right inspector (Col 1) strictly below the caption strip so the inspector's
+            // own close button (×) and tabs can NEVER overlap the window's Minimize / Maximize / Close buttons.
             var main = new Grid { Background = ShellBackground };
+            main.RowDefinitions.Add(new RowDefinition { Height = new GridLength(36) });
+            main.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             main.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 320 });
             main.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var col = new Grid();
-            col.RowDefinitions.Add(new RowDefinition { Height = new GridLength(36) });
-            col.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
             _header = new HeaderBar(this, _app);
-            Grid.SetRow(_header, 0); col.Children.Add(_header);
+            _header.BorderBrush = t.Separator;
+            _header.BorderThickness = new Thickness(0, 0, 0, 1);
+            Grid.SetRow(_header, 0);
+            Grid.SetColumn(_header, 0);
+            Grid.SetColumnSpan(_header, 2);
+            main.Children.Add(_header);
+
             _surfaceHost = new Border();
-            Grid.SetRow(_surfaceHost, 1); col.Children.Add(_surfaceHost);
-            main.Children.Add(col);
+            Grid.SetRow(_surfaceHost, 1);
+            Grid.SetColumn(_surfaceHost, 0);
+            main.Children.Add(_surfaceHost);
+
             _inspectorHost = new Border();
+            Grid.SetRow(_inspectorHost, 1);
             Grid.SetColumn(_inspectorHost, 1);
             main.Children.Add(_inspectorHost);
+
             _mainHost = new Border { Child = main };
             Grid.SetColumn(_mainHost, 1);
             _workspace.Children.Add(_mainHost);

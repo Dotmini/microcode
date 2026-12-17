@@ -279,6 +279,7 @@ namespace MicroCode.Views
             row.Children.Add(V.Sp());
             var close = V.Button(V.Box(Sym.Icon("xmark", 9.5, t.Secondary, FontWeights.Bold), V.P(5), Brushes.Transparent, 4), () => { _app.AgenticContextVisible = false; _app.Notify("inspector"); });
             close.ToolTip = "Hide Inspector (Ctrl+I)";
+            close.OnState = x => ((Border)x.Child).Background = x.IsHover ? t.P(0.10) : Brushes.Transparent;
             row.Children.Add(close);
             var box = V.VLead(0, V.Self(V.Box(row, V.P(8, 5), null, 0), Cross.Stretch), V.Self(new Border { Height = 1, Background = t.Separator }, Cross.Stretch));
             box.Align = Cross.Stretch;
