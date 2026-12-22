@@ -2160,8 +2160,7 @@ namespace MicroCode.Views
                 ChatMessage replyMsg = null;
                 InvokeOnUI(() =>
                 {
-                    var sess = AgentStore.Current;
-                    if (sess == null) { AgentStore.NewChat(ws); sess = AgentStore.Current; }
+                    var sess = AgentStore.Active ?? AgentStore.NewChat(ws);
                     if (sess != null)
                     {
                         sess.Messages.Add(new ChatMessage { Role = "user", Content = fullPrompt });
@@ -2184,11 +2183,11 @@ namespace MicroCode.Views
                             if (ev == null || replyMsg == null) return;
                             InvokeOnUI(() =>
                             {
-                                if (ev.Type == "text" && !string.IsNullOrEmpty(ev.Text)) replyMsg.Content += ev.Text;
-                                else if (ev.Type == "thinking" && !string.IsNullOrEmpty(ev.Text)) replyMsg.Thinking += ev.Text;
-                                else if (ev.Type == "tool_call" || ev.Type == "tool_result")
+                                if (ev.Kind == "text" && !string.IsNullOrEmpty(ev.Text)) replyMsg.Content += ev.Text;
+                                else if (ev.Kind == "thinking" && !string.IsNullOrEmpty(ev.Text)) replyMsg.Thinking += ev.Text;
+                                else if (ev.Kind == "tool_call" || ev.Kind == "tool_result")
                                 {
-                                    replyMsg.Steps.Add(new ToolStep { Name = ev.ToolName ?? "acp_tool", Target = ev.Text ?? "", Result = ev.Text ?? "", Ok = ev.Type != "error" });
+                                    replyMsg.Steps.Add(new ToolStep { Name = ev.ToolName ?? "acp_tool", Target = ev.Text ?? "", Result = ev.Text ?? "", Ok = !ev.IsError });
                                 }
                                 AgentStore.Notify();
                             });

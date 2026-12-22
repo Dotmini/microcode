@@ -1636,7 +1636,8 @@ namespace MicroCode.Views
                     if (!IsPathInsideWorkspace(cwd)) { WriteRpc(AcpRpc.Error(reqId, -32602, "Terminal cwd outside workspace: " + cwd)); return; }
                     string termId = "term_" + Guid.NewGuid().ToString("N").Substring(0, 12);
                     var env = AcpToolEnvironment.CurrentEnvironment();
-                    env["PATH"] = AcpToolEnvironment.AugmentedPath(null);
+                    string curPath; env.TryGetValue("PATH", out curPath);
+                    env["PATH"] = AcpToolEnvironment.AugmentedPath(curPath, null);
                     env.Remove("MICROCODE_LOCAL_API_TOKEN");
                     foreach (var e in AcpJson.Objs(prms, "env") ?? new List<Dictionary<string, object>>())
                     {
