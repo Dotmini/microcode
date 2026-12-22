@@ -394,6 +394,7 @@ namespace MicroCode.Views
                 SectionHeader("AI Agent & Automation"),
                 Checkbox("Autonomous Agent Mode (Multi-turn tool loop & file edits)", "agentMode", true),
                 Checkbox("Auto-Approve Tool Execution (Files, Shell, Refactor)", "agentAutoApproveTools", false),
+                Checkbox("Auto-Failover between BYOK API Keys on rate limit (isolated from Cloud / Sub / Enterprise)", "autoFailoverEnabled", false),
                 iterRow,
                 V.Self(V.H(8, V.T("Agent Font:", 12, FontWeights.Medium, t.Primary), V.Sp(), PopUp(Get("agentFontName", "SF Pro"), FontNames.Take(4), v => { Set("agentFontName", v); Rerender(); }, 120)), Cross.Stretch),
                 V.Self(V.H(8, afLabel, V.Flex(Slider(af, 12, 26, v => { Set("agentFontSize", v); afLabel.Text = "Agent Size: " + (int)v + " pt"; }))), Cross.Stretch),

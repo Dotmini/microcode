@@ -33,6 +33,7 @@ static class AcpTests
         try
         {
             TestKindsAndDetection();
+            TestBuiltInAdapterIsolationAndShims(root);
             TestProtocolParsing();
             TestNdjsonAndCommandLine();
             TestWorkspaceGuards(root);
@@ -51,6 +52,38 @@ static class AcpTests
         Console.WriteLine();
         Console.WriteLine(_pass + " passed, " + _fail + " failed");
         return _fail == 0 ? 0 : 1;
+    }
+
+    static void TestBuiltInAdapterIsolationAndShims(string root)
+    {
+        // 1. RegisterAdapter must never shadow built-in ACP kinds or duplicate ListKnown entries
+        int beforeCount = AcpHostService.ListKnown().Count(k => k.Id == "claude");
+        AcpHostService.RegisterAdapter("claude", "Claude Code", "claude", "-p {prompt} --output-format text", false);
+        AgentConnectionCatalog.ApplySaved();
+        int afterClaude = AcpHostService.ListKnown().Count(k => k.Id == "claude");
+        int afterCursor = AcpHostService.ListKnown().Count(k => k.Id == "cursor");
+        Check(beforeCount == 1 && afterClaude == 1 && afterCursor == 1 && !AcpHostService.ListKnown().Any(k => k.Id == "cursor-agent"),
+            "RegisterAdapter & AgentConnectionCatalog.ApplySaved never duplicate or shadow built-in ACP kinds");
+
+        // 2. UnwrapShim handles pnpm %basedir% + extra Node flags before %*
+        string shimDir = Path.Combine(root, "shim-test");
+        Directory.CreateDirectory(shimDir);
+        string fakeNode = Path.Combine(shimDir, "node.exe");
+        string fakeJs = Path.Combine(shimDir, "cli.js");
+        string pnpmCmd = Path.Combine(shimDir, "claude.cmd");
+        File.WriteAllText(fakeNode, "MZ");
+        File.WriteAllText(fakeJs, "console.log('ok');");
+        File.WriteAllText(pnpmCmd, "@echo off\r\n\"%basedir%\\node.exe\" --no-warnings \"%basedir%\\cli.js\" %*\r\n");
+        var unwrapped = AcpCommandLine.UnwrapShim(pnpmCmd);
+        Check(unwrapped.HasValue && unwrapped.Value.Key.Equals(fakeNode, StringComparison.OrdinalIgnoreCase)
+            && unwrapped.Value.Value.Count == 2 && unwrapped.Value.Value[0] == "--no-warnings"
+            && unwrapped.Value.Value[1].Equals(fakeJs, StringComparison.OrdinalIgnoreCase),
+            "UnwrapShim supports pnpm %basedir% shims and preserves leading Node flags");
+
+        // 3. PnsOrchestrator.ResolveSelfExecutablePath never returns a .dll when matching .exe exists
+        string selfExe = PnsOrchestrator.ResolveSelfExecutablePath();
+        Check(!string.IsNullOrEmpty(selfExe) && !selfExe.EndsWith(".dll", StringComparison.OrdinalIgnoreCase),
+            "PnsOrchestrator.ResolveSelfExecutablePath resolves native .exe apphost (never .dll)");
     }
 
     static void TestKindsAndDetection()

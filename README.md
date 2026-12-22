@@ -22,9 +22,9 @@
 
 <p align="center">
   <a href="https://microcode.dotmini.net"><strong>🌐 Official Website</strong></a> ·
-  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.55)</strong></a> ·
+  <a href="https://github.com/Dotmini/microcode/releases/latest"><strong>Download Latest Release (v2.5.56)</strong></a> ·
   <a href="https://apps.microsoft.com/detail/9PD5NMPG5JX2"><strong>Microsoft Store</strong></a> ·
-  <a href="#whats-new-in-v2555"><strong>What's New in v2.5.55</strong></a> ·
+  <a href="#whats-new-in-v2556"><strong>What's New in v2.5.56</strong></a> ·
   <a href="#performance-memory--resource-architecture"><strong>Performance &amp; Benchmarks</strong></a> ·
   <a href="#operational-modes--competitive-advantages"><strong>Operational Modes</strong></a> ·
   <a href="#built-in-mcp-server-tool-surface"><strong>MCP Tool Reference</strong></a> ·
@@ -52,6 +52,15 @@ We built a **fully native macOS IDE from scratch** using SwiftUI, AppKit, Object
 | **AI integration** | Direct Subscriptions + BYOK + Multi-Node Local Pool + ACP + 2-Way MCP | Plugin-dependent / proxy markups |
 | **Multi-Workspace Agent** | Concurrent isolated execution across multiple workspaces | Single-window / blocking |
 | **File indexing & diffs** | Tree-sitter + Rust + Prefix/Suffix-trimmed bounded Myers Diff | JS-based |
+
+---
+
+## What's New in v2.5.56
+
+### 🛡️ Windows Production Hardening: ACP v1 + Subscription Isolation + .NET 8 PNS + Android↔Windows ACP Bridge
+- **Windows ACP v1 Production Fixes**: Fixed `AgentEcosystem` adapter shadowing & `"cursor-agent"` duplication so built-in ACP agents (`claude`, `codex`, `gemini`, `goose`, `cursor`, `opencode`, `copilot`, `qwen`) always run through real ACP v1/structured parsers; merged fresh Registry User+Machine `PATH` + `AcpLoginShellPath` into executable resolution; upgraded `.cmd` shim unwrapping for pnpm (`%basedir%`), `%NODE_EXE%`, and leading Node flags; fixed `AcpChatView` model selection preservation, `--acp-server` model override & graceful exit shutdown, and `terminal/create` workspace sandbox.
+- **Strict Subscription & Enterprise Isolation + Auth Hardening**: Defaulted `autoFailoverEnabled` to `false` (matching macOS) with a Settings toggle and strictly blocked cross-mode failover out of Dotmini Cloud (HTTP 402), Web Subscription, or Enterprise into BYOK keys; extended 401/403 token refresh retry to Subscription (Copilot/Codex/Claude) & Enterprise; locked `LocalBridge` CORS to `https://*.dotmini.net`; fixed live Copilot/Claude CLI model discovery and post-turn Cloud THB credit refresh.
+- **Android↔Windows ACP Bridge & .NET 8 Runtime Gate**: Exposed installed Windows ACP CLI agents (`mode: "acp"`) in Mobile Connect `/api/models` + `/api/send` so MicroCode Android can drive Windows ACP CLIs remotely; fixed `.NET 8` apphost `MicroCode.dll` → `MicroCode.exe` in `PnsOrchestrator` & `PnsKeepAlive`; fixed background-AI tray-hide blocking silent auto-updates; added `.NET 8` `--acp-server` smoke verification & Windows test gates to `ci.yml` and `microsoft-store.yml`.
 
 ---
 

@@ -59,8 +59,8 @@ namespace MicroCode
             }
             CrashReporter.Install();
             var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
-            // stdio MCP servers woken by the agent are child processes: end them with the app (npx/uvx wrappers included)
-            app.Exit += delegate { Defaults.Flush(); NotebookView.ShutdownKernel(); McpManager.StopAll(); PhoneCompanionService.Shared.Stop(); if (CollabService.HasShared && CollabService.Shared.Session != null) System.Threading.Tasks.Task.Run(() => CollabService.Shared.LeaveSession()).Wait(3000); };
+            // stdio MCP servers & ACP agent sessions are child processes: end them cleanly with the app
+            app.Exit += delegate { Defaults.Flush(); NotebookView.ShutdownKernel(); McpManager.StopAll(); AcpHostService.Shutdown(); PhoneCompanionService.Shared.Stop(); if (CollabService.HasShared && CollabService.Shared.Session != null) System.Threading.Tasks.Task.Run(() => CollabService.Shared.LeaveSession()).Wait(3000); };
             app.DispatcherUnhandledException += (s, e) =>
             {
                 CrashReporter.ReportException(e.Exception, "ui", false);
@@ -89,7 +89,12 @@ namespace MicroCode
                 return PnsDaemon.RunHeadless(app, pnsPort);
             }
             // --acp-server [--workspace <dir>]: MicroCode as an ACP v1 agent on stdio (Zed, JetBrains, Neovim, VS Code); no window
-            if (args.Contains("--acp-server")) return AcpServerService.RunHeadless(app, Arg(args, "--workspace"));
+            if (args.Contains("--acp-server"))
+            {
+                try { NativeCoreBridge.EnsureLoaded(); } catch { }
+                try { DotminiCloud.EnsureFresh(); } catch { }
+                return AcpServerService.RunHeadless(app, Arg(args, "--workspace"));
+            }
             // A real run (not a snapshot / isolated test run) owns the microcode:// links: become the instance that receives links
             // (named mutex + a random per-user pipe), or hand this launch's link to the one already running and exit.
             SingleInstance instance = null;

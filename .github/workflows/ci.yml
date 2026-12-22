@@ -197,7 +197,7 @@ jobs:
           elif git describe --tags --abbrev=0 2>/dev/null; then
             VERSION="$(git describe --tags --abbrev=0 | sed 's/^v//')"
           else
-            VERSION="2.5.55"
+            VERSION="2.5.56"
           fi
           BUILD_NUMBER=$(git rev-list --count HEAD)
           SHORT_SHA=$(git rev-parse --short HEAD)
@@ -754,6 +754,38 @@ jobs:
             -p:InformationalVersion=$v `
             -p:PublishReadyToRun=true
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify .NET 8 ReadyToRun binary (ACP v1 stdio handshake & apphost check)
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path Windows/MicroCodeNative/out-ci/MicroCode.exe
+          if (-not (Test-Path $exe)) { throw "Missing .NET 8 MicroCode.exe" }
+          $tmpWs = Join-Path $env:TEMP "mc-net8-smoke"
+          $tmpData = Join-Path $env:TEMP "mc-net8-data"
+          New-Item -ItemType Directory -Force -Path $tmpWs, $tmpData | Out-Null
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $exe
+          $psi.Arguments = "--data-dir `"$tmpData`" --acp-server --workspace `"$tmpWs`""
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.CreateNoWindow = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $initReq = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"ci-smoke","version":"1.0"}}}'
+            $proc.StandardInput.WriteLine($initReq)
+            $proc.StandardInput.Flush()
+            $lineTask = $proc.StandardOutput.ReadLineAsync()
+            if (-not $lineTask.Wait(15000)) { throw "Timed out waiting for .NET 8 --acp-server initialize response" }
+            $resp = $lineTask.Result
+            Write-Host ".NET 8 --acp-server response: $resp"
+            if ([string]::IsNullOrWhiteSpace($resp) -or $resp -notmatch '"protocolVersion"') {
+              throw "Invalid .NET 8 --acp-server initialize response: $resp"
+            }
+          } finally {
+            try { if (-not $proc.HasExited) { $proc.Kill($true) } } catch {}
+          }
 
       - name: Package (sign if configured, installer, zip, checksums, install smoke test)
         shell: pwsh

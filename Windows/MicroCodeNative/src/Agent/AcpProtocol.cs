@@ -1257,7 +1257,7 @@ namespace MicroCode.Views
                     if (t.Length > 0 && Path.IsPathRooted(t)) dirs.Add(t);
                 }
             }
-            string npm = AcpHostService.ResolveExecutablePath("npm");
+            string npm = AcpHostService.ResolveExecutablePathBasic("npm");
             if (npm != null)
             {
                 var res = AcpProcessRunner.Run(npm, new List<string> { "config", "get", "prefix" }, AcpToolEnvironment.ForExecutable(npm), null, 6000);
@@ -1474,8 +1474,8 @@ namespace MicroCode.Views
             return ext == ".cmd" || ext == ".bat";
         }
 
-        /// <summary>For an npm / pnpm cmd-shim returns (program, leading args) that run the shim's target without cmd.exe; null when
-        /// the shim cannot be read.</summary>
+        /// <summary>For an npm / pnpm / yarn cmd-shim returns (program, leading args) that run the shim's target without cmd.exe; null when
+        /// the shim cannot be read. Supports `%~dp0`, `%dp0%`, pnpm `%basedir%`, and extra leading Node flags before `%*`.</summary>
         public static KeyValuePair<string, List<string>>? UnwrapShim(string cmdPath)
         {
             try
@@ -1483,9 +1483,14 @@ namespace MicroCode.Views
                 if (!IsBatch(cmdPath) || !File.Exists(cmdPath)) return null;
                 string dir = Path.GetDirectoryName(cmdPath);
                 string text = File.ReadAllText(cmdPath);
-                var m = Regex.Match(text, "\"%~?dp0%?\\\\([^\"%]+?)\"\\s+%\\*");
+                // Match npm (`"%~dp0\..."`), cmd-shim (`"%dp0%\..."`), and pnpm (`"%basedir%\..."`) with optional Node flags before target or %*
+                var m = Regex.Match(text, "(?:node(?:\\.exe)?|\"%?_prog%?\"|\"%NODE_EXE%\"|%NODE_EXE%)?(?:\\s+(--[a-zA-Z0-9_=-]+))?\\s*\"%(?:~?dp0%?|basedir%)\\\\([^\"%]+?)\"\\s+%\\*", RegexOptions.IgnoreCase);
+                if (!m.Success)
+                    m = Regex.Match(text, "\"%(?:~?dp0%?|basedir%)\\\\([^\"%]+?)\"\\s+%\\*", RegexOptions.IgnoreCase);
                 if (!m.Success) return null;
-                string target = Path.GetFullPath(Path.Combine(dir, m.Groups[1].Value));
+                string flag = m.Groups.Count > 2 ? (m.Groups[1].Value ?? "").Trim() : "";
+                string rel = m.Groups.Count > 2 ? m.Groups[2].Value : m.Groups[1].Value;
+                string target = Path.GetFullPath(Path.Combine(dir, rel));
                 if (!File.Exists(target)) return null;
                 string ext = (Path.GetExtension(target) ?? "").ToLowerInvariant();
                 if (ext == ".exe") return new KeyValuePair<string, List<string>>(target, new List<string>());
@@ -1494,7 +1499,10 @@ namespace MicroCode.Views
                     string node = Path.Combine(dir, "node.exe");
                     if (!File.Exists(node)) node = AcpHostService.ResolveExecutablePath("node");
                     if (node == null || IsBatch(node)) return null;
-                    return new KeyValuePair<string, List<string>>(node, new List<string> { target });
+                    var lead = new List<string>();
+                    if (flag.Length > 0) lead.Add(flag);
+                    lead.Add(target);
+                    return new KeyValuePair<string, List<string>>(node, lead);
                 }
                 return null;
             }
@@ -1604,6 +1612,13 @@ namespace MicroCode.Views
                 var shim = AcpCommandLine.UnwrapShim(exe);
                 if (shim.HasValue) { file = shim.Value.Key; argv.InsertRange(0, shim.Value.Value); }
                 else if (hasUserText) throw new InvalidOperationException("'" + Path.GetFileName(exe) + "' is a batch script; MicroCode will not pass prompt text through cmd.exe. Install the agent's ACP adapter or a native executable.");
+                else
+                {
+                    // Safe explicit cmd.exe /d /s /c invocation so paths with spaces + quoted args never get mangled by CreateProcess
+                    string comspec = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
+                    string joined = "\"" + exe + "\"" + (argv.Count > 0 ? " " + AcpCommandLine.Join(argv) : "");
+                    return SpawnCommandLine(comspec, "/d /s /c \"" + joined + "\"", env, cwd, pipeStdin, mergeStderr, wire);
+                }
             }
             return SpawnCommandLine(file, AcpCommandLine.Join(argv), env, cwd, pipeStdin, mergeStderr, wire);
         }

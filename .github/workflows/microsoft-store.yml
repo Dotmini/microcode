@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Store release version (3-part X.Y.Z, e.g. 2.5.55; MSIX becomes X.Y.Z.0)"
+        description: "Store release version (3-part X.Y.Z, e.g. 2.5.56; MSIX becomes X.Y.Z.0)"
         required: true
-        default: "2.5.55"
+        default: "2.5.56"
       publish_to_store:
         description: "Auto-submit to Microsoft Partner Center via msstore CLI (requires MS_STORE_* secrets)"
         type: boolean
@@ -18,7 +18,7 @@ on:
         default: ""
 
 env:
-  RUST_TOOLCHAIN: 1.94.1
+  RUST_TOOLCHAIN: 1.99.1
 
 jobs:
   msix-store:
@@ -54,20 +54,23 @@ jobs:
           New-Item -ItemType Directory -Force -Path Windows/MicroCodeNative/native | Out-Null
           Copy-Item microcode_core/target/release/microcode_core.dll Windows/MicroCodeNative/native/microcode_core.dll -Force
 
-      - name: Stamp BuildInfo.g.cs
+      - name: Stamp BuildInfo.g.cs & run Windows test suites
         shell: cmd
         working-directory: Windows/MicroCodeNative
         env:
           MICROCODE_VERSION: ${{ inputs.version }}
           MICROCODE_BUILD: ${{ github.run_number }}
-        run: call build.cmd out-fw48
+          MICROCODE_REQUIRE_RUST_CORE: "1"
+        run: |
+          call build.cmd out-fw48
+          call tests\run-tests.cmd
 
       - name: Publish .NET 8 LTS ReadyToRun (win-x64)
         shell: pwsh
         run: |
           $v = "${{ inputs.version }}".Trim()
           $core = ($v -split '[-+]')[0]
-          $fv = if ($core -match '^\d+\.\d+\.\d+$') { "$core.0" } elseif ($core -match '^\d+\.\d+\.\d+\.\d+$') { $core } else { '2.5.52.0' }
+          $fv = if ($core -match '^\d+\.\d+\.\d+$') { "$core.0" } elseif ($core -match '^\d+\.\d+\.\d+\.\d+$') { $core } else { '2.5.56.0' }
           dotnet publish Windows/MicroCodeNative/MicroCode.csproj `
             -c Release -r win-x64 --self-contained true `
             -o Windows/MicroCodeNative/out-store `
@@ -77,6 +80,36 @@ jobs:
             -p:InformationalVersion=$v `
             -p:PublishReadyToRun=true
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify .NET 8 Store binary (--acp-server smoke test)
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path Windows/MicroCodeNative/out-store/MicroCode.exe
+          $tmpWs = Join-Path $env:TEMP "mc-store-smoke"
+          $tmpData = Join-Path $env:TEMP "mc-store-data"
+          New-Item -ItemType Directory -Force -Path $tmpWs, $tmpData | Out-Null
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $exe
+          $psi.Arguments = "--data-dir `"$tmpData`" --acp-server --workspace `"$tmpWs`""
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.CreateNoWindow = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"store-smoke","version":"1.0"}}}')
+            $proc.StandardInput.Flush()
+            $lineTask = $proc.StandardOutput.ReadLineAsync()
+            if (-not $lineTask.Wait(15000)) { throw "Timed out waiting for .NET 8 Store --acp-server response" }
+            $resp = $lineTask.Result
+            if ([string]::IsNullOrWhiteSpace($resp) -or $resp -notmatch '"protocolVersion"') {
+              throw "Invalid .NET 8 Store --acp-server response: $resp"
+            }
+            Write-Host ".NET 8 Store smoke PASS: $resp"
+          } finally {
+            try { if (-not $proc.HasExited) { $proc.Kill($true) } } catch {}
+          }
 
       - name: Build Microsoft Store MSIX package
         shell: pwsh

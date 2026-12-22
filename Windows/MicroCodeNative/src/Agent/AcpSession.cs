@@ -353,11 +353,13 @@ namespace MicroCode.Views
             _pending[id] = p;
         }
 
+        public AcpTurn Start(string task, string workspacePath, string model) { return Start(task, workspacePath, model, null); }
+
         /// <summary>Starts (or continues) a turn and returns its stream. A prompt sent while a turn runs cancels that turn and runs
         /// once the cancelled turn's response arrives.</summary>
-        public AcpTurn Start(string task, string workspacePath, string model)
+        public AcpTurn Start(string task, string workspacePath, string model, Action<AcpEvent> onEvent)
         {
-            var turn = new AcpTurn();
+            var turn = new AcpTurn { OnEvent = onEvent };
             lock (_gate)
             {
                 // one stream per turn: end the previous consumer's stream instead of orphaning it
@@ -365,10 +367,13 @@ namespace MicroCode.Views
                 _turn = turn;
                 string previousWorkspace = _workspace;
                 _workspace = workspacePath ?? "";
-                _model = model;
-                string requested = NormalizedRequestedModel(model);
-                if (requested != _requestedModelId) _lastUnavailableReported = null;
-                _requestedModelId = requested;
+                if (model != null)
+                {
+                    _model = model;
+                    string requested = NormalizedRequestedModel(model);
+                    if (requested != _requestedModelId) _lastUnavailableReported = null;
+                    _requestedModelId = requested;
+                }
 
                 if (_isStopping) FinalizeStop(false);
 
@@ -430,8 +435,7 @@ namespace MicroCode.Views
         /// <summary>Runs one turn to completion (or timeout / cancellation, which stop the agent).</summary>
         public AcpTurnResult RunTurn(string task, string workspacePath, string model, Action<AcpEvent> onEvent, int timeoutMs, CancellationToken ct)
         {
-            var turn = Start(task, workspacePath, model);
-            turn.OnEvent = onEvent;
+            var turn = Start(task, workspacePath, model, onEvent);
             try
             {
                 if (!turn.Completion.Wait(timeoutMs > 0 ? timeoutMs : Timeout.Infinite, ct))
@@ -1629,8 +1633,10 @@ namespace MicroCode.Views
                     var cmdArgs = AcpJson.Strs(prms, "args") ?? new List<string>();
                     string cwdParam = AcpJson.Str(prms, "cwd");
                     string cwd = cwdParam != null ? ResolveWorkspacePath(cwdParam) : WorkingDirectory;
+                    if (!IsPathInsideWorkspace(cwd)) { WriteRpc(AcpRpc.Error(reqId, -32602, "Terminal cwd outside workspace: " + cwd)); return; }
                     string termId = "term_" + Guid.NewGuid().ToString("N").Substring(0, 12);
                     var env = AcpToolEnvironment.CurrentEnvironment();
+                    env["PATH"] = AcpToolEnvironment.AugmentedPath(null);
                     env.Remove("MICROCODE_LOCAL_API_TOKEN");
                     foreach (var e in AcpJson.Objs(prms, "env") ?? new List<Dictionary<string, object>>())
                     {
@@ -1714,7 +1720,7 @@ namespace MicroCode.Views
         {
             if (string.IsNullOrEmpty(arg)) return "\"\"";
             if (arg.IndexOfAny(new[] { ' ', '\t', '"', '&', '|', '<', '>', '^', '(', ')', '%', '!' }) < 0) return arg;
-            return "\"" + arg.Replace("\"", "\"\"") + "\"";
+            return "\"" + arg.Replace("\"", "\\\"").Replace("%", "%%") + "\"";
         }
 
         /// <summary>Optional 1-based `line` and `limit` per the ACP spec, clamped before any arithmetic (agent values may be huge).</summary>

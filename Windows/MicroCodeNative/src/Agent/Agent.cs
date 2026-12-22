@@ -1150,7 +1150,7 @@ namespace MicroCode.Views
             foreach (var ag in AcpHostService.ListKnown())
             {
                 var agent = ag;
-                string badge = agent.Available ? "Installed" : "Not in PATH";
+                string badge = agent.UsesAcp == true ? "ACP v1" : agent.Available ? "CLI" : "Not in PATH";
                 acpItems.Add(new MenuItemSpec
                 {
                     Title = agent.Name + " (" + badge + ")",
@@ -2033,6 +2033,10 @@ namespace MicroCode.Views
                 AgentStore.Save();
                 ChatRuns.Notify();
                 AgentStore.Notify();
+                if (AIConfig.Mode == "cloud" && DotminiAuth.Session != null)
+                {
+                    var _ = DotminiAuth.RefreshEntitlement();
+                }
                 if (onReply != null) { try { onReply(reply); } catch (Exception cbEx) { System.Diagnostics.Debug.WriteLine("agent reply observer: " + cbEx); } }
                 bool continueQueue = task.Status == TaskStatus.RanToCompletion || run.ProcessQueueAfterStop;
                 run.ProcessQueueAfterStop = false;

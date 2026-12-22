@@ -344,7 +344,12 @@ namespace MicroCode.Core
             Process.Start(new ProcessStartInfo(path, "/SILENT /SP- /NORESTART /CLOSEAPPLICATIONS /update=1") { UseShellExecute = true });
             CrashReporter.Breadcrumb("update: started installer " + path);
             var app = Application.Current;
-            if (app != null && app.MainWindow != null) app.MainWindow.Close();
+            if (app != null && app.MainWindow != null)
+            {
+                var mw = app.MainWindow as MicroCode.Views.MainWindow;
+                if (mw != null) mw.ForceQuitForUpdate();
+                else app.MainWindow.Close();
+            }
         }
 
         // MARK: - Entry points

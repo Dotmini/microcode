@@ -44,7 +44,7 @@ namespace MicroCode.Views
             A("codex", "codex", "OpenAI Codex", "OpenAI Codex CLI & flagship coding models", "ChatGPT Plus / API", "codex", "npm install -g @openai/codex", "codex login", "exec {prompt}", false, null);
             A("gemini_cli", "gemini", "Google Gemini CLI", "Official `@google/gemini-cli` autonomous agent", "Free Tier / Google AI", "gemini", "npm install -g @google/gemini-cli", "gemini", "-p {prompt}", false, null);
             A("opencode", "opencode", "OpenCode", "Open-source coding agent & local models", "Free & Local Models", "opencode", "npm install -g opencode-ai@latest", "opencode auth login", "run {prompt}", false, null);
-            A("cursor_agent", "cursor-agent", "Cursor Agent", "Cursor background agent CLI (`cursor-agent`)", "Cursor Pro", "cursor-agent", "curl -fsSL https://cursor.com/install-cli | bash", "cursor-agent login", "-p {prompt}", false, "Runs in Git Bash or WSL on Windows.");
+            A("cursor_agent", "cursor", "Cursor Agent", "Cursor background agent CLI (`cursor-agent`)", "Cursor Pro", "cursor-agent", "curl -fsSL https://cursor.com/install-cli | bash", "cursor-agent login", "-p {prompt}", false, "Runs in Git Bash or WSL on Windows.");
             A("github_copilot", "copilot", "GitHub Copilot CLI", "GitHub Copilot workspace CLI (`copilot` / `gh copilot`)", "GitHub Copilot", "copilot", "npm install -g @github/copilot", "copilot auth", "-p {prompt}", false, null);
             A("goose", "goose", "Block Goose (ACP)", "Block Goose native ACP v1 agent (`goose acp`)", "ACP v1 Native", "goose", "winget install --id Block.Goose --exact", "goose configure", "run --text {prompt}", false, null);
             A("cline", "cline", "Cline CLI", "Cline autonomous coding CLI (`cline`)", "Any Provider / 9Router", "cline", "npm install -g cline", "cline auth", "-p {prompt}", false, null);
@@ -54,12 +54,19 @@ namespace MicroCode.Views
 
         public static AgentConnectionType Find(string id) { return All.FirstOrDefault(a => a.Id == id || a.AcpId == id); }
 
-        /// <summary>Saved Configure / Connect choices are re-registered with the ACP host (binary path and launch arguments).</summary>
+        /// <summary>Saved Configure / Connect choices are applied to the ACP host without shadowing built-in ACP kinds.</summary>
         public static void ApplySaved()
         {
             foreach (var a in All)
             {
                 string path = Defaults.Str("acp_path_" + a.AcpId, ""), args = Defaults.Str("acp_args_" + a.AcpId, "");
+                var kind = AcpAgentKinds.Find(a.AcpId);
+                if (kind != null && kind != AcpAgentKinds.Custom)
+                {
+                    if (path.Length > 0 || args.Length > 0)
+                        AcpHostService.ConfigureBuiltIn(kind, path, args);
+                    continue;
+                }
                 bool known = AcpHostService.ListKnown().Any(k => k.Id == a.AcpId);
                 if (path.Length > 0 || args.Length > 0 || !known)
                     AcpHostService.RegisterAdapter(a.AcpId, a.Title, path.Length > 0 ? path : a.Command, args.Length > 0 ? args : a.ArgTemplate, false);
@@ -138,7 +145,7 @@ namespace MicroCode.Views
                 var title = V.H(6, V.T(a.Title, 13, FontWeights.SemiBold, t.Primary), V.Box(V.T(a.Badge, 9.5, FontWeights.Medium, t.Secondary), V.P(6, 1.5), t.P(0.06), 8));
                 if (a.Recommended) title.Children.Add(V.Box(V.T("Recommended", 9.5, FontWeights.SemiBold, t.Primary), V.P(6, 1.5), Brushes.Transparent, 8, t.P(0.25), 0.8));
                 var status = V.H(6, V.Dot(6, installed ? t.P(0.85) : t.S(0.35)), V.T(installed ? "Installed · " + info.ResolvedPath : (_known.Count == 0 ? "Checking…" : "Not installed"), 11, FontWeights.Normal, t.Secondary));
-                if (installed) status.Children.Add(V.Box(V.T("Headless CLI", 9, FontWeights.Medium, t.Secondary), V.P(6, 1), t.P(0.06), 8));
+                if (installed) status.Children.Add(V.Box(V.T(info.UsesAcp == true ? "ACP v1 Native" : "Headless CLI", 9, FontWeights.Medium, t.Secondary), V.P(6, 1), t.P(0.06), 8));
                 if (active == a.AcpId) status.Children.Add(V.Box(V.T("Active in Chat", 9.5, FontWeights.SemiBold, t.Primary), V.P(6, 1.5), Brushes.Transparent, 8, t.P(0.25), 0.8));
                 var tile = V.Size(V.Box(V.T(a.Title.Substring(0, 1), 15, FontWeights.Bold, t.Primary), V.P(0), t.P(0.04), 8, t.P(0.1), 1), 40, 40);
                 ((FrameworkElement)tile.Child).HorizontalAlignment = HorizontalAlignment.Center;
@@ -197,13 +204,26 @@ namespace MicroCode.Views
             SetFooter(V.H(8,
                 Pill("Back to Agents", "chevron.left", Brushes.Transparent, t.Secondary, () => { _wizard = null; Render(); }), V.Sp(),
                 Pill("Cancel", null, t.P(0.08), t.Primary, Close),
-                Pill("Connect " + a.Title, "link", installed ? t.Accent : t.P(0.12), installed ? Brushes.White : t.Secondary, () =>
+                Pill("Connect & Open " + a.Title, "link", installed ? t.Accent : t.P(0.12), installed ? Brushes.White : t.Secondary, () =>
                 {
                     if (!installed) { MessageBox.Show(this, a.Title + " is not installed yet. Install it first (step 1), then Re-check.", "Connect"); return; }
-                    AcpHostService.RegisterAdapter(a.AcpId, a.Title, info.ResolvedPath, Defaults.Str("acp_args_" + a.AcpId, a.ArgTemplate), false);
+                    var kind = AcpAgentKinds.Find(a.AcpId);
+                    if (kind != null && kind != AcpAgentKinds.Custom)
+                    {
+                        string customPath = Defaults.Str("acp_path_" + a.AcpId, "");
+                        string customArgs = Defaults.Str("acp_args_" + a.AcpId, "");
+                        if (customPath.Length > 0 || customArgs.Length > 0)
+                            AcpHostService.ConfigureBuiltIn(kind, customPath.Length > 0 ? customPath : info.ResolvedPath, customArgs);
+                        AcpHostService.QuickConnect(kind, null);
+                    }
+                    else
+                    {
+                        AcpHostService.RegisterAdapter(a.AcpId, a.Title, info.ResolvedPath, Defaults.Str("acp_args_" + a.AcpId, a.ArgTemplate), false);
+                    }
                     AgentConnectionCatalog.ActiveAgent = a.AcpId;
                     _app.Notify("agentBar");
                     Close();
+                    AcpChatWindow.Open(a.AcpId, _app.WorkspaceFolder);
                 })));
         }
     }
@@ -324,8 +344,20 @@ namespace MicroCode.Views
                 var head = V.H(10, V.Dot(7, a.Available ? t.SysGreen : t.S(0.35)),
                     V.VLead(2, V.H(6, V.T(a.Name, 12.5, FontWeights.SemiBold, t.Primary), isActive ? V.Box(V.T("ACTIVE", 8.5, FontWeights.Bold, t.SysGreen), V.P(5, 1), t.Op(t.SysGreen, 0.12), 4) : null),
                         V.Mono(status, 10, FontWeights.Normal, a.Available ? t.Secondary : t.SysOrange)), V.Sp());
-                if (isActive) head.Children.Add(Pill("Disconnect", null, t.P(0.08), t.Primary, () => { AgentConnectionCatalog.ActiveAgent = ""; _app.Notify("agentBar"); Render(); }));
-                else if (a.Available) head.Children.Add(Pill("Connect", null, t.Accent, Brushes.White, () => { AgentConnectionCatalog.ActiveAgent = ag.Id; _app.Notify("agentBar"); Render(); }));
+                if (isActive)
+                {
+                    head.Children.Add(Pill("Open ACP Chat", "terminal", t.Accent, Brushes.White, () => AcpChatWindow.Open(ag.Id, _app.WorkspaceFolder)));
+                    head.Children.Add(Pill("Disconnect", null, t.P(0.08), t.Primary, () => { AgentConnectionCatalog.ActiveAgent = ""; _app.Notify("agentBar"); Render(); }));
+                }
+                else if (a.Available) head.Children.Add(Pill("Connect", null, t.Accent, Brushes.White, () =>
+                {
+                    var k = AcpAgentKinds.Find(ag.Id);
+                    if (k != null && k != AcpAgentKinds.Custom) AcpHostService.QuickConnect(k, null);
+                    AgentConnectionCatalog.ActiveAgent = ag.Id;
+                    _app.Notify("agentBar");
+                    Render();
+                    AcpChatWindow.Open(ag.Id, _app.WorkspaceFolder);
+                }));
                 else
                 {
                     var type = AgentConnectionCatalog.Find(a.Id);
@@ -370,10 +402,15 @@ namespace MicroCode.Views
                     }),
                     Pill("Save Configuration", "checkmark", t.Accent, Brushes.White, () =>
                     {
-                        Defaults.Set("acp_path_" + a.Id, pathBox.Text.Trim());
-                        Defaults.Set("acp_args_" + a.Id, argsBox.Text.Trim());
+                        string pText = pathBox.Text.Trim(), aText = argsBox.Text.Trim();
+                        Defaults.Set("acp_path_" + a.Id, pText);
+                        Defaults.Set("acp_args_" + a.Id, aText);
                         Defaults.Flush();
-                        AcpHostService.RegisterAdapter(a.Id, a.Name, pathBox.Text.Trim().Length > 0 ? pathBox.Text.Trim() : a.Command, argsBox.Text.Trim().Length > 0 ? argsBox.Text.Trim() : a.ArgTemplate, a.UseStdinPrompt);
+                        var kind = AcpAgentKinds.Find(a.Id);
+                        if (kind != null && kind != AcpAgentKinds.Custom)
+                            AcpHostService.ConfigureBuiltIn(kind, pText, aText);
+                        else
+                            AcpHostService.RegisterAdapter(a.Id, a.Name, pText.Length > 0 ? pText : a.Command, aText.Length > 0 ? aText : a.ArgTemplate, a.UseStdinPrompt);
                         _configuring = null;
                         Rescan();
                     })));

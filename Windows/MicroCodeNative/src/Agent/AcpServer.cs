@@ -571,7 +571,7 @@ namespace MicroCode.Views
                 Approve = (step, args) => turn.RequestPermission(ToolTitle(step), ToolKind(step.Name), AgentRunner.RequestText(step))
             };
             string ws = Directory.Exists(turn.Workspace) ? turn.Workspace : _defaultWorkspace;
-            var res = AgentRunner.RunIsolated(ws, ws, history, sys, turn.Mode == "plan", cb, turn.Token).GetAwaiter().GetResult();
+            var res = AgentRunner.RunIsolated(ws, ws, history, sys, turn.Mode == "plan", cb, turn.Token, turn.Model).GetAwaiter().GetResult();
             return res.Text ?? "";
         }
 

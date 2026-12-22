@@ -110,6 +110,14 @@ namespace MicroCode.Views
         TrayIcon _tray;
         bool _quitting, _quitAfterRun;
 
+        /// <summary>Bypasses background-AI tray hide so silent installer updates can exit cleanly.</summary>
+        public void ForceQuitForUpdate()
+        {
+            _quitting = true;
+            try { Defaults.Flush(); } catch { }
+            Close();
+        }
+
         void OnAgentRunState(bool active)
         {
             Dispatcher.BeginInvoke(new Action(() =>

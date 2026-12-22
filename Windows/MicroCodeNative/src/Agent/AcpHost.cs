@@ -82,9 +82,9 @@ namespace MicroCode.Views
             return null;
         }
 
-        /// <summary>Resolves a command name or path to a runnable file: absolute path (else its basename), standard install dirs, then PATH.
+        /// <summary>Fast non-recursive executable lookup: absolute path, standard install dirs, fresh Registry User+Machine PATH, then process PATH.
         /// Never spawns a process.</summary>
-        public static string ResolveExecutablePath(string command)
+        public static string ResolveExecutablePathBasic(string command)
         {
             string trimmed = (command ?? "").Trim().Trim('"');
             if (trimmed.Length == 0) return null;
@@ -95,7 +95,7 @@ namespace MicroCode.Views
                     if (File.Exists(trimmed) && IsRunnableFile(trimmed)) return trimmed;
                     foreach (var ext in RunnableExts) if (File.Exists(trimmed + ext)) return trimmed + ext;
                     string baseName = Path.GetFileNameWithoutExtension(trimmed);
-                    return baseName.Length > 0 && baseName != trimmed ? ResolveExecutablePath(baseName) : null;
+                    return baseName.Length > 0 && baseName != trimmed ? ResolveExecutablePathBasic(baseName) : null;
                 }
                 if (trimmed.IndexOfAny(new[] { '\\', '/' }) >= 0) return null;
             }
@@ -105,9 +105,38 @@ namespace MicroCode.Views
                 string hit = ProbeDirectory(dir, trimmed);
                 if (hit != null) return hit;
             }
+            // Fresh User + Machine PATH from Registry so CLIs installed via nvm/fnm/pnpm/choco or after launch are found immediately
+            foreach (var target in new[] { EnvironmentVariableTarget.User, EnvironmentVariableTarget.Machine })
+            {
+                string regPath = null;
+                try { regPath = Environment.GetEnvironmentVariable("PATH", target); } catch { }
+                if (string.IsNullOrEmpty(regPath)) continue;
+                foreach (var rawDir in regPath.Split(';'))
+                {
+                    string dir = Environment.ExpandEnvironmentVariables(rawDir.Trim().Trim('"'));
+                    string hit = ProbeDirectory(dir, trimmed);
+                    if (hit != null) return hit;
+                }
+            }
             foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
             {
                 string hit = ProbeDirectory(dir, trimmed);
+                if (hit != null) return hit;
+            }
+            return null;
+        }
+
+        /// <summary>Resolves a command name or path to a runnable file: basic lookup + cached login-shell/npm-prefix directories.
+        /// Never spawns a process.</summary>
+        public static string ResolveExecutablePath(string command)
+        {
+            string hit = ResolveExecutablePathBasic(command);
+            if (hit != null) return hit;
+            string trimmed = (command ?? "").Trim().Trim('"');
+            if (trimmed.Length == 0 || trimmed.IndexOfAny(new[] { '\\', '/' }) >= 0) return null;
+            foreach (var dir in AcpLoginShellPath.CachedDirectories())
+            {
+                hit = ProbeDirectory(dir, trimmed);
                 if (hit != null) return hit;
             }
             return null;
@@ -369,40 +398,94 @@ namespace MicroCode.Views
 
         // ── legacy one-shot API (/acp, sub-agents) ───────────────────────────
 
+        /// <summary>Updates a built-in ACP agent kind's executable path or arguments in persisted configs without inserting a shadowing legacy adapter.</summary>
+        public static void ConfigureBuiltIn(AcpAgentKind kind, string customCommand, string customArgTemplate)
+        {
+            if (kind == null || kind == AcpAgentKinds.Custom) return;
+            lock (_gate)
+            {
+                EnsureLoaded();
+                _adapters.Remove(kind.Alias);
+                _adapters.Remove(kind.EngineId);
+                string resolved = !string.IsNullOrWhiteSpace(customCommand) ? customCommand.Trim() : (ResolveAgentBinary(kind) ?? kind.DefaultCommand);
+                var existing = _configs.FirstOrDefault(c => c.KindRaw == kind.Raw);
+                if (existing == null)
+                {
+                    existing = AcpAgentConfig.DefaultFor(kind, resolved);
+                    _configs.Add(existing);
+                }
+                else
+                {
+                    existing.Command = resolved;
+                }
+                if (!string.IsNullOrWhiteSpace(customArgTemplate))
+                {
+                    var parsed = SplitTemplate(customArgTemplate.Replace("{prompt}", "").Trim());
+                    if (parsed.Count > 0) existing.Arguments = kind.SupportsEffortFlag ? parsed : AcpAgentDetection.StripEffortArguments(parsed);
+                }
+                AcpAgentSession s;
+                if (_sessions.TryGetValue(existing.Id, out s)) s.SyncConfig(existing);
+                SaveConfigs();
+            }
+            Raise();
+        }
+
         public static void RegisterAdapter(string id, string name, string command, string argTemplate, bool useStdinPrompt)
         {
             if (string.IsNullOrWhiteSpace(id)) return;
+            string cleanId = id.Trim();
+            // Never let legacy RegisterAdapter shadow a built-in ACP kind (claude, codex, gemini, goose, cursor, ...)
+            var builtIn = AcpAgentKinds.Find(cleanId);
+            if (builtIn != null && builtIn != AcpAgentKinds.Custom)
+            {
+                ConfigureBuiltIn(builtIn, command, argTemplate);
+                return;
+            }
             lock (_gate)
             {
-                _adapters[id.Trim()] = new AcpAgentInfo
+                _adapters[cleanId] = new AcpAgentInfo
                 {
-                    Id = id.Trim(), EngineId = id.Trim(), Name = name ?? id.Trim(), Command = command ?? id.Trim(),
+                    Id = cleanId, EngineId = cleanId, Name = name ?? cleanId, Command = command ?? cleanId,
                     ArgTemplate = argTemplate ?? "{prompt}", UseStdinPrompt = useStdinPrompt
                 };
             }
             Raise();
         }
 
-        /// <summary>The 12 installable kinds (custom excluded) plus adapters registered with RegisterAdapter. File checks only.</summary>
+        /// <summary>The 12 installable kinds (custom excluded) plus custom adapters registered with RegisterAdapter. File checks only.</summary>
         public static List<AcpAgentInfo> ListKnown()
         {
             var list = new List<AcpAgentInfo>();
+            var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var kind in AcpAgentKinds.All)
             {
                 if (kind == AcpAgentKinds.Custom) continue;
                 string path = ResolveAgentBinary(kind);
+                if (path == null)
+                {
+                    // Check persisted custom command path configured by user
+                    var cfg = RegisteredConfigs.FirstOrDefault(c => c.KindRaw == kind.Raw);
+                    if (cfg != null && !string.IsNullOrEmpty(cfg.Command))
+                        path = ResolveExecutablePath(cfg.Command) ?? (File.Exists(cfg.Command) ? cfg.Command : null);
+                }
                 bool? usesAcp; string install;
                 string label = TransportSummary(kind, out usesAcp, out install);
+                var cachedAdapter = AcpAdapterResolver.Cached(kind);
+                bool hasDedicatedAdapter = cachedAdapter != null && cachedAdapter.UsesAcp && !string.IsNullOrEmpty(cachedAdapter.Executable);
+                string effectivePath = path ?? (hasDedicatedAdapter ? cachedAdapter.Executable : "");
+                seenIds.Add(kind.Alias);
+                seenIds.Add(kind.EngineId);
                 list.Add(new AcpAgentInfo
                 {
                     Id = kind.Alias, EngineId = kind.EngineId, Name = kind.DisplayName, Command = kind.DefaultCommand,
-                    ResolvedPath = path ?? "", Available = path != null, UsesAcp = usesAcp, AdapterLabel = label, InstallCommand = install
+                    ResolvedPath = effectivePath, Available = !string.IsNullOrEmpty(effectivePath), UsesAcp = usesAcp, AdapterLabel = label, InstallCommand = install
                 });
             }
             lock (_gate)
             {
                 foreach (var a in _adapters.Values)
                 {
+                    if (seenIds.Contains(a.Id)) continue;
                     string resolved = ResolveExecutablePath(a.Command) ?? (File.Exists(a.Command) ? a.Command : null);
                     list.Add(new AcpAgentInfo { Id = a.Id, EngineId = a.EngineId, Name = a.Name, Command = a.Command, ArgTemplate = a.ArgTemplate, UseStdinPrompt = a.UseStdinPrompt, ResolvedPath = resolved ?? "", Available = resolved != null, UsesAcp = AcpAgentDetection.IsAcp(a.Command, SplitTemplate(a.ArgTemplate)) });
                 }
@@ -424,8 +507,10 @@ namespace MicroCode.Views
         {
             var sw = Stopwatch.StartNew();
             var res = new AcpRunResult { AgentId = agentId ?? "" };
+            var builtInKind = AcpAgentKinds.Find(agentId);
             AcpAgentInfo adapter = null;
-            lock (_gate) if (!string.IsNullOrEmpty(agentId)) _adapters.TryGetValue(agentId.Trim(), out adapter);
+            if (builtInKind == null || builtInKind == AcpAgentKinds.Custom)
+                lock (_gate) if (!string.IsNullOrEmpty(agentId)) _adapters.TryGetValue(agentId.Trim(), out adapter);
             AcpAgentConfig cfg = null;
             if (adapter != null)
             {
@@ -435,7 +520,7 @@ namespace MicroCode.Views
             }
             else
             {
-                var kind = AcpAgentKinds.Find(agentId);
+                var kind = builtInKind;
                 if (kind == null || kind == AcpAgentKinds.Custom) { res.Error = "Unknown ACP agent: " + (agentId ?? ""); res.DurationMs = sw.ElapsedMilliseconds; return res; }
                 var registered = RegisteredConfigs.FirstOrDefault(c => c.KindRaw == kind.Raw);
                 string path = ResolveAgentBinary(kind);

@@ -526,6 +526,9 @@ namespace MicroCode.Views
         public string TunnelProvider { get; private set; }
         public readonly List<ConnectedPhoneDevice> ConnectedDevices = new List<ConnectedPhoneDevice>();
         readonly HashSet<string> _approvedIds = new HashSet<string>();
+        string _remoteAcpAgentId = "";
+        CancellationTokenSource _remoteAcpCts;
+        volatile bool _remoteAcpRunning;
 
         PhoneCompanionService()
         {
@@ -1561,6 +1564,7 @@ namespace MicroCode.Views
                     return MakeJson(new Dictionary<string, object> { { "ok", true } });
 
                 case "POST /api/stop":
+                    try { var c = _remoteAcpCts; if (c != null) c.Cancel(); } catch { }
                     InvokeOnUI(() => { if (AgentStore.CurrentView != null) AgentStore.CurrentView.StopRun(); });
                     TriggerShadowSync(false);
                     return MakeJson(new Dictionary<string, object> { { "ok", true } });
@@ -1907,7 +1911,7 @@ namespace MicroCode.Views
                 var ws = AppState.Shared.WorkspaceFolder;
                 var sess = AgentStore.Active;
                 var av = AgentStore.CurrentView;
-                bool isLoading = av != null && av.IsRunning;
+                bool isLoading = (av != null && av.IsRunning) || _remoteAcpRunning;
                 var msgs = new List<Dictionary<string, object>>();
                 if (sess != null)
                 {
@@ -1976,6 +1980,9 @@ namespace MicroCode.Views
                 bool hasLocalPrev = activeDevPort == 0 && HasLocalStaticPreview(ws);
                 string wsTitle = !string.IsNullOrEmpty(ws) ? Path.GetFileName(ws.TrimEnd('\\')) : "General";
                 string activeProvBrand = InferBrandIconId(AIConfig.Model, AIConfig.Provider);
+                string activeLabel = !string.IsNullOrEmpty(_remoteAcpAgentId)
+                    ? ("ACP · " + _remoteAcpAgentId)
+                    : (AIConfig.BadgeTitle + " · " + AIConfig.ModelDisplayName);
                 var d = new Dictionary<string, object> {
                     { "macName", Environment.MachineName },
                     { "os", "windows" },
@@ -1986,7 +1993,7 @@ namespace MicroCode.Views
                     { "workspaceLangs", activeLang.Item3 },
                     { "sessionTitle", sess != null ? (sess.Name ?? "Conversation") : "New Chat" },
                     { "activeChatId", sess != null ? sess.Id : "" },
-                    { "modelLabel", AIConfig.BadgeTitle + " · " + AIConfig.ModelDisplayName },
+                    { "modelLabel", activeLabel },
                     { "providerId", activeProvBrand },
                     { "previewReloadSeq", 0 },
                     { "hasLocalPreview", hasLocalPrev },
@@ -2040,12 +2047,26 @@ namespace MicroCode.Views
         List<Dictionary<string, object>> BuildAvailableModels()
         {
             var list = new List<Dictionary<string, object>>();
+            // 1. Installed Windows ACP Coding Agents (so Android ACP Bridge & Mobile Connect PWA can drive Windows ACP CLIs too!)
+            foreach (var ag in AcpHostService.ListKnown())
+            {
+                if (!ag.Available) continue;
+                bool acpAct = !string.IsNullOrEmpty(_remoteAcpAgentId) && string.Equals(_remoteAcpAgentId, ag.Id, StringComparison.OrdinalIgnoreCase);
+                string icon = InferBrandIconId(ag.Id, ag.Id);
+                list.Add(new Dictionary<string, object> {
+                    { "group", "ACP Coding Agents (Windows PC)" },
+                    { "id", "acp:" + ag.Id }, { "modelId", ag.Id }, { "name", ag.Name },
+                    { "mode", "acp" }, { "provider", ag.Id }, { "iconId", icon }, { "providerIconId", icon },
+                    { "badge", ag.UsesAcp == true ? "ACP v1" : "CLI" },
+                    { "active", acpAct }, { "selected", acpAct }
+                });
+            }
             DotminiCloud.EnsureFresh();
             string activeMode = AIConfig.Mode;
             string activeId = AIConfig.Model;
             foreach (var cm in DotminiCloud.Models.Take(40))
             {
-                bool act = activeMode == "cloud" && string.Equals(cm.Id, activeId, StringComparison.OrdinalIgnoreCase);
+                bool act = string.IsNullOrEmpty(_remoteAcpAgentId) && activeMode == "cloud" && string.Equals(cm.Id, activeId, StringComparison.OrdinalIgnoreCase);
                 string icon = InferBrandIconId(cm.Id, cm.Provider);
                 list.Add(new Dictionary<string, object> {
                     { "group", "Dotmini Cloud · " + DotminiCloud.ProviderName(cm.Provider) },
@@ -2085,6 +2106,17 @@ namespace MicroCode.Views
         {
             InvokeOnUI(() =>
             {
+                string mLower = (mode ?? "").Trim().ToLowerInvariant();
+                if (mLower == "acp")
+                {
+                    string id = (provider ?? "").Trim();
+                    if (string.IsNullOrEmpty(id)) id = (modelId ?? "").Trim();
+                    if (id.StartsWith("acp:", StringComparison.OrdinalIgnoreCase)) id = id.Substring(4);
+                    _remoteAcpAgentId = id;
+                    AppState.Shared.Notify("agentBar");
+                    return;
+                }
+                _remoteAcpAgentId = "";
                 AIConfig.Mode = mode;
                 if (mode == "cloud") AIConfig.SetModelFor("omni", modelId);
                 else if (mode == "local") AIConfig.SetModelFor("local", modelId);
@@ -2118,6 +2150,75 @@ namespace MicroCode.Views
 
         void DispatchRemotePrompt(string prompt, List<string> attachments)
         {
+            string activeAcp = _remoteAcpAgentId;
+            if (!string.IsNullOrEmpty(activeAcp))
+            {
+                string fullPrompt = prompt ?? "";
+                if (attachments != null && attachments.Count > 0)
+                    fullPrompt = (fullPrompt.Length > 0 ? fullPrompt + "\n\n" : "") + string.Join("\n", attachments.Select(p => "[Uploaded from Mobile: " + p + "]"));
+                string ws = AppState.Shared != null ? AppState.Shared.WorkspaceFolder : Environment.CurrentDirectory;
+                ChatMessage replyMsg = null;
+                InvokeOnUI(() =>
+                {
+                    var sess = AgentStore.Current;
+                    if (sess == null) { AgentStore.NewChat(ws); sess = AgentStore.Current; }
+                    if (sess != null)
+                    {
+                        sess.Messages.Add(new ChatMessage { Role = "user", Content = fullPrompt });
+                        replyMsg = new ChatMessage { Role = "assistant", Content = "", Thinking = "", Model = "ACP · " + activeAcp };
+                        sess.Messages.Add(replyMsg);
+                        sess.Updated = DateTime.Now;
+                        AgentStore.Notify();
+                    }
+                });
+                try { var prev = _remoteAcpCts; if (prev != null) prev.Cancel(); } catch { }
+                var cts = new CancellationTokenSource();
+                _remoteAcpCts = cts;
+                _remoteAcpRunning = true;
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        var res = AcpHostService.RunPrompt(activeAcp, fullPrompt, ws, null, 300000, ev =>
+                        {
+                            if (ev == null || replyMsg == null) return;
+                            InvokeOnUI(() =>
+                            {
+                                if (ev.Type == "text" && !string.IsNullOrEmpty(ev.Text)) replyMsg.Content += ev.Text;
+                                else if (ev.Type == "thinking" && !string.IsNullOrEmpty(ev.Text)) replyMsg.Thinking += ev.Text;
+                                else if (ev.Type == "tool_call" || ev.Type == "tool_result")
+                                {
+                                    replyMsg.Steps.Add(new ToolStep { Name = ev.ToolName ?? "acp_tool", Target = ev.Text ?? "", Result = ev.Text ?? "", Ok = ev.Type != "error" });
+                                }
+                                AgentStore.Notify();
+                            });
+                        }, cts.Token);
+                        InvokeOnUI(() =>
+                        {
+                            if (replyMsg != null)
+                            {
+                                if (!string.IsNullOrEmpty(res.Output) && string.IsNullOrEmpty(replyMsg.Content)) replyMsg.Content = res.Output;
+                                if (!res.Success && !string.IsNullOrEmpty(res.Error)) replyMsg.Content += (replyMsg.Content.Length > 0 ? "\n\n" : "") + "⚠️ " + res.Error;
+                                AgentStore.Save();
+                                AgentStore.Notify();
+                            }
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        InvokeOnUI(() =>
+                        {
+                            if (replyMsg != null) { replyMsg.Content += "\n⚠️ ACP error: " + ex.Message; AgentStore.Notify(); }
+                        });
+                    }
+                    finally
+                    {
+                        _remoteAcpRunning = false;
+                        TriggerShadowSync(true);
+                    }
+                });
+                return;
+            }
             InvokeOnUI(() =>
             {
                 string fullPrompt = prompt ?? "";

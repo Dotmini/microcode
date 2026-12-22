@@ -83,8 +83,17 @@ namespace MicroCode.Views
         /// is checked against the real workspace file the copy mirrors.</summary>
         public static async Task<AgentResult> RunIsolated(string root, string workspace, List<ChatMessage> history, string system, bool readOnly, AgentCallbacks cb, CancellationToken ct)
         {
+            return await RunIsolated(root, workspace, history, system, readOnly, cb, ct, null);
+        }
+
+        static readonly AsyncLocal<string> IsolatedModelOverride = new AsyncLocal<string>();
+
+        public static async Task<AgentResult> RunIsolated(string root, string workspace, List<ChatMessage> history, string system, bool readOnly, AgentCallbacks cb, CancellationToken ct, string modelOverride)
+        {
             Isolated.Value = new Isolation { Root = System.IO.Path.GetFullPath(root).TrimEnd('\\'), Workspace = workspace };
-            return await Run(history, system, true, readOnly, null, cb, ct);
+            IsolatedModelOverride.Value = string.IsNullOrWhiteSpace(modelOverride) ? null : modelOverride.Trim();
+            try { return await Run(history, system, true, readOnly, null, cb, ct); }
+            finally { IsolatedModelOverride.Value = null; }
         }
 
         /// <summary>Runs one tool inside an isolated copy (engine-run commands: Auditor tests, PNS verification). Errors come back as "Error: …".</summary>
@@ -323,11 +332,12 @@ namespace MicroCode.Views
 
         static string SafeResolve(string p) { try { return Resolve(p); } catch (Exception) { return null; } }
 
-        /// <summary>resolveFailoverCandidate (BYOK part): the next configured provider not tried in this turn. The history is in
-        /// the provider's own wire format, so only a provider with the same format can take over mid-run.</summary>
-        static AIEndpoint FailoverCandidate(AIEndpoint cur, HashSet<string> tried)
+        /// <summary>resolveFailoverCandidate (BYOK-only): the next configured BYOK provider not tried in this turn.
+        /// Strictly isolated: NEVER fails over out of Enterprise, Dotmini Cloud, or Web Subscription into personal BYOK keys.</summary>
+        public static AIEndpoint FailoverCandidate(AIEndpoint cur, HashSet<string> tried)
         {
-            if (!Defaults.Bool("autoFailoverEnabled", true)) return null;
+            if (cur == null || cur.IsEnterprise || cur.IsCloud || cur.IsSubscription) return null;
+            if (!Defaults.Bool("autoFailoverEnabled", false)) return null;
             foreach (var id in new[] { "gemini", "anthropic", "openai", "glm", "deepseek" })
             {
                 string key = AIConfig.KeyFor(id);
@@ -371,6 +381,8 @@ namespace MicroCode.Views
             bool mcp = tools && !InIsolation;
             if (mcp) McpManager.EnsureSynced(AppState.Shared != null ? AppState.Shared.WorkspaceFolder : null);
             var ep = await AIEndpoint.Resolve(false);
+            string forcedModel = IsolatedModelOverride.Value;
+            if (!string.IsNullOrEmpty(forcedModel)) ep.Model = forcedModel;
             var res = new AgentResult { Model = ep.Model };
             bool anthropic = ep.Format == "anthropic";
             bool xml = XmlBridge.Contains(ep.BaseUrl + "::" + ep.Model);
@@ -439,8 +451,15 @@ namespace MicroCode.Views
                 catch (OperationCanceledException) { ct.ThrowIfCancellationRequested(); fail = new AIException(0, "The request timed out.", "ai"); }
                 if (fail != null)
                 {
-                    // expired Dotmini session: refresh the token once and retry the same step
-                    if ((fail.Status == 401 || fail.Status == 403) && ep.IsCloud && !refreshed) { refreshed = true; ep = await AIEndpoint.Resolve(true); iter--; continue; }
+                    // expired Dotmini Cloud / Web Subscription (Copilot, Codex, Claude) / Enterprise session: refresh token once and retry
+                    if ((fail.Status == 401 || fail.Status == 403) && (ep.IsCloud || ep.IsSubscription || ep.IsEnterprise) && !refreshed)
+                    {
+                        refreshed = true;
+                        ep = await AIEndpoint.Resolve(true);
+                        if (!string.IsNullOrEmpty(forcedModel)) ep.Model = forcedModel;
+                        iter--;
+                        continue;
+                    }
                     // model without function calling (common on Local LLM / Ollama / LM Studio): retry over the XML tool bridge
                     bool isLocal = string.Equals(ep.Provider, "local", StringComparison.OrdinalIgnoreCase);
                     bool toolsRejected = schemas != null && !xml && (
@@ -465,8 +484,8 @@ namespace MicroCode.Views
                         return res;
                     }
                     bool rate = ProviderErrors.IsRateLimit(st, why), quota = ProviderErrors.IsQuotaOrOverload(st, why), transient = ProviderErrors.IsTransient(st, why);
-                    // zero-drop auto-failover: a provider switch does not count as an iteration
-                    if (rate || quota || (transient && recoveries >= 1))
+                    // zero-drop auto-failover (BYOK-only; never silently bypass HTTP 402 billing or break Cloud/Sub/Enterprise isolation)
+                    if (st != 402 && (rate || quota || (transient && recoveries >= 1)))
                     {
                         var backup = FailoverCandidate(ep, tried);
                         if (backup != null)

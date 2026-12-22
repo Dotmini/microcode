@@ -8,7 +8,7 @@
 # Usage:
 #   pwsh Windows/MicroCodeNative/installer/package-msix.ps1 -Version 2.5.52 -BuildDir out-ci -DistDir dist
 param(
-    [string]$Version = '2.5.55',
+    [string]$Version = '2.5.56',
     [string]$BuildDir = 'out-ci',
     [string]$DistDir = 'dist',
     [string]$PackageName = '',

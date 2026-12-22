@@ -47,6 +47,7 @@ static class AgentLoopTests
         try
         {
             ProviderErrorTests();
+            FailoverIsolationTests();
             StallGuardTests();
             AccumulatorTests();
             PlanModeTests();
@@ -67,6 +68,31 @@ static class AgentLoopTests
         Console.WriteLine();
         Console.WriteLine(_pass + " passed, " + _fail + " failed");
         return _fail == 0 ? 0 : 1;
+    }
+
+    static void FailoverIsolationTests()
+    {
+        // Seed a BYOK key so failover would have a target if isolation were broken
+        AIConfig.SetKeyFor("openai", "sk-test-byok-isolation");
+        var tried = new HashSet<string>();
+        var byokEp = new AIEndpoint { Provider = "deepseek", Format = "openai", Model = "deepseek-chat", Key = "sk-ds" };
+        // Default must be OFF (matching macOS AgentService.swift)
+        Defaults.Set("autoFailoverEnabled", false);
+        Check(AgentRunner.FailoverCandidate(byokEp, tried) == null, "Failover: disabled by default even for BYOK");
+
+        // Even when user explicitly enables autoFailoverEnabled, Cloud / Subscription / Enterprise MUST NEVER cross over to BYOK
+        Defaults.Set("autoFailoverEnabled", true);
+        var cloudEp = new AIEndpoint { Provider = "omni", Format = "openai", Model = "gpt-5.4", IsCloud = true };
+        var subEp = new AIEndpoint { Provider = "sub:chatgpt", Format = "openai", Model = "gpt-5.3-codex", IsSubscription = true };
+        var entEp = new AIEndpoint { Provider = "enterprise", Format = "openai", Model = "enterprise-gpt", IsEnterprise = true };
+        Check(AgentRunner.FailoverCandidate(cloudEp, tried) == null
+            && AgentRunner.FailoverCandidate(subEp, tried) == null
+            && AgentRunner.FailoverCandidate(entEp, tried) == null,
+            "Failover: strictly blocks cross-mode fallback from Cloud, Subscription, and Enterprise into BYOK");
+        var okByok = AgentRunner.FailoverCandidate(byokEp, tried);
+        Check(okByok != null && okByok.Provider == "openai", "Failover: BYOK → BYOK works when explicitly enabled");
+        Defaults.Set("autoFailoverEnabled", false);
+        AIConfig.SetKeyFor("openai", "");
     }
 
     static void ProviderErrorTests()

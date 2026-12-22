@@ -1737,7 +1737,7 @@ namespace MicroCode.Views
             Uri u;
             if (!Uri.TryCreate(origin, UriKind.Absolute, out u) || (u.AbsolutePath != "/" && u.AbsolutePath.Length > 0)) return false;
             string host = u.Host.ToLowerInvariant();
-            if (host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1") return u.Scheme == "http" || u.Scheme == "https";
+            // Strictly allow only verified HTTPS Dotmini web origins — never arbitrary localhost:* dev servers (prevents Login CSRF & email leak)
             return u.Scheme == "https" && (host == "dotmini.net" || host.EndsWith(".dotmini.net"));
         }
 

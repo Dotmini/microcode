@@ -288,6 +288,11 @@ namespace MicroCode.Views
                     if (tok.StartsWith("sk-ant-oat") || tok.StartsWith("sk-ant-api"))
                         return await Tag(ModelCatalog.FetchAnthropic("https://api.anthropic.com/v1", ModelCatalog.AnthropicHeaders(tok, false), false), "Anthropic /v1/models");
                     if (tok.StartsWith("codeassist_oauth:")) return await CodeAssistModels(id, tok, new[] { "anthropic" }, s => s.Contains("claude"));
+                    {
+                        string cliOauth = ReadClaudeCliOAuthToken();
+                        if (!string.IsNullOrEmpty(cliOauth))
+                            return await Tag(ModelCatalog.FetchAnthropic("https://api.anthropic.com/v1", ModelCatalog.AnthropicHeaders(cliOauth, false), false), "Anthropic /v1/models (Claude CLI)");
+                    }
                     return ModelListOutcome.Failed(HasClaudeCodeLogin()
                         ? "Claude Code CLI sign-in exposes no model list (paste a `claude setup-token` OAuth token for a live list)"
                         : "no credentials");
@@ -446,7 +451,7 @@ namespace MicroCode.Views
 
         static async Task<ModelListOutcome> CopilotModels(string tok)
         {
-            string gh = tok.Length > 0 ? tok : (Environment.GetEnvironmentVariable("COPILOT_TOKEN") ?? "");
+            string gh = tok.Length > 0 ? tok : (DiscoverCopilotCliToken() ?? Environment.GetEnvironmentVariable("COPILOT_TOKEN") ?? "");
             if (gh.Length == 0) return ModelListOutcome.NoCredentials();
             string session;
             try { session = await Copilot.SessionToken(gh, false); }

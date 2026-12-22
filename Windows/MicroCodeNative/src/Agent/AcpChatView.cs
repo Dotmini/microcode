@@ -210,7 +210,7 @@ namespace MicroCode.Views
             AddRow(new AcpChatRow { Role = "user", Content = prompt });
             _responseRow = _thinkingRow = null;
             _session.SetInteractivePermissions(true);
-            string model = _session.CurrentModelId;
+            string model = _session.CurrentModelId ?? _session.Model;
             _turn = _session.Start(prompt, Workspace, model);
             Render();
         }
@@ -267,7 +267,7 @@ namespace MicroCode.Views
                     string cur = _session.CurrentModelId ?? _session.Model ?? "Agent default";
                     var mb = AgentUI.Pill("cpu", cur + " ▾", t.Secondary, t.P(0.05), 10.5, FontWeights.Medium, null);
                     var snapshot = models;
-                    mb.MenuItems = () => snapshot.Select(m => { var id = m.Id; return new MenuItemSpec { Title = m.Name, Checked = id == _session.CurrentModelId, Action = () => _session.SelectModel(id) }; }).ToList();
+                    mb.MenuItems = () => snapshot.Select(m => { var id = m.Id; return new MenuItemSpec { Title = m.Name, Checked = id == (_session.CurrentModelId ?? _session.Model), Action = () => _session.SelectModel(id) }; }).ToList();
                     row.Children.Add(mb);
                 }
                 var modes = _session.AvailableModes;
