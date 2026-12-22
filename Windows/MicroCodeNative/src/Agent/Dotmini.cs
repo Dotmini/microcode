@@ -1293,7 +1293,7 @@ namespace MicroCode.Views
             get
             {
                 double i = InTHB, o = OutTHB;
-                if (i <= 0 && o <= 0) { i = InUSD * 36.5 * 1.2; o = OutUSD * 36.5 * 1.2; }
+                if (i <= 0 && o <= 0) { i = InUSD * 37.0 * 1.25; o = OutUSD * 37.0 * 1.25; }
                 return Fmt(i) + "/" + Fmt(o) + " · 1M";
             }
         }

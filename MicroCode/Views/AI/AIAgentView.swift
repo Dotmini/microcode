@@ -6906,8 +6906,9 @@ struct AIAgentView: View {
         let supa = SupabaseAuthService.shared
         if let activeSession = supa.session {
             let planUpper = supa.entitlement.plan.isEmpty ? "FREE" : supa.entitlement.plan.uppercased()
+            let marginLabel = Int(supa.entitlement.marginPct.rounded())
             let quotaSummary = supa.entitlement.isLoaded
-                ? "\(activeSession.email) · \(planUpper) (\(supa.entitlement.formattedAvailableCredit) AI Credit · API +20%)"
+                ? "\(activeSession.email) · \(planUpper) (\(supa.entitlement.formattedAvailableCredit) AI Credit · API +\(marginLabel)%)"
                 : "\(activeSession.email) · Syncing AI Credit…"
             cloudMenu.addItem(makeActionMenuItem(quotaSummary, systemImage: "checkmark.seal.fill", enabled: false))
         } else {

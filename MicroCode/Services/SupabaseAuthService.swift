@@ -154,7 +154,7 @@ final class SupabaseAuthService: ObservableObject {
             creditRemainingTHB: 0,
             aiTopupBalanceTHB: 0,
             totalAvailableTHB: 0,
-            marginPct: 20,
+            marginPct: 25,
             totalTokensUsed: 0,
             isLoaded: false
         )
@@ -1218,7 +1218,7 @@ final class SupabaseAuthService: ObservableObject {
         var creditUsed = max(0, doubleVal("ai_credit_used_thb") ?? 0)
         var creditRemaining = max(0, doubleVal("ai_credit_remaining_thb") ?? max(0, creditLimit - creditUsed))
         let topupBalance = max(0, doubleVal("ai_topup_balance_thb") ?? 0)
-        let marginPct = doubleVal("ai_margin_pct") ?? 20.0
+        let marginPct = doubleVal("ai_margin_pct") ?? 25.0
         let totalTokens = (profile["ai_total_tokens"] as? Int64)
             ?? (profile["ai_total_tokens"] as? NSNumber)?.int64Value
             ?? 0
@@ -1631,7 +1631,7 @@ final class SupabaseAuthService: ObservableObject {
                     creditRemainingTHB: remTHB,
                     aiTopupBalanceTHB: topupTHB,
                     totalAvailableTHB: availTHB,
-                    marginPct: persisted.marginPct ?? 20,
+                    marginPct: persisted.marginPct ?? 25,
                     totalTokensUsed: persisted.totalTokensUsed ?? 0,
                     isLoaded: true
                 )

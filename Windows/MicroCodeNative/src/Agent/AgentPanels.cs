@@ -824,7 +824,7 @@ namespace MicroCode.Views
             var cm = DotminiCloud.Find(m.Model ?? "");
             if (cm == null) return 0;
             double i = cm.InTHB, o = cm.OutTHB;
-            if (i <= 0 && o <= 0) { i = cm.InUSD * 36.5 * 1.2; o = cm.OutUSD * 36.5 * 1.2; }
+            if (i <= 0 && o <= 0) { i = cm.InUSD * 37.0 * 1.25; o = cm.OutUSD * 37.0 * 1.25; }
             return m.InputTokens / 1e6 * i + m.OutputTokens / 1e6 * o;
         }
     }

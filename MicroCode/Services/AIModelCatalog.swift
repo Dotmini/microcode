@@ -78,7 +78,7 @@ struct AIModelDefinition: Identifiable, Codable, Hashable {
             let base = (inputPricePerMillion > 0 || outputPricePerMillion > 0)
                 ? (input: inputPricePerMillion, output: outputPricePerMillion)
                 : AIModelCatalog.estimatedUpstreamUSDPer1M(for: id)
-            let multiplier = 36.5 * 1.20
+            let multiplier = 37.0 * 1.25
             inTHB = base.input * multiplier
             outTHB = base.output * multiplier
         }
