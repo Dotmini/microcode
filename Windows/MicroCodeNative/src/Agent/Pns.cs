@@ -1436,24 +1436,21 @@ namespace MicroCode.Views
             return true;
         }
 
-        /// <summary>Resolves MicroCode.exe (not MicroCode.dll under .NET 8 apphost) for spawning the 24/7 PNS daemon.</summary>
+        /// <summary>Resolves MicroCode.exe (converting MicroCode.dll → MicroCode.exe under .NET 8 apphost,
+        /// while staying on MicroCode.exe even when referenced from a separate test runner process).</summary>
         public static string ResolveSelfExecutablePath()
         {
-            string exe = null;
-#if NET8_0_OR_GREATER
-            exe = Environment.ProcessPath;
-#endif
-            if (string.IsNullOrEmpty(exe))
-            {
-                try { exe = Process.GetCurrentProcess().MainModule.FileName; } catch { }
-            }
-            if (string.IsNullOrEmpty(exe)) exe = typeof(PnsOrchestrator).Assembly.Location;
+            string exe = typeof(PnsOrchestrator).Assembly.Location;
             if (!string.IsNullOrEmpty(exe) && exe.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
             {
                 string candidate = exe.Substring(0, exe.Length - 4) + ".exe";
-                if (File.Exists(candidate)) exe = candidate;
+                if (File.Exists(candidate)) return candidate;
             }
-            return exe;
+            if (!string.IsNullOrEmpty(exe) && File.Exists(exe)) return exe;
+#if NET8_0_OR_GREATER
+            if (!string.IsNullOrEmpty(Environment.ProcessPath)) return Environment.ProcessPath;
+#endif
+            try { return Process.GetCurrentProcess().MainModule.FileName; } catch { return exe; }
         }
 
         /// <summary>Starts MicroCode.exe --pns-daemon detached (it keeps running after the app quits) and attaches to it. In-process
