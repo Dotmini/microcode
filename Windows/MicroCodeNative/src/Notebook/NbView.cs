@@ -47,8 +47,14 @@ namespace MicroCode.Views
         }
     }
 
-    public partial class NotebookView : Grid
+    public partial class NotebookView : Grid, IDisposable
     {
+        public void Dispose()
+        {
+            try { if (_resizeTimer != null) _resizeTimer.Stop(); } catch { }
+            try { if (_saveTimer != null) _saveTimer.Stop(); } catch { }
+            if (Current == this) Current = null;
+        }
         public static bool AutoRunAll, ForceShowAI, ForceVars, ForceAppMode;
         /// <summary>Snapshot hook: once every queued cell has finished, scroll this 1-based cell to the top.</summary>
         public static int ScrollToCell = -1;

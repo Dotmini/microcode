@@ -422,7 +422,9 @@ namespace MicroCode.Core
 
         internal static void OpenUrl(string url)
         {
-            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch (Exception ex) { Debug.WriteLine("open url: " + ex.Message); }
+            string err;
+            if (!MicroCode.Views.DotminiNet.TryOpenExternalUrl(url, out err))
+                Debug.WriteLine("open url: " + err);
         }
 
         /// <summary>True when this exe runs from the per-user install folder (not a portable copy).</summary>

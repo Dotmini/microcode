@@ -217,6 +217,10 @@ class APIClientService: ObservableObject {
             error = "Invalid URL: \(resolvedURL)"
             throw NSError(domain: "APIClient", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid URL"])
         }
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            error = "Blocked unsupported URL scheme '\(url.scheme ?? "")'. Only http:// and https:// are allowed."
+            throw NSError(domain: "APIClient", code: 403, userInfo: [NSLocalizedDescriptionKey: error ?? "Blocked URL scheme"])
+        }
         
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = request.method
@@ -352,7 +356,7 @@ class APIClientService: ObservableObject {
     
     // MARK: - Environment Variables
     
-    private func resolveVariables(_ input: String) -> String {
+    func resolveVariables(_ input: String) -> String {
         guard let env = activeEnvironment ?? environments.first else { return input }
         var result = input
         for variable in env.variables where variable.isEnabled {

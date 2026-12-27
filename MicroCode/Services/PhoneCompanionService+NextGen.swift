@@ -66,23 +66,55 @@ struct MobilePushSettings: Codable, Equatable {
     var notifyOnErrors: Bool = true
 
     static let defaultsKey = "microcode.phoneCompanion.pushSettings.v2"
+    private static let telegramTokenSecretAccount = "phoneCompanion.telegramBotToken"
+    private static let webhookURLSecretAccount = "phoneCompanion.webhookURL"
 
+    @MainActor
     static func load() -> MobilePushSettings {
-        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
-              let decoded = try? JSONDecoder().decode(MobilePushSettings.self, from: data) else {
-            var initial = MobilePushSettings()
-            initial.ntfyTopic = generateRandomNtfyTopic()
-            return initial
+        var copy: MobilePushSettings
+        if let data = UserDefaults.standard.data(forKey: defaultsKey),
+           let decoded = try? JSONDecoder().decode(MobilePushSettings.self, from: data) {
+            copy = decoded
+        } else {
+            copy = MobilePushSettings()
         }
-        var copy = decoded
+
         if copy.ntfyTopic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             copy.ntfyTopic = generateRandomNtfyTopic()
+        }
+
+        // Migrate any legacy plaintext secrets from UserDefaults into KeychainManager (sealed vault)
+        var needsScrubRewrite = false
+        if !copy.telegramBotToken.isEmpty {
+            _ = KeychainManager.shared.saveIntegrationSecret(copy.telegramBotToken, account: telegramTokenSecretAccount)
+            needsScrubRewrite = true
+        } else {
+            copy.telegramBotToken = KeychainManager.shared.readIntegrationSecret(account: telegramTokenSecretAccount) ?? ""
+        }
+
+        if !copy.webhookURL.isEmpty {
+            _ = KeychainManager.shared.saveIntegrationSecret(copy.webhookURL, account: webhookURLSecretAccount)
+            needsScrubRewrite = true
+        } else {
+            copy.webhookURL = KeychainManager.shared.readIntegrationSecret(account: webhookURLSecretAccount) ?? ""
+        }
+
+        if needsScrubRewrite {
+            copy.save()
         }
         return copy
     }
 
+    @MainActor
     func save() {
-        if let data = try? JSONEncoder().encode(self) {
+        // Persist secrets in KeychainManager's sealed vault and strip plaintext before writing UserDefaults
+        _ = KeychainManager.shared.saveIntegrationSecret(telegramBotToken, account: Self.telegramTokenSecretAccount)
+        _ = KeychainManager.shared.saveIntegrationSecret(webhookURL, account: Self.webhookURLSecretAccount)
+
+        var sanitized = self
+        sanitized.telegramBotToken = ""
+        sanitized.webhookURL = ""
+        if let data = try? JSONEncoder().encode(sanitized) {
             UserDefaults.standard.set(data, forKey: Self.defaultsKey)
         }
     }
@@ -440,9 +472,10 @@ extension PhoneCompanionService {
 
     func verifySixDigitPINAttempt(suppliedPIN: String, remoteIP: String, headers: [String: String]) -> (ok: Bool, error: String?) {
         let now = Date()
+        let rateKey = Self.effectiveClientIP(remoteIP: remoteIP, headers: headers).ip
         // Prune expired lockouts
         pinFailedAttempts = pinFailedAttempts.filter { now.timeIntervalSince($0.value.lastAttempt) < 300 }
-        if let record = pinFailedAttempts[remoteIP], record.count >= 6 {
+        if let record = pinFailedAttempts[rateKey], record.count >= 6 {
             return (false, "Too many failed PIN attempts. Wait 5 minutes or scan the QR code on Mac.")
         }
 
@@ -450,12 +483,12 @@ extension PhoneCompanionService {
         let normalizedActual = sixDigitPairingPIN.filter(\.isNumber)
         guard normalizedSupplied.count == 6,
               Self.constantTimeEquals(normalizedSupplied, normalizedActual) else {
-            let prev = pinFailedAttempts[remoteIP]?.count ?? 0
-            pinFailedAttempts[remoteIP] = (count: prev + 1, lastAttempt: now)
+            let prev = pinFailedAttempts[rateKey]?.count ?? 0
+            pinFailedAttempts[rateKey] = (count: prev + 1, lastAttempt: now)
             return (false, "Incorrect 6-digit PIN.")
         }
 
-        pinFailedAttempts.removeValue(forKey: remoteIP)
+        pinFailedAttempts.removeValue(forKey: rateKey)
         let device = recordConnectedDevice(headers: headers, remoteIP: remoteIP, isLocalMac: false)
         approveDevice(id: device.id)
         // Rotate PIN after successful redemption so shoulder-surfed PINs cannot be reused
@@ -566,18 +599,25 @@ extension PhoneCompanionService {
 
         let baseDir = entryFile.deletingLastPathComponent().standardizedFileURL
         let wsPath = currentCompanionWorkspacePath()
-        let allowedRoots: [String] = [
-            baseDir.path,
-            wsPath.isEmpty || wsPath == "__general__" ? "" : URL(fileURLWithPath: wsPath).standardizedFileURL.path,
-            FileManager.default.temporaryDirectory.appendingPathComponent("MicroCodeUniversalPreview").standardizedFileURL.path
-        ].filter { !$0.isEmpty }
+        guard !wsPath.isEmpty, wsPath != "__general__" else {
+            return makeHTTPResponse(status: "403 Forbidden", contentType: "text/plain; charset=utf-8", body: Data("No active workspace.".utf8))
+        }
+        let previewTempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MicroCodeUniversalPreview")
+            .standardizedFileURL.path
+        let allowedRoots: [String] = [wsPath, previewTempRoot].filter { !$0.isEmpty }
+
+        // Ensure the entry file itself lives inside an allowed workspace/preview root (defeats symlink escapes).
+        guard allowedRoots.contains(where: { WorkspacePathPolicy.contains(entryFile.path, in: $0) }) else {
+            return makeHTTPResponse(status: "403 Forbidden", contentType: "text/plain; charset=utf-8", body: Data("Preview entry outside workspace.".utf8))
+        }
 
         let targetFile: URL = cleanRelPath.isEmpty
             ? entryFile.standardizedFileURL
             : baseDir.appendingPathComponent(cleanRelPath).standardizedFileURL
 
         let isAllowed = allowedRoots.contains { root in
-            targetFile.path == root || targetFile.path.hasPrefix(root + "/")
+            WorkspacePathPolicy.contains(targetFile.path, in: root)
         }
         guard isAllowed, let data = try? Data(contentsOf: targetFile) else {
             return makeHTTPResponse(status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: Data("Asset not found".utf8))
@@ -609,7 +649,8 @@ extension PhoneCompanionService {
         method: String,
         rawTarget: String,
         headers: [String: String],
-        bodyData: Data
+        bodyData: Data,
+        remoteIP: String = "127.0.0.1"
     ) async -> Data {
         let stripped = rawTarget.dropFirst("/preview/".count)
         let slashIdx = stripped.firstIndex(of: "/")
@@ -638,11 +679,25 @@ extension PhoneCompanionService {
             return serveLocalWorkspacePreview(subPathWithQuery: remainder)
         }
 
-        guard let port = Int(portString), (1...65535).contains(port), port != Int(listeningPort) else {
+        // SECURITY [SEC-02]: Restrict reverse proxy strictly to discovered active dev-server ports
+        // and explicitly deny MicroCode/local AI internal control ports to prevent SSRF pivots.
+        let reservedInternalPorts: Set<Int> = Set(
+            [3000, 3001, 11434, 11436, 18888, 20128, Int(listeningPort)] + Array(8470...8515)
+        )
+        var allowedDevServerPorts = Set(IDEBrowserAutomationService.shared.activePortProcesses.map(\.port))
+        if let detected = DeviceRuntimeService.shared.lastDetectedDevServerPort {
+            allowedDevServerPorts.insert(detected)
+        }
+        allowedDevServerPorts.subtract(reservedInternalPorts)
+
+        guard let port = Int(portString),
+              (1...65535).contains(port),
+              !reservedInternalPorts.contains(port),
+              allowedDevServerPorts.contains(port) else {
             return makeHTTPResponse(
-                status: "400 Bad Request",
+                status: "403 Forbidden",
                 contentType: "text/plain; charset=utf-8",
-                body: Data("Invalid preview port.".utf8)
+                body: Data("Preview port is not an active workspace dev server.".utf8)
             )
         }
 
@@ -675,6 +730,7 @@ extension PhoneCompanionService {
         // Try `localhost` first (covers IPv6 `::1`-only Vite/Node servers on macOS) and fall back to `127.0.0.1`
         let candidateHosts = ["localhost", "127.0.0.1"]
         let hopByHop: Set<String> = ["host", "connection", "accept-encoding", "content-length", "cookie", "x-companion-token"]
+        let forwardedClientIP = Self.effectiveClientIP(remoteIP: remoteIP, headers: headers).ip
 
         var fetchedResult: (Data, HTTPURLResponse)? = nil
         for hostCandidate in candidateHosts {
@@ -686,6 +742,9 @@ extension PhoneCompanionService {
             }
             req.setValue("localhost:\(port)", forHTTPHeaderField: "Host")
             req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            // Always stamp forwarding + relay headers so LocalServerTrust never treats proxied traffic as local Mac.
+            req.setValue(forwardedClientIP, forHTTPHeaderField: "X-Forwarded-For")
+            req.setValue("1", forHTTPHeaderField: "X-Dotmini-Relay")
             if !bodyData.isEmpty && method != "GET" && method != "HEAD" {
                 req.httpBody = bodyData
             }
@@ -921,7 +980,10 @@ extension PhoneCompanionService {
     // MARK: - Workspace File Search (@mention) & File Viewer
 
     func searchWorkspaceFiles(query: String, limit: Int = 40) -> [[String: Any]] {
-        let wsPath = currentCompanionWorkspacePath()
+        Self.searchWorkspaceFilesOffMain(wsPath: currentCompanionWorkspacePath(), query: query, limit: limit)
+    }
+
+    nonisolated static func searchWorkspaceFilesOffMain(wsPath: String, query: String, limit: Int = 40) -> [[String: Any]] {
         guard !wsPath.isEmpty, wsPath != "__general__" else { return [] }
         let rootURL = URL(fileURLWithPath: wsPath).standardizedFileURL
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -954,6 +1016,7 @@ extension PhoneCompanionService {
             if vals?.isDirectory == true { continue }
 
             let fullPath = fileURL.standardizedFileURL.path
+            guard WorkspacePathPolicy.contains(fullPath, in: wsPath) else { continue }
             guard fullPath.hasPrefix(rootURL.path + "/") else { continue }
             let relPath = String(fullPath.dropFirst(rootURL.path.count + 1))
 
@@ -970,14 +1033,17 @@ extension PhoneCompanionService {
     }
 
     func readWorkspaceFileSafe(relativePath: String) -> [String: Any] {
-        let wsPath = currentCompanionWorkspacePath()
+        Self.readWorkspaceFileSafeOffMain(wsPath: currentCompanionWorkspacePath(), relativePath: relativePath)
+    }
+
+    nonisolated static func readWorkspaceFileSafeOffMain(wsPath: String, relativePath: String) -> [String: Any] {
         guard !wsPath.isEmpty, wsPath != "__general__" else {
             return ["ok": false, "error": "No active workspace selected."]
         }
         let rootURL = URL(fileURLWithPath: wsPath).standardizedFileURL
         let cleanRel = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let targetURL = rootURL.appendingPathComponent(cleanRel).standardizedFileURL
-        guard targetURL.path.hasPrefix(rootURL.path + "/") else {
+        guard WorkspacePathPolicy.contains(targetURL.path, in: wsPath) else {
             return ["ok": false, "error": "Access outside workspace is denied."]
         }
         guard let data = try? Data(contentsOf: targetURL) else {
@@ -1179,7 +1245,7 @@ extension PhoneCompanionService {
             if st.exitCode != 0 {
                 let rootURL = URL(fileURLWithPath: wsPath).standardizedFileURL
                 let fileURL = rootURL.appendingPathComponent(targetFile).standardizedFileURL
-                if fileURL.path.hasPrefix(rootURL.path + "/") {
+                if WorkspacePathPolicy.contains(fileURL.path, in: wsPath) {
                     try? FileManager.default.removeItem(at: fileURL)
                     return ["ok": true, "message": "Removed untracked file \(targetFile)"]
                 }

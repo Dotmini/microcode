@@ -440,7 +440,25 @@ namespace MicroCode.Views
 
         public static void Shell(string file, string args)
         {
-            try { if (args == null) System.Diagnostics.Process.Start(file); else System.Diagnostics.Process.Start(file, args); }
+            if (string.IsNullOrWhiteSpace(file)) return;
+            try
+            {
+                if (args == null)
+                {
+                    Uri u;
+                    if (Uri.TryCreate(file.Trim(), UriKind.Absolute, out u) && !u.IsFile)
+                    {
+                        DotminiNet.OpenExternalUrl(u.AbsoluteUri);
+                        return;
+                    }
+                    if (!IsRunnable(file))
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) { UseShellExecute = true });
+                }
+                else
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file, args) { UseShellExecute = false });
+                }
+            }
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine("preview open: " + ex.Message); }
         }
 

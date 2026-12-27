@@ -713,21 +713,13 @@ final class EditorLineNumberGutterView: NSView {
     }
 
     nonisolated private static func computeGitLineChanges(filePath: String, dirURL: URL) -> [Int: GitGutterChangeType] {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        p.arguments = ["diff", "-U0", "--no-color", "--no-ext-diff", "HEAD", "--", filePath]
-        p.currentDirectoryURL = dirURL
-        let outPipe = Pipe()
-        p.standardOutput = outPipe
-        p.standardError = Pipe()
-        do {
-            try p.run()
-            p.waitUntilExit()
-        } catch {
-            return [:]
-        }
-        guard p.terminationStatus == 0,
-              let output = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8),
+        guard let res = try? SafeProcessRunner.runSync(
+            executablePath: "/usr/bin/git",
+            arguments: ["diff", "-U0", "--no-color", "--no-ext-diff", "HEAD", "--", filePath],
+            currentDirectoryURL: dirURL,
+            timeout: 10
+        ), !res.timedOut, res.terminationStatus == 0,
+              let output = String(data: res.stdout, encoding: .utf8),
               !output.isEmpty else {
             return [:]
         }
@@ -763,21 +755,13 @@ final class EditorLineNumberGutterView: NSView {
     }
 
     nonisolated private static func computeGitBlameSummary(filePath: String, line: Int, dirURL: URL) -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        p.arguments = ["blame", "-L", "\(line),\(line)", "--porcelain", "--", filePath]
-        p.currentDirectoryURL = dirURL
-        let outPipe = Pipe()
-        p.standardOutput = outPipe
-        p.standardError = Pipe()
-        do {
-            try p.run()
-            p.waitUntilExit()
-        } catch {
-            return nil
-        }
-        guard p.terminationStatus == 0,
-              let output = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8),
+        guard let res = try? SafeProcessRunner.runSync(
+            executablePath: "/usr/bin/git",
+            arguments: ["blame", "-L", "\(line),\(line)", "--porcelain", "--", filePath],
+            currentDirectoryURL: dirURL,
+            timeout: 10
+        ), !res.timedOut, res.terminationStatus == 0,
+              let output = String(data: res.stdout, encoding: .utf8),
               !output.isEmpty else {
             return nil
         }

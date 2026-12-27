@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
 use tokio::fs;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use uuid::Uuid;
@@ -38,6 +38,107 @@ use tokio::sync::RwLock;
 use tracing::info;
 
 pub const DEFAULT_RUNNER_TIMEOUT_SECS: u64 = 300;
+
+/// Creates a child `Command` with sensitive MicroCode internal tokens stripped.
+fn runner_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_remove("MICROCODE_LOCAL_API_TOKEN");
+    cmd
+}
+
+/// Runs a `Command` while concurrently draining `stdout` and `stderr` (preventing 64 KB pipe
+/// buffer deadlocks), enforcing a hard timeout across both I/O and process exit, and setting
+/// `.kill_on_drop(true)` so cancelled or timed-out executions never leak child processes.
+async fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout_secs: u64,
+    label: &str,
+) -> Result<ExecutionResult> {
+    cmd.env_remove("MICROCODE_LOCAL_API_TOKEN")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::ExecutionError(format!("Failed to spawn {}: {}", label, e)))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let stdout_fut = async move {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    let stderr_fut = async move {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    let timeout_duration = std::time::Duration::from_secs(timeout_secs);
+    let timed = tokio::time::timeout(timeout_duration, async {
+        let (stdout_output, stderr_output, status_res) =
+            tokio::join!(stdout_fut, stderr_fut, child.wait());
+        let status = status_res
+            .map_err(|e| AppError::ExecutionError(format!("Failed to wait for {}: {}", label, e)))?;
+        Ok::<ExecutionResult, AppError>(ExecutionResult {
+            stdout: stdout_output,
+            stderr: stderr_output,
+            exit_code: status.code().unwrap_or(-1),
+        })
+    })
+    .await;
+
+    match timed {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(AppError::ExecutionError(format!(
+                "{} timed out ({}s limit)",
+                label, timeout_secs
+            )))
+        }
+    }
+}
+
+/// Validates and extracts the public Java class name strictly matching `^[A-Za-z_][A-Za-z0-9_]*$`
+/// so malicious source code cannot inject path traversal sequences into `<class_name>.java`.
+fn extract_and_validate_java_class_name(code: &str) -> Result<String> {
+    if !code.contains("public class ") {
+        return Ok("Main".to_string());
+    }
+    let raw = code
+        .split("public class ")
+        .nth(1)
+        .map(|s| s.trim_start())
+        .and_then(|s| s.split(|c: char| c.is_whitespace() || c == '{' || c == '<').next())
+        .unwrap_or("");
+
+    let mut chars = raw.chars();
+    let valid = match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    };
+
+    if !valid {
+        return Err(AppError::ValidationError(format!(
+            "Invalid Java class name '{}' (must match ^[A-Za-z_][A-Za-z0-9_]*$)",
+            raw
+        )));
+    }
+
+    Ok(raw.to_string())
+}
 
 static ACTIVE_PROCESSES: once_cell::sync::Lazy<Arc<RwLock<HashMap<String, u32>>>> =
     once_cell::sync::Lazy::new(|| Arc::new(RwLock::new(HashMap::new())));
@@ -133,10 +234,9 @@ pub async fn execute_stream(
     if lang_id == "ardium" || lang_id == "ar" {
         let ardium_bin = find_ardium_binary();
 
-        let mut child = Command::new(&ardium_bin)
+        let mut child = runner_command(&ardium_bin)
             .arg("run")
             .arg(&temp_file)
-            .env_remove("MICROCODE_LOCAL_API_TOKEN")
             .env("DYLD_LIBRARY_PATH", "/usr/local/ardium/lib")
             .env("ARDIUM_LIB_PATH", "/usr/local/ardium/lib")
             .env("ARDIUM_STDLIB", "/usr/local/ardium/stdlib")
@@ -220,9 +320,8 @@ pub async fn execute_stream(
         }
     };
 
-    let mut child = Command::new(&program)
+    let mut child = runner_command(&program)
         .args(&args)
-        .env_remove("MICROCODE_LOCAL_API_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -315,16 +414,10 @@ pub async fn execute(
     })
 }
 
-/// Stop a running execution by ID or PID
+/// Stop a running execution tracked in ACTIVE_PROCESSES (never arbitrary raw PIDs).
 pub async fn stop(execution_id: &str) -> Result<()> {
     let mut reg = ACTIVE_PROCESSES.write().await;
-    let pid = if let Some(pid) = reg.remove(execution_id) {
-        Some(pid)
-    } else if let Ok(pid) = execution_id.parse::<u32>() {
-        Some(pid)
-    } else {
-        None
-    };
+    let pid = reg.remove(execution_id);
 
     if let Some(pid) = pid {
         #[cfg(unix)]
@@ -338,6 +431,7 @@ pub async fn stop(execution_id: &str) -> Result<()> {
         #[cfg(windows)]
         {
             let _ = std::process::Command::new("taskkill")
+                .env_remove("MICROCODE_LOCAL_API_TOKEN")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .output();
         }
@@ -389,129 +483,22 @@ if _plot_capture_enabled and plt.get_fignums():
 
     let temp_file = create_temp_file("py", &wrapped_code).await?;
 
-    let mut child = Command::new(find_executable("python3"))
-        .arg("-u") // Unbuffered output for realtime execution
-        .arg(&temp_file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to spawn python: {}", e)))?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    // Read stdout
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    // Read stderr
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let timeout_duration = std::time::Duration::from_secs(DEFAULT_RUNNER_TIMEOUT_SECS);
-
-    let status_result = tokio::time::timeout(timeout_duration, child.wait()).await;
-
-    let status = match status_result {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return Err(AppError::ExecutionError(format!(
-                "Failed to wait for python: {}",
-                e
-            )));
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err(AppError::ExecutionError(format!(
-                "Execution timed out ({}s limit)",
-                DEFAULT_RUNNER_TIMEOUT_SECS
-            )));
-        }
-    };
-
+    let mut cmd = runner_command(find_executable("python3"));
+    cmd.arg("-u").arg(&temp_file);
+    let result = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "python").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 async fn execute_javascript(code: &str, node_path: Option<String>) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("js", code).await?;
 
     let binary = node_path.unwrap_or_else(|| find_executable("node"));
-    let mut child = Command::new(binary)
-        .arg(&temp_file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to spawn node: {}", e)))?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let timeout_duration = std::time::Duration::from_secs(DEFAULT_RUNNER_TIMEOUT_SECS);
-
-    let status_result = tokio::time::timeout(timeout_duration, child.wait()).await;
-
-    let status = match status_result {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return Err(AppError::ExecutionError(format!(
-                "Failed to wait for node: {}",
-                e
-            )));
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err(AppError::ExecutionError(format!(
-                "Execution timed out ({}s limit)",
-                DEFAULT_RUNNER_TIMEOUT_SECS
-            )));
-        }
-    };
-
+    let mut cmd = runner_command(binary);
+    cmd.arg(&temp_file);
+    let result = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "node").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 async fn execute_typescript(code: &str, _node_path: Option<String>) -> Result<ExecutionResult> {
@@ -538,131 +525,27 @@ async fn execute_typescript(code: &str, _node_path: Option<String>) -> Result<Ex
         )
     };
 
-    let mut child = Command::new(&binary)
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            AppError::ExecutionError(format!(
-                "Failed to spawn TypeScript runner ({}): {}",
-                binary, e
-            ))
-        })?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let timeout_duration = std::time::Duration::from_secs(DEFAULT_RUNNER_TIMEOUT_SECS);
-    let status_result = tokio::time::timeout(timeout_duration, child.wait()).await;
-
-    let status = match status_result {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return Err(AppError::ExecutionError(format!(
-                "Failed to wait for ts-node: {}",
-                e
-            )))
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err(AppError::ExecutionError(format!(
-                "Execution timed out ({}s limit)",
-                DEFAULT_RUNNER_TIMEOUT_SECS
-            )));
-        }
-    };
-
+    let mut cmd = runner_command(&binary);
+    cmd.args(&args);
+    let result = run_command_with_timeout(
+        cmd,
+        DEFAULT_RUNNER_TIMEOUT_SECS,
+        &format!("TypeScript runner ({})", binary),
+    )
+    .await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 async fn execute_d(code: &str) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("d", code).await?;
-
-    // Use rdmd for script-like execution (compiles and runs in one go)
     let binary = find_executable("rdmd");
 
-    let mut child = Command::new(&binary)
-        .arg(&temp_file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to spawn rdmd: {}", e)))?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let timeout_duration = std::time::Duration::from_secs(DEFAULT_RUNNER_TIMEOUT_SECS);
-    let status_result = tokio::time::timeout(timeout_duration, child.wait()).await;
-
-    let status = match status_result {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return Err(AppError::ExecutionError(format!(
-                "Failed to wait for rdmd: {}",
-                e
-            )))
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err(AppError::ExecutionError(format!(
-                "Execution timed out ({}s limit)",
-                DEFAULT_RUNNER_TIMEOUT_SECS
-            )));
-        }
-    };
-
+    let mut cmd = runner_command(&binary);
+    cmd.arg(&temp_file);
+    let result = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "rdmd").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 async fn execute_rust(code: &str) -> Result<ExecutionResult> {
@@ -694,7 +577,8 @@ async fn execute_rust(code: &str) -> Result<ExecutionResult> {
         .unwrap_or("rustc");
 
     // Compile with PATH including cargo bin
-    let mut compile_child = Command::new(rustc)
+    let mut compile_cmd = runner_command(rustc);
+    compile_cmd
         .arg(&main_rs)
         .arg("-o")
         .arg(temp_dir.join("program"))
@@ -705,215 +589,57 @@ async fn execute_rust(code: &str) -> Result<ExecutionResult> {
                 "{}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
                 home
             ),
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            AppError::ExecutionError(format!(
-                "Failed to spawn rustc: {}. Ensure Rust is installed (rustup.rs)",
-                e
-            ))
-        })?;
+        );
 
-    let compile_status = compile_child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to compile: {}", e)))?;
-
-    if !compile_status.success() {
-        let stderr = compile_child.stderr.take().unwrap();
-        let stderr_reader = BufReader::new(stderr);
-        let mut stderr_lines = stderr_reader.lines();
-        let mut stderr_output = String::new();
-        while let Ok(Some(line)) = stderr_lines.next_line().await {
-            stderr_output.push_str(&line);
-            stderr_output.push('\n');
+    let compile_res = run_command_with_timeout(compile_cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "rustc").await;
+    let compile_out = match compile_res {
+        Ok(out) => out,
+        Err(e) => {
+            cleanup_temp_dir(&temp_dir).await;
+            return Err(e);
         }
+    };
+
+    if compile_out.exit_code != 0 {
         cleanup_temp_dir(&temp_dir).await;
-        return Err(AppError::CompilationError(stderr_output));
+        return Err(AppError::CompilationError(compile_out.stderr));
     }
 
     // Execute
-    let mut child = Command::new(temp_dir.join("program"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to execute program: {}", e)))?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to wait for program: {}", e)))?;
-
+    let run_cmd = runner_command(temp_dir.join("program"));
+    let result = run_command_with_timeout(run_cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "rust program").await;
     cleanup_temp_dir(&temp_dir).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 async fn execute_go(code: &str) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("go", code).await?;
 
-    let mut child = Command::new(find_executable("go"))
-        .arg("run")
-        .arg(&temp_file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to spawn go: {}", e)))?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to wait for go: {}", e)))?;
-
+    let mut cmd = runner_command(find_executable("go"));
+    cmd.arg("run").arg(&temp_file);
+    let result = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "go").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 async fn execute_ruby(code: &str) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("rb", code).await?;
 
-    let mut child = Command::new(find_executable("ruby"))
-        .arg(&temp_file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to spawn ruby: {}", e)))?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to wait for ruby: {}", e)))?;
-
+    let mut cmd = runner_command(find_executable("ruby"));
+    cmd.arg(&temp_file);
+    let result = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "ruby").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 async fn execute_swift(code: &str) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("swift", code).await?;
 
-    let mut child = Command::new(find_executable("swift"))
-        .arg(&temp_file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to spawn swift: {}", e)))?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to wait for swift: {}", e)))?;
-
+    let mut cmd = runner_command(find_executable("swift"));
+    cmd.arg(&temp_file);
+    let result = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "swift").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 fn find_ardium_binary() -> String {
@@ -950,79 +676,32 @@ fn find_ardium_binary() -> String {
 
 async fn execute_ardium(code: &str) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("ar", code).await?;
-
     let ardium_binary = find_ardium_binary();
 
-    let mut child = Command::new(&ardium_binary)
-        .arg("run")
+    let mut cmd = runner_command(&ardium_binary);
+    cmd.arg("run")
         .arg(&temp_file)
         .env("DYLD_LIBRARY_PATH", "/usr/local/ardium/lib")
         .env("ARDIUM_LIB_PATH", "/usr/local/ardium/lib")
-        .env("ARDIUM_STDLIB", "/usr/local/ardium/stdlib")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            AppError::ExecutionError(format!(
-                "Failed to spawn Ardium at {}: {}",
-                ardium_binary, e
-            ))
-        })?;
+        .env("ARDIUM_STDLIB", "/usr/local/ardium/stdlib");
 
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        if line.contains("Target Triple") {
-            continue;
-        }
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        if line.contains("Target Triple") {
-            continue;
-        }
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let timeout_duration = std::time::Duration::from_secs(DEFAULT_RUNNER_TIMEOUT_SECS);
-    let status_result = tokio::time::timeout(timeout_duration, child.wait()).await;
-
-    let status = match status_result {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return Err(AppError::ExecutionError(format!(
-                "Failed to wait for arc: {}",
-                e
-            )))
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err(AppError::ExecutionError(format!(
-                "Execution timed out ({}s limit)",
-                DEFAULT_RUNNER_TIMEOUT_SECS
-            )));
-        }
-    };
-
+    let result = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "arc").await;
     cleanup_temp_file(&temp_file).await;
 
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
+    result.map(|mut res| {
+        res.stdout = res
+            .stdout
+            .lines()
+            .filter(|line| !line.contains("Target Triple"))
+            .map(|l| format!("{}\n", l))
+            .collect();
+        res.stderr = res
+            .stderr
+            .lines()
+            .filter(|line| !line.contains("Target Triple"))
+            .map(|l| format!("{}\n", l))
+            .collect();
+        res
     })
 }
 
@@ -1066,70 +745,15 @@ async fn execute_r(code: &str) -> Result<ExecutionResult> {
     let lib_paths = get_r_lib_paths();
     let r_libs = lib_paths.join(":");
 
-    let mut child = Command::new(&rscript)
-        .arg("--vanilla") // Clean session
+    let mut cmd = runner_command(&rscript);
+    cmd.arg("--vanilla")
         .arg(&temp_file)
         .env("R_LIBS_USER", &r_libs)
-        .env("R_LIBS", &r_libs)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            AppError::ExecutionError(format!(
-                "Failed to spawn Rscript: {}. Ensure R is installed.",
-                e
-            ))
-        })?;
+        .env("R_LIBS", &r_libs);
 
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let timeout_duration = std::time::Duration::from_secs(DEFAULT_RUNNER_TIMEOUT_SECS); // R can be slow with Tidyverse
-    let status_result = tokio::time::timeout(timeout_duration, child.wait()).await;
-
-    let status = match status_result {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return Err(AppError::ExecutionError(format!(
-                "Failed to wait for Rscript: {}",
-                e
-            )))
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err(AppError::ExecutionError(format!(
-                "R execution timed out ({}s limit)",
-                DEFAULT_RUNNER_TIMEOUT_SECS
-            )));
-        }
-    };
-
+    let result = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "Rscript").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 /// Streaming execution for R (for Cell Mode)
@@ -1140,7 +764,7 @@ async fn streaming_execute_r(
     let lib_paths = get_r_lib_paths();
     let r_libs = lib_paths.join(":");
 
-    let mut child = Command::new(&rscript)
+    let mut child = runner_command(&rscript)
         .arg("--vanilla")
         .arg(temp_file)
         .env("R_LIBS_USER", &r_libs)
@@ -1200,75 +824,18 @@ async fn execute_julia(code: &str) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("jl", code).await?;
     let julia_bin = find_julia();
 
-    let mut child = Command::new(&julia_bin)
-        .arg("--startup-file=no")
-        .arg(&temp_file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            AppError::ExecutionError(format!(
-                "Failed to spawn Julia: {}. Ensure Julia is installed.",
-                e
-            ))
-        })?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let timeout_duration = std::time::Duration::from_secs(DEFAULT_RUNNER_TIMEOUT_SECS);
-    let status_result = tokio::time::timeout(timeout_duration, child.wait()).await;
-
-    let status = match status_result {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return Err(AppError::ExecutionError(format!(
-                "Failed to wait for Julia: {}",
-                e
-            )))
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err(AppError::ExecutionError(format!(
-                "Julia execution timed out ({}s limit)",
-                DEFAULT_RUNNER_TIMEOUT_SECS
-            )));
-        }
-    };
-
+    let mut cmd = runner_command(&julia_bin);
+    cmd.arg("--startup-file=no").arg(&temp_file);
+    let result = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "Julia").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 async fn streaming_execute_custom(
     program: &str,
     args: &[String],
 ) -> Result<Pin<Box<dyn Stream<Item = std::result::Result<StreamEvent, AppError>> + Send>>> {
-    let mut child = Command::new(program)
+    let mut child = runner_command(program)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1310,78 +877,34 @@ async fn execute_cpp(code: &str) -> Result<ExecutionResult> {
     let output_bin = temp_path.with_extension("bin");
 
     // Compile
-    let mut compile_child = Command::new(find_executable("clang++"))
-        .arg(&temp_file)
-        .arg("-o")
-        .arg(&output_bin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to spawn clang++: {}", e)))?;
-
-    let compile_status = compile_child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to compile cpp: {}", e)))?;
-
-    if !compile_status.success() {
-        let stderr = compile_child.stderr.take().unwrap();
-        let stderr_reader = BufReader::new(stderr);
-        let mut stderr_lines = stderr_reader.lines();
-        let mut stderr_output = String::new();
-        while let Ok(Some(line)) = stderr_lines.next_line().await {
-            stderr_output.push_str(&line);
-            stderr_output.push('\n');
+    let mut compile_cmd = runner_command(find_executable("clang++"));
+    compile_cmd.arg(&temp_file).arg("-o").arg(&output_bin);
+    let compile_out = run_command_with_timeout(compile_cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "clang++").await;
+    let compile_out = match compile_out {
+        Ok(out) => out,
+        Err(e) => {
+            cleanup_temp_file(&temp_file).await;
+            if output_bin.exists() {
+                let _ = tokio::fs::remove_file(&output_bin).await;
+            }
+            return Err(e);
         }
+    };
+
+    if compile_out.exit_code != 0 {
         cleanup_temp_file(&temp_file).await;
         if output_bin.exists() {
             let _ = tokio::fs::remove_file(&output_bin).await;
         }
-        return Err(AppError::CompilationError(stderr_output));
+        return Err(AppError::CompilationError(compile_out.stderr));
     }
 
     // Execute
-    let mut child = Command::new(&output_bin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to execute cpp program: {}", e)))?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to wait for cpp program: {}", e)))?;
-
+    let run_cmd = runner_command(&output_bin);
+    let result = run_command_with_timeout(run_cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "cpp program").await;
     cleanup_temp_file(&temp_file).await;
     let _ = tokio::fs::remove_file(&output_bin).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 async fn execute_objc(code: &str) -> Result<ExecutionResult> {
@@ -1390,80 +913,39 @@ async fn execute_objc(code: &str) -> Result<ExecutionResult> {
     let output_bin = temp_path.with_extension("bin");
 
     // Compile
-    let mut compile_child = Command::new(find_executable("clang"))
+    let mut compile_cmd = runner_command(find_executable("clang"));
+    compile_cmd
         .arg("-framework")
         .arg("Foundation")
         .arg(&temp_file)
         .arg("-o")
-        .arg(&output_bin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to spawn clang (objc): {}", e)))?;
-
-    let compile_status = compile_child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to compile objc: {}", e)))?;
-
-    if !compile_status.success() {
-        let stderr = compile_child.stderr.take().unwrap();
-        let stderr_reader = BufReader::new(stderr);
-        let mut stderr_lines = stderr_reader.lines();
-        let mut stderr_output = String::new();
-        while let Ok(Some(line)) = stderr_lines.next_line().await {
-            stderr_output.push_str(&line);
-            stderr_output.push('\n');
+        .arg(&output_bin);
+    let compile_out = run_command_with_timeout(compile_cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "clang (objc)").await;
+    let compile_out = match compile_out {
+        Ok(out) => out,
+        Err(e) => {
+            cleanup_temp_file(&temp_file).await;
+            if output_bin.exists() {
+                let _ = tokio::fs::remove_file(&output_bin).await;
+            }
+            return Err(e);
         }
+    };
+
+    if compile_out.exit_code != 0 {
         cleanup_temp_file(&temp_file).await;
         if output_bin.exists() {
             let _ = tokio::fs::remove_file(&output_bin).await;
         }
-        return Err(AppError::CompilationError(stderr_output));
+        return Err(AppError::CompilationError(compile_out.stderr));
     }
 
     // Execute
-    let mut child = Command::new(&output_bin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to execute objc program: {}", e)))?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to wait for objc program: {}", e)))?;
-
+    let run_cmd = runner_command(&output_bin);
+    let result = run_command_with_timeout(run_cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "objc program").await;
     cleanup_temp_file(&temp_file).await;
     let _ = tokio::fs::remove_file(&output_bin).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 // Helper functions
@@ -1578,83 +1060,45 @@ async fn execute_objcpp(code: &str) -> Result<ExecutionResult> {
     let output_bin = temp_path.with_extension("bin");
 
     // Compile
-    let mut compile_child = Command::new(find_executable("clang++"))
+    let mut compile_cmd = runner_command(find_executable("clang++"));
+    compile_cmd
         .arg("-framework")
         .arg("Foundation")
         .arg(&temp_file)
         .arg("-o")
-        .arg(&output_bin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            AppError::ExecutionError(format!("Failed to spawn clang++ (objcpp): {}", e))
-        })?;
-
-    let compile_status = compile_child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to compile objcpp: {}", e)))?;
-
-    if !compile_status.success() {
-        let stderr = compile_child.stderr.take().unwrap();
-        let stderr_reader = BufReader::new(stderr);
-        let mut stderr_lines = stderr_reader.lines();
-        let mut stderr_output = String::new();
-        while let Ok(Some(line)) = stderr_lines.next_line().await {
-            stderr_output.push_str(&line);
-            stderr_output.push('\n');
+        .arg(&output_bin);
+    let compile_out = match run_command_with_timeout(
+        compile_cmd,
+        DEFAULT_RUNNER_TIMEOUT_SECS,
+        "clang++ (objcpp)",
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => {
+            cleanup_temp_file(&temp_file).await;
+            if output_bin.exists() {
+                let _ = tokio::fs::remove_file(&output_bin).await;
+            }
+            return Err(e);
         }
+    };
+
+    if compile_out.exit_code != 0 {
         cleanup_temp_file(&temp_file).await;
         if output_bin.exists() {
             let _ = tokio::fs::remove_file(&output_bin).await;
         }
-        return Err(AppError::CompilationError(stderr_output));
+        return Err(AppError::CompilationError(compile_out.stderr));
     }
 
     // Execute
-    let mut child = Command::new(&output_bin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            AppError::ExecutionError(format!("Failed to execute objcpp program: {}", e))
-        })?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let stdout_reader = BufReader::new(stdout);
-    let stderr_reader = BufReader::new(stderr);
-
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
-
-    let mut stdout_output = String::new();
-    let mut stderr_output = String::new();
-
-    while let Ok(Some(line)) = stdout_lines.next_line().await {
-        stdout_output.push_str(&line);
-        stdout_output.push('\n');
-    }
-
-    while let Ok(Some(line)) = stderr_lines.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    let status = child.wait().await.map_err(|e| {
-        AppError::ExecutionError(format!("Failed to wait for objcpp program: {}", e))
-    })?;
-
+    let run_cmd = runner_command(&output_bin);
+    let result =
+        run_command_with_timeout(run_cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "objcpp program").await;
     cleanup_temp_file(&temp_file).await;
     let _ = tokio::fs::remove_file(&output_bin).await;
-
-    Ok(ExecutionResult {
-        stdout: stdout_output,
-        stderr: stderr_output,
-        exit_code: status.code().unwrap_or(-1),
-    })
+    result
 }
 
 async fn streaming_execute_compilation_lang(
@@ -1671,44 +1115,43 @@ async fn streaming_execute_compilation_lang(
     };
 
     // Compile
-    let mut compile_child = Command::new(find_executable(compiler))
+    let mut compile_cmd = runner_command(find_executable(compiler));
+    compile_cmd
         .arg("-framework")
         .arg("Foundation")
         .arg(temp_file)
         .arg("-o")
-        .arg(&output_bin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            AppError::ExecutionError(format!("Failed to spawn {} (compilation): {}", compiler, e))
-        })?;
-
-    let compile_status = compile_child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to compile (streaming): {}", e)))?;
-
-    if !compile_status.success() {
-        let stderr = compile_child.stderr.take().unwrap();
-        let stderr_reader = BufReader::new(stderr);
-        let mut stderr_lines = stderr_reader.lines();
-        let mut stderr_output = String::new();
-        while let Ok(Some(line)) = stderr_lines.next_line().await {
-            stderr_output.push_str(&line);
-            stderr_output.push('\n');
+        .arg(&output_bin);
+    let compile_out = match run_command_with_timeout(
+        compile_cmd,
+        DEFAULT_RUNNER_TIMEOUT_SECS,
+        &format!("{} (compilation)", compiler),
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => {
+            cleanup_temp_file(temp_file).await;
+            if output_bin.exists() {
+                let _ = tokio::fs::remove_file(&output_bin).await;
+            }
+            return Err(e);
         }
+    };
+
+    if compile_out.exit_code != 0 {
         cleanup_temp_file(temp_file).await;
         if output_bin.exists() {
             let _ = tokio::fs::remove_file(&output_bin).await;
         }
-        return Err(AppError::CompilationError(stderr_output));
+        return Err(AppError::CompilationError(compile_out.stderr));
     }
 
     // Execute
-    let mut child = Command::new(&output_bin)
+    let mut child = runner_command(&output_bin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| {
             AppError::ExecutionError(format!("Failed to execute compiled program: {}", e))
@@ -1747,46 +1190,26 @@ async fn execute_c(code: &str) -> Result<ExecutionResult> {
     let temp_path = std::path::Path::new(&temp_file);
     let output_bin = temp_path.with_extension("bin");
 
-    let mut compile_child = Command::new(find_executable("clang"))
-        .arg(&temp_file)
-        .arg("-o")
-        .arg(&output_bin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ExecutionError(format!("Failed to spawn clang: {}", e)))?;
-
-    let compile_status = compile_child
-        .wait()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to compile C: {}", e)))?;
-
-    if !compile_status.success() {
-        let stderr = compile_child.stderr.take().unwrap();
-        let stderr_reader = BufReader::new(stderr);
-        let mut stderr_lines = stderr_reader.lines();
-        let mut stderr_output = String::new();
-        while let Ok(Some(line)) = stderr_lines.next_line().await {
-            stderr_output.push_str(&line);
-            stderr_output.push('\n');
+    let mut compile_cmd = runner_command(find_executable("clang"));
+    compile_cmd.arg(&temp_file).arg("-o").arg(&output_bin);
+    let compile_out = match run_command_with_timeout(compile_cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "clang").await {
+        Ok(out) => out,
+        Err(e) => {
+            cleanup_temp_file(&temp_file).await;
+            return Err(e);
         }
+    };
+
+    if compile_out.exit_code != 0 {
         cleanup_temp_file(&temp_file).await;
-        return Err(AppError::CompilationError(stderr_output));
+        return Err(AppError::CompilationError(compile_out.stderr));
     }
 
     run_compiled_binary(&output_bin.to_string_lossy(), &temp_file).await
 }
 
 async fn execute_java(code: &str) -> Result<ExecutionResult> {
-    // Extract class name from code or use default
-    let class_name = if code.contains("public class ") {
-        code.split("public class ")
-            .nth(1)
-            .and_then(|s| s.split_whitespace().next())
-            .unwrap_or("Main")
-    } else {
-        "Main"
-    };
+    let class_name = extract_and_validate_java_class_name(code)?;
 
     let temp_dir = std::env::temp_dir().join(format!("microcode_java_{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&temp_dir)
@@ -1803,186 +1226,112 @@ async fn execute_java(code: &str) -> Result<ExecutionResult> {
 
     // If javac is available, compile & run; otherwise use Java 11+ single-file source execution
     if std::path::Path::new(&javac_bin).exists() {
-        let compile_output = Command::new(&javac_bin)
-            .arg(&java_file)
-            .current_dir(&temp_dir)
-            .output()
-            .await
-            .map_err(|e| AppError::ExecutionError(format!("Failed to run javac: {}", e)))?;
+        let mut compile_cmd = runner_command(&javac_bin);
+        compile_cmd.arg(&java_file).current_dir(&temp_dir);
+        let compile_out = match run_command_with_timeout(compile_cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "javac").await {
+            Ok(out) => out,
+            Err(e) => {
+                cleanup_temp_dir(&temp_dir).await;
+                return Err(e);
+            }
+        };
 
-        if !compile_output.status.success() {
-            let stderr = String::from_utf8_lossy(&compile_output.stderr);
+        if compile_out.exit_code != 0 {
             cleanup_temp_dir(&temp_dir).await;
-            return Err(AppError::CompilationError(stderr.to_string()));
+            return Err(AppError::CompilationError(compile_out.stderr));
         }
 
-        let run_output = Command::new(&java_bin)
-            .arg(class_name)
-            .current_dir(&temp_dir)
-            .output()
-            .await
-            .map_err(|e| AppError::ExecutionError(format!("Failed to run java: {}", e)))?;
-
+        let mut run_cmd = runner_command(&java_bin);
+        run_cmd.arg(&class_name).current_dir(&temp_dir);
+        let res = run_command_with_timeout(run_cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "java").await;
         cleanup_temp_dir(&temp_dir).await;
-
-        Ok(ExecutionResult {
-            stdout: String::from_utf8_lossy(&run_output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&run_output.stderr).to_string(),
-            exit_code: run_output.status.code().unwrap_or(-1),
-        })
+        res
     } else {
-        let run_output = Command::new(&java_bin)
-            .arg(&java_file)
-            .current_dir(&temp_dir)
-            .output()
-            .await
-            .map_err(|e| AppError::ExecutionError(format!("Failed to run java: {}", e)))?;
-
+        let mut run_cmd = runner_command(&java_bin);
+        run_cmd.arg(&java_file).current_dir(&temp_dir);
+        let res = run_command_with_timeout(run_cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "java").await;
         cleanup_temp_dir(&temp_dir).await;
-
-        Ok(ExecutionResult {
-            stdout: String::from_utf8_lossy(&run_output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&run_output.stderr).to_string(),
-            exit_code: run_output.status.code().unwrap_or(-1),
-        })
+        res
     }
 }
 
 async fn execute_kotlin(code: &str) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("kts", code).await?; // Kotlin script
 
-    let output = Command::new(find_executable("kotlinc"))
-        .arg("-script")
-        .arg(&temp_file)
-        .output()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to run kotlin: {}", e)))?;
-
+    let mut cmd = runner_command(find_executable("kotlinc"));
+    cmd.arg("-script").arg(&temp_file);
+    let res = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "kotlin").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
-    })
+    res
 }
 
 async fn execute_lua(code: &str) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("lua", code).await?;
 
-    let output = Command::new(find_executable("lua"))
-        .arg(&temp_file)
-        .output()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to run lua: {}", e)))?;
-
+    let mut cmd = runner_command(find_executable("lua"));
+    cmd.arg(&temp_file);
+    let res = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "lua").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
-    })
+    res
 }
 
 async fn execute_perl(code: &str) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("pl", code).await?;
 
-    let output = Command::new(find_executable("perl"))
-        .arg(&temp_file)
-        .output()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to run perl: {}", e)))?;
-
+    let mut cmd = runner_command(find_executable("perl"));
+    cmd.arg(&temp_file);
+    let res = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "perl").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
-    })
+    res
 }
 
 async fn execute_php(code: &str) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("php", code).await?;
 
-    let output = Command::new(find_executable("php"))
-        .arg(&temp_file)
-        .output()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to run php: {}", e)))?;
-
+    let mut cmd = runner_command(find_executable("php"));
+    cmd.arg(&temp_file);
+    let res = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "php").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
-    })
+    res
 }
 
 async fn execute_shell(code: &str) -> Result<ExecutionResult> {
     let temp_file = create_temp_file("sh", code).await?;
 
     // Make executable
-    let _ = Command::new("chmod")
-        .arg("+x")
-        .arg(&temp_file)
-        .output()
-        .await;
+    let mut chmod_cmd = runner_command("chmod");
+    chmod_cmd.arg("+x").arg(&temp_file);
+    let _ = run_command_with_timeout(chmod_cmd, 10, "chmod").await;
 
-    let output = Command::new("/bin/bash")
-        .arg(&temp_file)
-        .output()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to run bash: {}", e)))?;
-
+    let mut cmd = runner_command("/bin/bash");
+    cmd.arg(&temp_file);
+    let res = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "bash").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
-    })
+    res
 }
 
 async fn execute_sql(code: &str) -> Result<ExecutionResult> {
-    // Use SQLite for SQL execution
+    // Use SQLite for SQL execution with -safe mode
     let temp_file = create_temp_file("sql", code).await?;
 
-    let output = Command::new(find_executable("sqlite3"))
+    let mut cmd = runner_command(find_executable("sqlite3"));
+    cmd.arg("-safe")
         .arg(":memory:")
         .arg("-init")
         .arg(&temp_file)
-        .arg(".quit")
-        .output()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to run sqlite3: {}", e)))?;
-
+        .arg(".quit");
+    let res = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "sqlite3").await;
     cleanup_temp_file(&temp_file).await;
-
-    Ok(ExecutionResult {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
-    })
+    res
 }
 
 /// Helper to run a compiled binary and get result
 async fn run_compiled_binary(bin_path: &str, source_file: &str) -> Result<ExecutionResult> {
-    let output = Command::new(bin_path)
-        .output()
-        .await
-        .map_err(|e| AppError::ExecutionError(format!("Failed to execute: {}", e)))?;
-
+    let cmd = runner_command(bin_path);
+    let res = run_command_with_timeout(cmd, DEFAULT_RUNNER_TIMEOUT_SECS, "compiled binary").await;
     cleanup_temp_file(source_file).await;
     let _ = tokio::fs::remove_file(bin_path).await;
-
-    Ok(ExecutionResult {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
-    })
+    res
 }
 
 #[cfg(test)]
@@ -2007,5 +1356,48 @@ mod tests {
         let output = result.unwrap();
         assert!(output.stdout.contains("Hello, World!"));
         assert_eq!(output.exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn test_stop_rejects_untracked_raw_pid() {
+        // Must NEVER allow killing arbitrary OS PIDs that are not tracked in ACTIVE_PROCESSES
+        let own_pid = std::process::id().to_string();
+        let res = stop(&own_pid).await;
+        assert!(res.is_err(), "stop() must reject raw untracked PID");
+    }
+
+    #[tokio::test]
+    async fn test_execute_java_rejects_path_traversal_class_name() {
+        assert_eq!(
+            extract_and_validate_java_class_name("public class HelloWorld {}").unwrap(),
+            "HelloWorld"
+        );
+        assert_eq!(
+            extract_and_validate_java_class_name("public class _My_Class2{}").unwrap(),
+            "_My_Class2"
+        );
+        assert_eq!(
+            extract_and_validate_java_class_name("class NoPublic {}").unwrap(),
+            "Main"
+        );
+
+        let traversal = "public class ../../tmp/Evil { public static void main(String[] a) {} }";
+        assert!(extract_and_validate_java_class_name(traversal).is_err());
+        assert!(execute_java(traversal).await.is_err());
+        assert!(extract_and_validate_java_class_name("public class 123Bad {}").is_err());
+        assert!(extract_and_validate_java_class_name("public class Foo;rm {}").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_runner_strips_local_api_token_and_handles_large_stderr() {
+        std::env::set_var("MICROCODE_LOCAL_API_TOKEN", "super_secret_token_should_not_leak");
+        let code = r#"
+import os, sys
+sys.stderr.write("E" * 131072 + "\n")
+sys.stdout.write("TOKEN=" + os.environ.get("MICROCODE_LOCAL_API_TOKEN", "STRIPPED") + "\n")
+"#;
+        let out = execute(code, "python", None).await.unwrap();
+        assert!(out.stdout.contains("TOKEN=STRIPPED"), "Token leaked into child env: {}", out.stdout);
+        assert!(out.stderr.len() >= 131072, "Concurrent stderr draining failed: len={}", out.stderr.len());
     }
 }

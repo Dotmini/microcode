@@ -85,7 +85,7 @@ namespace MicroCode.Views
             {
                 if (_probing) return;
                 _probing = true; Rerender();
-                RunAsync(async () => { var r = await Subscription.Probe(pid); _probes[pid] = r; _probing = false; });
+                RunAsync(async () => { try { var r = await Subscription.Probe(pid); _probes[pid] = r; } finally { _probing = false; } });
             });
             var probeRow = V.H(8, test);
             if (pr != null)

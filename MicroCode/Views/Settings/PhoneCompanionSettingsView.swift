@@ -644,15 +644,23 @@ struct PhoneCompanionSettingsView: View {
             }
             .padding(.vertical, 4)
         case .failed(let err):
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text(err)
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("LAN still active on \(companion.lanIPAddress):\(String(companion.listeningPort))")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundColor(.secondary.opacity(0.8))
-                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    Text("LAN still active on \(companion.lanIPAddress):\(String(companion.listeningPort))")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(.secondary.opacity(0.8))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Retry") {
+                        companion.startOnlineTunnel()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
         case .stopped:
             Button("Connect") {
@@ -928,7 +936,7 @@ struct PhoneCompanionSettingsView: View {
             Text("Discord, Slack, or Custom JSON Webhook URL:")
                 .font(.system(size: 10.5))
                 .foregroundColor(.secondary)
-            TextField("https://discord.com/api/webhooks/...", text: $companion.pushSettings.webhookURL)
+            SecureField("https://discord.com/api/webhooks/...", text: $companion.pushSettings.webhookURL)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11, design: .monospaced))
         }

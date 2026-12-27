@@ -534,7 +534,7 @@ Object.defineProperty(navigator,'plugins',{get:function(){return [1,2,3];}});}ca
     }
 
     /// <summary>IDEBrowserView.</summary>
-    public class IdeBrowserView : Grid
+    public class IdeBrowserView : Grid, IDisposable
     {
         public static IdeBrowserView Current;
         /// <summary>Snapshot/test hooks (--browser-url, --browser-devtools, --browser-pick, --browser-eval).</summary>
@@ -550,6 +550,14 @@ Object.defineProperty(navigator,'plugins',{get:function(){return [1,2,3];}});}ca
         bool _showDevTools, _devDirty, _hooksRun;
         string _devTab = "console", _pageSource = "", _status;
         readonly DispatcherTimer _devPump;
+
+        public void Dispose()
+        {
+            try { _devPump.Stop(); } catch { }
+            if (Current == this) Current = null;
+            if (_web != null) { try { _web.Dispose(); } catch { } _web = null; }
+            _webHost.Child = null;
+        }
 
         public IdeBrowserView(AppState app)
         {
@@ -857,10 +865,12 @@ Object.defineProperty(navigator,'plugins',{get:function(){return [1,2,3];}});}ca
 
         void OpenExternal()
         {
-            Uri u;
-            if (!Uri.TryCreate(_s.CurrentUrl, UriKind.Absolute, out u) || (u.Scheme != "http" && u.Scheme != "https")) return;
-            try { System.Diagnostics.Process.Start(u.AbsoluteUri); }
-            catch (System.ComponentModel.Win32Exception ex) { _status = "Could not open the system browser: " + ex.Message; RenderNav(); }
+            string err;
+            if (!DotminiNet.TryOpenExternalUrl(_s.CurrentUrl, out err))
+            {
+                _status = "Could not open the system browser: " + err;
+                RenderNav();
+            }
         }
 
         void RenderPicks()

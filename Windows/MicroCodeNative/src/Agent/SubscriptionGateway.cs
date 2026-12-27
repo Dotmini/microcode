@@ -110,40 +110,44 @@ namespace MicroCode.Views
             return diff == 0;
         }
 
-        static async Task<Request> ReadRequest(NetworkStream ns)
+        static async Task<Request> ReadRequest(TcpClient c, NetworkStream ns)
         {
             var buf = new MemoryStream();
             var tmp = new byte[16384];
             int headerEnd = -1;
-            while (headerEnd < 0 && buf.Length < 65536)
+            using (var readCts = new CancellationTokenSource(15000))
+            using (readCts.Token.Register(() => { try { c.Close(); } catch { } }))
             {
-                int n = await ns.ReadAsync(tmp, 0, tmp.Length);
-                if (n <= 0) return null;
-                buf.Write(tmp, 0, n);
-                headerEnd = FindHeaderEnd(buf.GetBuffer(), (int)buf.Length);
+                while (headerEnd < 0 && buf.Length < 65536)
+                {
+                    int n = await ns.ReadAsync(tmp, 0, tmp.Length, readCts.Token);
+                    if (n <= 0) return null;
+                    buf.Write(tmp, 0, n);
+                    headerEnd = FindHeaderEnd(buf.GetBuffer(), (int)buf.Length);
+                }
+                if (headerEnd < 0) throw new GatewayError(431, "Request headers too large");
+                var all = buf.ToArray();
+                var lines = Encoding.ASCII.GetString(all, 0, headerEnd).Split(new[] { "\r\n" }, StringSplitOptions.None);
+                var first = lines[0].Split(' ');
+                if (first.Length < 2) return null;
+                var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var line in lines.Skip(1)) { int i = line.IndexOf(':'); if (i > 0) h[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim(); }
+                var req = new Request { Method = first[0].ToUpperInvariant(), Path = first[1], Headers = h };
+                string te; if (h.TryGetValue("Transfer-Encoding", out te) && te.ToLowerInvariant().Contains("chunked")) throw new GatewayError(411, "Send the body with Content-Length");
+                int len = 0; string cl; if (h.TryGetValue("Content-Length", out cl)) int.TryParse(cl, out len);
+                if (len < 0 || len > MaxBody) throw new GatewayError(413, "Request body exceeds 8MB limit");
+                var body = new MemoryStream();
+                int have = all.Length - (headerEnd + 4);
+                if (have > 0) body.Write(all, headerEnd + 4, Math.Min(have, len));
+                while (body.Length < len)
+                {
+                    int n = await ns.ReadAsync(tmp, 0, (int)Math.Min(tmp.Length, len - body.Length), readCts.Token);
+                    if (n <= 0) break;
+                    body.Write(tmp, 0, n);
+                }
+                req.Body = body.ToArray();
+                return req;
             }
-            if (headerEnd < 0) throw new GatewayError(431, "Request headers too large");
-            var all = buf.ToArray();
-            var lines = Encoding.ASCII.GetString(all, 0, headerEnd).Split(new[] { "\r\n" }, StringSplitOptions.None);
-            var first = lines[0].Split(' ');
-            if (first.Length < 2) return null;
-            var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var line in lines.Skip(1)) { int i = line.IndexOf(':'); if (i > 0) h[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim(); }
-            var req = new Request { Method = first[0].ToUpperInvariant(), Path = first[1], Headers = h };
-            string te; if (h.TryGetValue("Transfer-Encoding", out te) && te.ToLowerInvariant().Contains("chunked")) throw new GatewayError(411, "Send the body with Content-Length");
-            int len = 0; string cl; if (h.TryGetValue("Content-Length", out cl)) int.TryParse(cl, out len);
-            if (len < 0 || len > MaxBody) throw new GatewayError(413, "Request body exceeds 8MB limit");
-            var body = new MemoryStream();
-            int have = all.Length - (headerEnd + 4);
-            if (have > 0) body.Write(all, headerEnd + 4, Math.Min(have, len));
-            while (body.Length < len)
-            {
-                int n = await ns.ReadAsync(tmp, 0, (int)Math.Min(tmp.Length, len - body.Length));
-                if (n <= 0) break;
-                body.Write(tmp, 0, n);
-            }
-            req.Body = body.ToArray();
-            return req;
         }
 
         static int FindHeaderEnd(byte[] b, int n) { for (int i = 3; i < n; i++) if (b[i - 3] == 13 && b[i - 2] == 10 && b[i - 1] == 13 && b[i] == 10) return i - 3; return -1; }
@@ -180,7 +184,7 @@ namespace MicroCode.Views
                     ns = c.GetStream();
                     Request req = null;
                     GatewayError readError = null;
-                    try { req = await ReadRequest(ns); }
+                    try { req = await ReadRequest(c, ns); }
                     catch (GatewayError ge) { readError = ge; }
                     if (readError != null) { await WriteJson(ns, readError.Status, ErrorBody(readError.Message)); return; }
                     if (req == null) return;

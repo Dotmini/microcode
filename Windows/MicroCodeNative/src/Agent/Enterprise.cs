@@ -144,7 +144,16 @@ namespace MicroCode.Views
             {
                 string project = Defaults.Str("enterpriseVertexProject", Environment.GetEnvironmentVariable("GOOGLE_CLOUD_PROJECT") ?? "").Trim();
                 string region = Defaults.Str("enterpriseVertexRegion", Environment.GetEnvironmentVariable("GOOGLE_CLOUD_LOCATION") ?? "us-central1").Trim();
-                string token = Defaults.Str("enterpriseVertexToken", "").Trim();
+                string token = (CredentialStore.Read("enterprise.vertex.token") ?? "").Trim();
+                if (token.Length == 0)
+                {
+                    string legacy = Defaults.Str("enterpriseVertexToken", "").Trim();
+                    if (legacy.Length > 0)
+                    {
+                        if (CredentialStore.Write("enterprise.vertex.token", legacy)) { Defaults.Remove("enterpriseVertexToken"); Defaults.Flush(); }
+                        token = legacy;
+                    }
+                }
                 if (token.Length == 0)
                 {
                     try

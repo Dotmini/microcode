@@ -480,13 +480,23 @@ namespace MicroCode.Views
         // ── parallel swarm / red team / squad ────────────────────────────────
 
         /// <summary>Dispatches up to 6 sub-agents concurrently and returns their reports (spawn limits apply to each).</summary>
-        public static string RunParallelSwarm(List<KeyValuePair<string, KeyValuePair<string, string>>> tasks, string workspace)
+        public static string RunParallelSwarm(List<KeyValuePair<string, KeyValuePair<string, string>>> tasks, string workspace, CancellationToken ct = default(CancellationToken))
         {
             var capped = (tasks ?? new List<KeyValuePair<string, KeyValuePair<string, string>>>()).Take(MaxSwarm).ToList();
             if (capped.Count == 0) return "No swarm tasks provided.";
+            ct.ThrowIfCancellationRequested();
             var spawned = capped.Select(t => InvokeSubagent(t.Key, t.Value.Key, t.Value.Value, "inherit", workspace)).ToList();
-            var waits = spawned.Where(s => s.WorkerTask != null).Select(s => s.WorkerTask).ToArray();
-            try { Task.WaitAll(waits, 15 * 60 * 1000); } catch { }
+            var waits = spawned.Where(s => s != null && s.WorkerTask != null).Select(s => s.WorkerTask).ToArray();
+            if (waits.Length > 0)
+            {
+                try { Task.WaitAll(waits, 15 * 60 * 1000, ct); }
+                catch (OperationCanceledException)
+                {
+                    foreach (var s in spawned) if (s != null) KillSubagent(s.Id);
+                    throw;
+                }
+                catch { }
+            }
             var sb = new StringBuilder();
             sb.AppendLine("**Parallel SubAgent Swarm Completed (" + spawned.Count + " agents)**");
             sb.AppendLine();
@@ -503,14 +513,14 @@ namespace MicroCode.Views
         }
 
         /// <summary>Security auditor + bug hunter in parallel on recent workspace changes.</summary>
-        public static string RunAdversarialReview(string workspace, string focus)
+        public static string RunAdversarialReview(string workspace, string focus, CancellationToken ct = default(CancellationToken))
         {
             string f = string.IsNullOrWhiteSpace(focus) ? "recent workspace modifications" : focus;
             return RunParallelSwarm(new List<KeyValuePair<string, KeyValuePair<string, string>>>
             {
                 Task3("security_auditor", "Red-Team Security & Concurrency Critic", "Perform an adversarial review of recent changes in the workspace (focus: " + f + "). Run `git_status` or inspect modified files for race conditions, threading violations, memory leaks, command injection, or broken invariants. Post key findings to `swarm_orchestrator` (`action='post_fact'`)."),
                 Task3("bug_hunter", "Red-Team Edge-Case & Regression Hunter", "Inspect recent changes in the workspace (focus: " + f + ") and check diagnostics/compilation edge cases, missing imports, null-handling flaws, or UI state bugs. Post any defects to `swarm_orchestrator` (`action='post_fact'`).")
-            }, workspace);
+            }, workspace, ct);
         }
 
         static KeyValuePair<string, KeyValuePair<string, string>> Task3(string type, string role, string prompt)
@@ -519,7 +529,7 @@ namespace MicroCode.Views
         }
 
         /// <summary>The swarm_orchestrator tool: parallel_swarm, adversarial_review, post_fact, read_blackboard, status.</summary>
-        public static string SwarmOrchestrator(Dictionary<string, object> args, string workspace)
+        public static string SwarmOrchestrator(Dictionary<string, object> args, string workspace, CancellationToken ct = default(CancellationToken))
         {
             string action = ((args != null ? DJ.Str(args, "action") : null) ?? "status").Trim().ToLowerInvariant();
             switch (action)
@@ -536,7 +546,7 @@ namespace MicroCode.Views
                     return s.Length == 0 ? "Swarm Blackboard is currently empty." : "## Shared Swarm Blackboard\n" + s;
                 }
                 case "adversarial_review": case "red_team":
-                    return RunAdversarialReview(workspace, DJ.Str(args, "focus"));
+                    return RunAdversarialReview(workspace, DJ.Str(args, "focus"), ct);
                 case "parallel_swarm": case "swarm":
                 {
                     var arr = DJ.AsList(DJ.S.DeserializeObject(DJ.Str(args, "tasks_json") ?? "[]"));
@@ -550,7 +560,7 @@ namespace MicroCode.Views
                             tasks.Add(Task3(type, DJ.Str(item, "role") ?? type, prompt));
                         }
                     if (tasks.Count == 0) return "Error: tasks_json must be a non-empty JSON array of {type_name, role, prompt}";
-                    return RunParallelSwarm(tasks, workspace);
+                    return RunParallelSwarm(tasks, workspace, ct);
                 }
                 case "status":
                 {
@@ -566,7 +576,7 @@ namespace MicroCode.Views
                         Task3("frontend_engineer", "UI/HI Engineer", "Review/design zero-AI-slop UX/UI requirements and edge cases for: " + obj),
                         Task3("security_auditor", "Security & Risk Auditor", "Identify security boundaries, failure modes, and verification checks for: " + obj)
                     };
-                    return "## CEO Executive Squad Report\n" + RunParallelSwarm(squad, workspace);
+                    return "## CEO Executive Squad Report\n" + RunParallelSwarm(squad, workspace, ct);
                 }
                 case "acp_dream_team": case "dream_team":
                 {
@@ -583,7 +593,7 @@ namespace MicroCode.Views
                         tasks.Add(Task3("architect", "Architect", "Analyze and propose solution for: " + obj));
                         tasks.Add(Task3("reviewer", "Reviewer", "Critique tradeoffs and verification plan for: " + obj));
                     }
-                    return "## ACP Dream Team Synthesis\n" + RunParallelSwarm(tasks, workspace);
+                    return "## ACP Dream Team Synthesis\n" + RunParallelSwarm(tasks, workspace, ct);
                 }
                 case "arena_race": case "best_of_n": case "arena":
                 {
@@ -594,7 +604,7 @@ namespace MicroCode.Views
                         Task3("backend_engineer", "Candidate B (Performance)", "Propose the highest-performance architecture for: " + obj),
                         Task3("security_auditor", "Judge & Critic", "Evaluate edge cases, failure modes, and acceptance criteria for: " + obj)
                     };
-                    return "## Best-of-N Arena Results\n" + RunParallelSwarm(contenders, workspace);
+                    return "## Best-of-N Arena Results\n" + RunParallelSwarm(contenders, workspace, ct);
                 }
                 default:
                     return "Unknown swarm_orchestrator action '" + action + "'. Supported: parallel_swarm, adversarial_review, ceo_squad, acp_dream_team, arena_race, post_fact, read_blackboard, status.";
@@ -630,24 +640,43 @@ namespace MicroCode.Views
         }
 
         /// <summary>The 3-role Architect → Implementer → Reviewer squad with a parallel research stage.</summary>
-        public static SquadResult RunSquad(string task, string cwd)
+        public static SquadResult RunSquad(string task, string cwd, CancellationToken ct = default(CancellationToken))
         {
             var result = new SquadResult();
+            ct.ThrowIfCancellationRequested();
             string ws = !string.IsNullOrEmpty(cwd) && Directory.Exists(cwd) ? cwd : Environment.CurrentDirectory;
             var arch = InvokeSubagent("architect", "Squad Architect", "Design an implementation plan for:\n" + (task ?? ""), "inherit", ws);
             var res = InvokeSubagent("research", "Squad Researcher", "Gather relevant symbols and files for:\n" + (task ?? ""), "inherit", ws);
             result.SubagentIds.Add(arch.Id);
             result.SubagentIds.Add(res.Id);
-            Task.WaitAll(new[] { arch.WorkerTask, res.WorkerTask }, 60000);
+            var stage1 = new[] { arch.WorkerTask, res.WorkerTask }.Where(t => t != null).ToArray();
+            if (stage1.Length > 0)
+            {
+                try { Task.WaitAll(stage1, 60000, ct); }
+                catch (OperationCanceledException) { KillSubagent(arch.Id); KillSubagent(res.Id); throw; }
+                catch { }
+            }
+            ct.ThrowIfCancellationRequested();
             result.ArchitectOutput = arch.Result;
             string combinedPlan = "Task: " + (task ?? "") + "\n\nArchitect Plan:\n" + (arch.Result ?? "") + "\n\nResearch Notes:\n" + (res.Result ?? "");
             var impl = InvokeSubagent("implementer", "Squad Implementer", combinedPlan, "inherit", ws);
             result.SubagentIds.Add(impl.Id);
-            if (impl.WorkerTask != null) impl.WorkerTask.Wait(60000);
+            if (impl.WorkerTask != null)
+            {
+                try { impl.WorkerTask.Wait(60000, ct); }
+                catch (OperationCanceledException) { KillSubagent(impl.Id); throw; }
+                catch { }
+            }
+            ct.ThrowIfCancellationRequested();
             result.ImplementerOutput = impl.Result;
             var rev = InvokeSubagent("reviewer", "Squad Reviewer", "Review the implementation for task:\n" + (task ?? "") + "\n\nImplementation output:\n" + (impl.Result ?? ""), "inherit", ws);
             result.SubagentIds.Add(rev.Id);
-            if (rev.WorkerTask != null) rev.WorkerTask.Wait(60000);
+            if (rev.WorkerTask != null)
+            {
+                try { rev.WorkerTask.Wait(60000, ct); }
+                catch (OperationCanceledException) { KillSubagent(rev.Id); throw; }
+                catch { }
+            }
             result.ReviewerOutput = rev.Result;
             result.Success = arch.Status == "completed" && impl.Status == "completed" && rev.Status == "completed";
             result.Summary = "Architect: " + arch.Status + " | Implementer: " + impl.Status + " | Reviewer: " + rev.Status;

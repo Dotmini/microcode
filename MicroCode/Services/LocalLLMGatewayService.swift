@@ -393,12 +393,24 @@ final class LocalLLMGatewayService: ObservableObject {
 
     private func launchCloudflaredTunnel(binaryPath: String, port: Int) {
         tunnelState = .starting("Starting Cloudflare Worldwide HTTPS Tunnel…")
-        let reap = Process()
-        reap.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        reap.arguments = ["-f", "cloudflared tunnel --url http://127.0.0.1:\(port)"]
-        try? reap.run()
-        reap.waitUntilExit()
+        Task { @MainActor [weak self] in
+            // Reap stale cloudflared off MainActor so the UI never blocks
+            await Task.detached(priority: .utility) {
+                let reap = Process()
+                reap.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+                reap.arguments = ["-f", "cloudflared tunnel --url http://127.0.0.1:\(port)"]
+                reap.standardOutput = FileHandle.nullDevice
+                reap.standardError = FileHandle.nullDevice
+                reap.standardInput = FileHandle.nullDevice
+                try? reap.run()
+                reap.waitUntilExit()
+            }.value
+            guard let self = self, self.isEnabled, self.transportMode == .worldwide else { return }
+            self.startCloudflaredProcess(binaryPath: binaryPath, port: port)
+        }
+    }
 
+    private func startCloudflaredProcess(binaryPath: String, port: Int) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binaryPath)
         proc.arguments = ["tunnel", "--url", "http://127.0.0.1:\(port)", "--no-autoupdate"]
@@ -664,29 +676,19 @@ final class LocalLLMGatewayService: ObservableObject {
         }
 
         // Record authenticated client session
-        let isProxiedTunnel = headers["cf-connecting-ip"] != nil || headers["x-forwarded-for"] != nil
-        let effectiveClientIP = headers["cf-connecting-ip"] ?? headers["x-forwarded-for"]?.components(separatedBy: ",").first?.trimmingCharacters(in: .whitespaces) ?? remoteIP
+        let isProxiedTunnel = LocalServerTrust.isLoopbackAddress(remoteIP) && (headers["cf-connecting-ip"] != nil || headers["x-forwarded-for"] != nil)
+        let effectiveClientIP = isProxiedTunnel
+            ? (headers["cf-connecting-ip"] ?? headers["x-forwarded-for"]?.components(separatedBy: ",").first?.trimmingCharacters(in: .whitespaces) ?? remoteIP)
+            : remoteIP
         recordClientVisit(ip: effectiveClientIP, via: isProxiedTunnel ? "Worldwide" : "LAN")
 
-        // 1. Unified Mobile Connect IDE Web App, PWA Assets, Live Preview Proxy & Companion API (`GET /` and `/api/*` except Ollama `/api/tags`)
-        let isCompanionWebAsset = (method == "GET" && (path == "/" || path.isEmpty || path == "/manifest.json" || path == "/sw.js" || path == "/apple-touch-icon.png"))
-        if isCompanionWebAsset || path.hasPrefix("/preview/") || (path.hasPrefix("/api/") && path != "/api/tags") {
-            if let respData = await PhoneCompanionService.shared.handleAuthenticatedRoute(
-                method: method,
-                path: path.isEmpty ? "/" : path,
-                rawTarget: rawTarget,
-                queryItems: comps?.queryItems ?? [],
-                headers: headers,
-                bodyData: bodyData,
-                connection: connection,
-                sessionToken: apiToken,
-                cookieName: "mc_llm_token",
-                localLLMGatewayInfo: (nodeName: macNodeName, apiToken: apiToken)
-            ) {
-                connection.send(content: respData, completion: .contentProcessed { _ in
-                    connection.cancel()
-                })
-            }
+        // SECURITY [SEC-01]: Keep Local LLM Gateway (:8475) strictly scoped to LLM inference/discovery routes
+        // (`/v1/*`, `/models`, `/api/tags`, `/v1/gateway-info`). Never delegate `/api/*` or `/preview/*` to
+        // `PhoneCompanionService` from the LLM gateway token.
+        let isAllowedLLMRoute = path.hasPrefix("/v1/") || path == "/models" || path == "/api/tags"
+        guard isAllowedLLMRoute else {
+            let err = #"{"error":{"message":"Route not exposed on Local LLM Gateway. Use /v1/*, /models, /api/tags, or /v1/gateway-info.","type":"invalid_request_error"}}"#
+            sendSimpleResponse(on: connection, status: "404 Not Found", contentType: "application/json", body: Data(err.utf8))
             return
         }
 

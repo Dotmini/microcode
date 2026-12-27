@@ -71,11 +71,6 @@ struct SettingsView: View {
     @State private var selectedTab: Int = 2
     @State private var hasChanges: Bool = false
     @State private var microRentToken: String = ""
-    @State private var authEmail = ""
-    @State private var authPassword = ""
-    @State private var isAuthenticating = false
-    @State private var authError = ""
-    @State private var currentPlan: String = "free"
     
     static let sidebarItems: [(tab: Int, title: String, icon: String)] = [
         (0, "General", "gearshape"),
@@ -124,7 +119,7 @@ struct SettingsView: View {
 
                 Spacer()
 
-                Text("© 2025 MicroCode · Dotmini Software")
+                Text("© 2026 MicroCode · Dotmini Software")
                     .font(.system(size: 10))
                     .foregroundColor(.secondary.opacity(0.65))
             }
@@ -271,111 +266,6 @@ struct SettingsView: View {
             .environmentObject(appState)
     }
     
-    // MARK: - Firebase Authentication
-    private func authenticateWithFirebase() {
-        guard !authEmail.isEmpty, !authPassword.isEmpty else { return }
-        isAuthenticating = true
-        authError = ""
-        
-        // API key must be configured via Settings → MicroRent, never hardcoded
-        let apiKey = UserDefaults.standard.string(forKey: "firebaseApiKey") ?? ProcessInfo.processInfo.environment["FIREBASE_API_KEY"] ?? ""
-        guard !apiKey.isEmpty else {
-            authError = "Firebase API Key not configured. Set it in Settings → MicroRent."
-            isAuthenticating = false
-            return
-        }
-        let urlString = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=\(apiKey)"
-        guard let url = URL(string: urlString) else {
-            authError = "Invalid Configuration"
-            isAuthenticating = false
-            return
-        }
-        
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        
-        let body: [String: Any] = [
-            "email": authEmail,
-            "password": authPassword,
-            "returnSecureToken": true
-        ]
-        
-        do {
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        } catch {
-            authError = "Payload Error"
-            isAuthenticating = false
-            return
-        }
-        
-        URLSession.shared.dataTask(with: request) { data, response, error in
-            DispatchQueue.main.async {
-                self.isAuthenticating = false
-                
-                if let error = error {
-                    self.authError = "Network error: \(error.localizedDescription)"
-                    return
-                }
-                
-                guard let data = data else {
-                    self.authError = "No data received"
-                    return
-                }
-                
-                if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
-                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       let errorObj = json["error"] as? [String: Any],
-                       let message = errorObj["message"] as? String {
-                        self.authError = message
-                        if message == "INVALID_LOGIN_CREDENTIALS" {
-                            self.authError = "Invalid Email or Password"
-                        }
-                    } else {
-                        self.authError = "Server Error: \(httpResponse.statusCode)"
-                    }
-                    return
-                }
-                
-                do {
-                    if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       let localId = json["localId"] as? String {
-                        self.microRentToken = localId
-                        self.hasChanges = true
-                        self.authEmail = ""
-                        self.authPassword = ""
-                    } else {
-                        self.authError = "Could not parse UID from response"
-                    }
-                } catch {
-                    self.authError = "Invalid response format"
-                }
-            }
-        }.resume()
-    }
-    
-    private func checkSubscriptionStatus() {
-        guard !microRentToken.isEmpty else { return }
-        
-        let baseURL = UserDefaults.standard.string(forKey: "firebaseRTDBUrl") ?? ProcessInfo.processInfo.environment["FIREBASE_RTDB_URL"] ?? ""
-        guard !baseURL.isEmpty else { return }
-        let urlString = "\(baseURL)/users/\(microRentToken)/subscriptionPlan.json"
-        guard let url = URL(string: urlString) else { return }
-        
-        URLSession.shared.dataTask(with: url) { data, response, error in
-            if let data = data, let planString = String(data: data, encoding: .utf8) {
-                DispatchQueue.main.async {
-                    let unquoted = planString.replacingOccurrences(of: "\"", with: "")
-                    if unquoted != "null" && !unquoted.isEmpty {
-                        self.currentPlan = unquoted
-                    } else {
-                        self.currentPlan = "free"
-                    }
-                }
-            }
-        }.resume()
-    }
-    
     // MARK: - About Content
     
     private var appVersionString: String {
@@ -431,7 +321,7 @@ struct SettingsView: View {
             VStack(spacing: 3) {
                 Text("Dotmini Software")
                     .font(.system(size: 12, weight: .semibold))
-                Text("© 2025 Dotmini Software. All rights reserved.")
+                Text("© 2026 Dotmini Software. All rights reserved.")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
             }
@@ -487,29 +377,6 @@ struct SettingsView: View {
                             .font(.system(size: 10.5))
                             .foregroundColor(.secondary.opacity(0.8))
                     }
-                }
-                
-                HStack {
-                    Text("Agent Font:")
-                        .font(.system(size: 12, weight: .medium))
-                    Spacer()
-                    Picker("", selection: $agentFontName) {
-                        Text("SF Pro").tag("SF Pro")
-                        Text("SF Mono").tag("SF Mono")
-                        Text("Menlo").tag("Menlo")
-                        Text("Fira Code").tag("Fira Code")
-                    }
-                    .pickerStyle(.menu)
-                    .frame(width: 120)
-                    .onChange(of: agentFontName) { _ in hasChanges = true }
-                }
-                
-                HStack {
-                    Text("Agent Size: \(Int(agentFontSize)) pt")
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(width: 120, alignment: .leading)
-                    Slider(value: $agentFontSize, in: 12...26, step: 1)
-                        .onChange(of: agentFontSize) { _ in hasChanges = true }
                 }
                 
                 VStack(alignment: .leading, spacing: 4) {
@@ -579,8 +446,7 @@ struct SettingsView: View {
     // MARK: - Editor Settings
     
     private var editorSettingsContent: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: 24) {
                 // AI Agent & Chat Font
                 VStack(alignment: .leading, spacing: 12) {
                     SettingsSectionHeader(title: "AI Agent & Chat Font")
@@ -723,8 +589,6 @@ struct SettingsView: View {
                 .padding()
                 .background(Color(nsColor: .controlBackgroundColor))
                 .cornerRadius(12)
-            }
-            .padding()
         }
     }
     
@@ -826,9 +690,9 @@ struct SettingsView: View {
                         }
                         hasChanges = true
                     } label: {
-                        HStack(spacing: 6) {
-                            AIProviderBrandIcon(provider: "omni", size: 15)
-                            Text("Dotmini Cloud")
+                        HStack(spacing: 5) {
+                            AIProviderBrandIcon(provider: "omni", size: 14)
+                            Text("Cloud")
                                 .font(.system(size: 11.5, weight: aiKeyMode == "cloud" ? .semibold : .regular))
                                 .lineLimit(1)
                         }
@@ -844,6 +708,7 @@ struct SettingsView: View {
                         .foregroundColor(.primary)
                     }
                     .buttonStyle(.plain)
+                    .help("Dotmini Cloud Subscription")
 
                     // Mode Button: Web Subscription (No API)
                     Button {
@@ -864,11 +729,11 @@ struct SettingsView: View {
                         }
                         hasChanges = true
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Image(systemName: "person.crop.rectangle")
-                                .font(.system(size: 12))
+                                .font(.system(size: 11.5))
                                 .foregroundColor(.secondary)
-                            Text("Web Subscription")
+                            Text("Subscription")
                                 .font(.system(size: 11.5, weight: aiKeyMode == "subscription" ? .semibold : .regular))
                                 .lineLimit(1)
                         }
@@ -884,6 +749,7 @@ struct SettingsView: View {
                         .foregroundColor(.primary)
                     }
                     .buttonStyle(.plain)
+                    .help("Web Subscription (ChatGPT / Claude / Gemini / Copilot)")
                     
                     // Mode Button: BYOK
                     Button {
@@ -896,11 +762,11 @@ struct SettingsView: View {
                         }
                         hasChanges = true
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Image(systemName: "key")
-                                .font(.system(size: 12))
+                                .font(.system(size: 11.5))
                                 .foregroundColor(.secondary)
-                            Text("Direct API Key")
+                            Text("API Key")
                                 .font(.system(size: 11.5, weight: aiKeyMode == "direct" ? .semibold : .regular))
                                 .lineLimit(1)
                         }
@@ -916,6 +782,7 @@ struct SettingsView: View {
                         .foregroundColor(.primary)
                     }
                     .buttonStyle(.plain)
+                    .help("Direct API Key (BYOK & Custom Base URL)")
                     
                     // Mode Button: Enterprise API
                     Button {
@@ -927,9 +794,9 @@ struct SettingsView: View {
                         }
                         hasChanges = true
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Image(systemName: "building.2")
-                                .font(.system(size: 12))
+                                .font(.system(size: 11.5))
                                 .foregroundColor(.secondary)
                             Text("Enterprise")
                                 .font(.system(size: 11.5, weight: aiKeyMode == "enterprise" ? .semibold : .regular))
@@ -947,6 +814,7 @@ struct SettingsView: View {
                         .foregroundColor(.primary)
                     }
                     .buttonStyle(.plain)
+                    .help("Enterprise AI Profiles (Azure, Bedrock, Vertex, Custom Gateway)")
 
                     // Mode Button: Local
                     Button {
@@ -955,9 +823,9 @@ struct SettingsView: View {
                         selectedModel = localLLM.activeModel
                         hasChanges = true
                     } label: {
-                        HStack(spacing: 6) {
-                            AIProviderBrandIcon(provider: "local", size: 15)
-                            Text("Local LLM")
+                        HStack(spacing: 5) {
+                            AIProviderBrandIcon(provider: "local", size: 14)
+                            Text("Local")
                                 .font(.system(size: 11.5, weight: aiKeyMode == "local" ? .semibold : .regular))
                                 .lineLimit(1)
                         }
@@ -973,6 +841,7 @@ struct SettingsView: View {
                         .foregroundColor(.primary)
                     }
                     .buttonStyle(.plain)
+                    .help("Local LLM (Ollama, LM Studio, MLX, macLLM)")
                 }
             }
             .padding(14)

@@ -90,7 +90,7 @@ namespace MicroCode.Views
 
     /// <summary>Port of PlaygroundView: toolbar (language, Editor / Cell Mode with n cells · Run All · Add, Open/Save .microplay,
     /// Data / Output / Preview toggles, Auto-run, Hot Reload), Data Files over the editor, GUI preview (device frames) over Output.</summary>
-    public class PlaygroundView : Grid
+    public class PlaygroundView : Grid, IDisposable
     {
         class Cell { public string Code = ""; public string Output = ""; public bool Running; public double Seconds; public CodeEditorView Editor; }
 
@@ -110,6 +110,17 @@ namespace MicroCode.Views
         WebView2Host _web;
         DeviceFrameView _frame;
         readonly Border _previewHost = new Border();
+
+        public void Dispose()
+        {
+            try { if (_autoTimer != null) _autoTimer.Stop(); } catch { }
+            try { if (_previewTimer != null) _previewTimer.Stop(); } catch { }
+            try { if (_proc != null && !_proc.HasExited) _proc.Kill(); } catch { }
+            try { if (_proc != null) _proc.Dispose(); } catch { }
+            _proc = null;
+            if (_web != null) { try { _web.Dispose(); } catch { } _web = null; }
+            _previewHost.Child = null;
+        }
 
         static readonly string[] Languages = { "python", "r", "julia", "ruby", "swift", "rust", "go", "c", "c++", "javascript", "typescript", "java", "kotlin", "php", "perl", "lua", "dart", "shell", "powershell", "sql", "markdown", "html" };
 

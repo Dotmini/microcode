@@ -787,7 +787,7 @@ class ExtensionManager: ObservableObject {
         
         // If it's a zip, extract it
         if url.pathExtension.lowercased() == "zip" {
-            try unzip(url, to: destPath)
+            try await unzip(url, to: destPath)
         } else {
             // Copy directory
             try FileManager.default.copyItem(at: url, to: destPath)
@@ -805,7 +805,7 @@ class ExtensionManager: ObservableObject {
         defer { try? FileManager.default.removeItem(at: tempDir) }
         
         // 2. Unzip VSIX (it's a zip)
-        try unzip(url, to: tempDir)
+        try await unzip(url, to: tempDir)
         
         // 3. Find package.json (usually in 'extension' subdir)
         let packageJsonPath = tempDir.appendingPathComponent("extension/package.json")
@@ -856,12 +856,19 @@ class ExtensionManager: ObservableObject {
         return manifest.id
     }
     
-    private func unzip(_ url: URL, to dest: URL) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        process.arguments = ["-o", url.path, "-d", dest.path]
-        try process.run()
-        process.waitUntilExit()
+    private func unzip(_ url: URL, to dest: URL) async throws {
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: "/usr/bin/unzip",
+            arguments: ["-o", url.path, "-d", dest.path],
+            timeout: 60
+        )
+        if res.timedOut {
+            throw NSError(domain: "ExtensionManager", code: 124, userInfo: [NSLocalizedDescriptionKey: "Unzipping extension timed out"])
+        }
+        if res.terminationStatus != 0 {
+            let errText = String(data: res.stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "unzip failed"
+            throw NSError(domain: "ExtensionManager", code: Int(res.terminationStatus), userInfo: [NSLocalizedDescriptionKey: errText])
+        }
     }
     
     private func convertToManifest(_ pkg: VSCodePackageJSON) -> ExtensionManifest {

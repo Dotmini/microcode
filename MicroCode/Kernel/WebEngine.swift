@@ -243,8 +243,11 @@ struct WebBrowserView: NSViewRepresentable {
     
     private func loadURL(_ targetURL: URL, in webView: WKWebView) {
         if targetURL.isFileURL {
-            // Allow read access to root so all parent/sibling workspace assets (CSS, JS, images, fonts) load cleanly
-            let readAccessDir = URL(fileURLWithPath: "/")
+            // Restrict WebKit file:// read access to the active workspace root (or the file's parent folder), never "/".
+            let wsRoot = AgentToolBox.shared.workspaceRoot ?? AppState.shared?.workspaceFolder?.path ?? ""
+            let readAccessDir: URL = (!wsRoot.isEmpty && WorkspacePathPolicy.contains(targetURL.path, in: wsRoot))
+                ? URL(fileURLWithPath: wsRoot, isDirectory: true)
+                : targetURL.deletingLastPathComponent()
             webView.loadFileURL(targetURL, allowingReadAccessTo: readAccessDir)
         } else {
             webView.load(URLRequest(url: targetURL))

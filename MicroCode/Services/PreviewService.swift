@@ -417,28 +417,17 @@ class PreviewService: ObservableObject {
     
     // MARK: - Helpers
     
-    /// Run shell command
+    /// Run shell command off @MainActor while concurrently draining stdout/stderr
     private func runShell(_ command: String) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            process.arguments = ["-c", command]
-            
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            
-            do {
-                try process.run()
-                process.waitUntilExit()
-                
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                let output = String(data: data, encoding: .utf8) ?? ""
-                continuation.resume(returning: output)
-            } catch {
-                continuation.resume(throwing: error)
-            }
-        }
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: "/bin/zsh",
+            arguments: ["-c", command],
+            timeout: 120
+        )
+        let out = String(data: res.stdout, encoding: .utf8) ?? ""
+        let err = String(data: res.stderr, encoding: .utf8) ?? ""
+        if err.isEmpty { return out }
+        return out.isEmpty ? err : "\(out)\n\(err)"
     }
     
     func clearLogs() {
@@ -798,39 +787,30 @@ enum SwiftUILivePreviewCompiler {
 
         try wrapper.write(to: sourceURL, atomically: true, encoding: .utf8)
 
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer { try? FileManager.default.removeItem(at: sourceURL) }
+        return try await Task.detached(priority: .userInitiated) {
+            defer { try? FileManager.default.removeItem(at: sourceURL) }
 
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-                process.arguments = [
+            let res = try SafeProcessRunner.runSync(
+                executablePath: "/usr/bin/xcrun",
+                arguments: [
                     "swiftc",
                     "-emit-library",
                     "-o", dylibURL.path,
                     sourceURL.path,
                     "-target", "arm64-apple-macosx13.0"
-                ]
-
-                let errPipe = Pipe()
-                process.standardError = errPipe
-                process.standardOutput = Pipe()
-
-                do {
-                    try process.run()
-                    process.waitUntilExit()
-                    if process.terminationStatus == 0 {
-                        continuation.resume(returning: dylibURL.path)
-                    } else {
-                        let data = errPipe.fileHandleForReading.readDataToEndOfFile()
-                        let errText = String(data: data, encoding: .utf8) ?? "Unknown swiftc error"
-                        continuation.resume(throwing: CompilationError(message: errText))
-                    }
-                } catch {
-                    continuation.resume(throwing: error)
-                }
+                ],
+                timeout: 60
+            )
+            if res.timedOut {
+                throw CompilationError(message: "swiftc timed out (60s limit)")
             }
-        }
+            if res.terminationStatus == 0 {
+                return dylibURL.path
+            } else {
+                let errText = String(data: res.stderr, encoding: .utf8) ?? "Unknown swiftc error"
+                throw CompilationError(message: errText)
+            }
+        }.value
     }
 
     /// Loads a compiled `.dylib`, instantiates the `NSHostingView`, and renders an `NSImage` snapshot.

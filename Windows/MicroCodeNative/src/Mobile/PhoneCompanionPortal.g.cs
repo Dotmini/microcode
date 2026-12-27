@@ -14,8 +14,8 @@ namespace MicroCode.Views
 <meta name=""apple-mobile-web-app-status-bar-style"" content=""black-translucent"">
 <meta name=""apple-mobile-web-app-title"" content=""{{BRAND_TITLE}}"">
 <meta name=""theme-color"" content=""#141417"">
-<link rel=""manifest"" href=""/manifest.json"">
-<link rel=""apple-touch-icon"" href=""/apple-touch-icon.png"">
+<link rel=""manifest"" href=""manifest.json"">
+<link rel=""apple-touch-icon"" href=""apple-touch-icon.png"">
 <title>{{BRAND_TITLE}}</title>
 <style>
   :root {
@@ -713,7 +713,7 @@ namespace MicroCode.Views
             <svg width=""12"" height=""12"" viewBox=""0 0 16 16"" fill=""none""><path d=""M10.5 4.5 5.8 9.2a1.5 1.5 0 1 0 2.1 2.1l5-5a3 3 0 1 0-4.24-4.24l-5.2 5.2a4.5 4.5 0 0 0 6.36 6.36l4.4-4.4"" stroke=""currentColor"" stroke-width=""1.3"" stroke-linecap=""round""/></svg>
           </button>
           <button class=""model-pill-btn"" onclick=""openModelModal()"">
-            <img id=""modelPillIcon"" src=""/api/icon/provider?id=gemini"" width=""14"" height=""14"" alt="""" style=""width:14px;height:14px;border-radius:3.5px;object-fit:contain;flex-shrink:0"">
+            <img id=""modelPillIcon"" src=""api/icon/provider?id=gemini"" width=""14"" height=""14"" alt="""" style=""width:14px;height:14px;border-radius:3.5px;object-fit:contain;flex-shrink:0"">
             <span id=""modelPillText"">Select Model</span>
             <svg width=""9"" height=""9"" viewBox=""0 0 12 12"" fill=""none"" style=""flex-shrink:0;color:var(--muted)""><path d=""M3 4.5 6 7.5l3-3"" stroke=""currentColor"" stroke-width=""1.4"" stroke-linecap=""round"" stroke-linejoin=""round""/></svg>
           </button>
@@ -948,6 +948,16 @@ namespace MicroCode.Views
   const TOKEN = ""{{TOKEN}}"";
   const GATEWAY_API_KEY = ""{{API_KEY}}"";
   const GATEWAY_NODE_NAME = ""{{NODE_NAME}}"";
+  const BASE_PATH = (function() {
+    const p = (window.location.pathname || ""/"").replace(/\/(?:index\.html)?$/i, """");
+    return p === ""/"" ? """" : p.replace(/\/$/, """");
+  })();
+  function withBase(path) {
+    if (!path) return BASE_PATH || ""/"";
+    if (/^https?:\/\//i.test(path)) return path;
+    if (BASE_PATH && (path === BASE_PATH || path.startsWith(BASE_PATH + ""/""))) return path;
+    return BASE_PATH + (path.startsWith(""/"") ? path : ""/"" + path);
+  }
   function openToolsModal() {
     document.getElementById(""toolsModal"").style.display = ""flex"";
   }
@@ -955,14 +965,14 @@ namespace MicroCode.Views
     document.getElementById(""toolsModal"").style.display = ""none"";
   }
   function openApiModal() {
-    document.getElementById(""apiBaseUrlBox"").textContent = window.location.origin + ""/v1"";
+    document.getElementById(""apiBaseUrlBox"").textContent = window.location.origin + BASE_PATH + ""/v1"";
     document.getElementById(""apiModal"").style.display = ""flex"";
   }
   function closeApiModal() {
     document.getElementById(""apiModal"").style.display = ""none"";
   }
   function connectRemoteMicroCodeIDE() {
-    const baseV1 = window.location.origin + ""/v1"";
+    const baseV1 = window.location.origin + BASE_PATH + ""/v1"";
     window.location.href = ""microcode://llm-connect?endpoint="" + encodeURIComponent(baseV1) + ""&token="" + encodeURIComponent(GATEWAY_API_KEY) + ""&name="" + encodeURIComponent(GATEWAY_NODE_NAME);
   }
   if (window.location.search) {
@@ -983,7 +993,7 @@ namespace MicroCode.Views
   let voiceLang = localStorage.getItem(""mc_voice_lang"") || ""th-TH"";
 
   if (""serviceWorker"" in navigator) {
-    navigator.serviceWorker.register(""/sw.js"").catch(() => {});
+    navigator.serviceWorker.register(withBase(""/sw.js"")).catch(() => {});
   }
 
   const chatEl = document.getElementById(""chat"");
@@ -1044,7 +1054,7 @@ namespace MicroCode.Views
     };
     if (body) opts.body = JSON.stringify(body);
     const sep = path.includes(""?"") ? ""&"" : ""?"";
-    const res = await fetch(path + sep + ""token="" + encodeURIComponent(TOKEN), opts);
+    const res = await fetch(withBase(path) + sep + ""token="" + encodeURIComponent(TOKEN), opts);
     return await res.json();
   }
 
@@ -1502,7 +1512,7 @@ namespace MicroCode.Views
     if (typeof EventSource === ""undefined"") return;
     try {
       if (evtSource) { try { evtSource.close(); } catch (_) {} }
-      evtSource = new EventSource(""/api/stream?token="" + encodeURIComponent(TOKEN));
+      evtSource = new EventSource(withBase(""/api/stream?token="") + encodeURIComponent(TOKEN));
       evtSource.onopen = () => {
         sseConnected = true;
         consecutiveConnFailures = 0;
@@ -1554,7 +1564,7 @@ namespace MicroCode.Views
   let lastSeenActivePort = 0;
 
   function providerIconURL(id) {
-    return ""/api/icon/provider?id="" + encodeURIComponent(id || ""microcode"");
+    return withBase(""/api/icon/provider?id="") + encodeURIComponent(id || ""microcode"");
   }
 
   function applyStatePayload(s) {
@@ -2083,7 +2093,7 @@ namespace MicroCode.Views
     if (""Notification"" in window && Notification.permission === ""granted"") {
       if (navigator.serviceWorker && navigator.serviceWorker.ready) {
         navigator.serviceWorker.ready.then(reg => {
-          reg.showNotification(title, { body, icon: ""/apple-touch-icon.png"", badge: ""/apple-touch-icon.png"" });
+          reg.showNotification(title, { body, icon: withBase(""/apple-touch-icon.png""), badge: withBase(""/apple-touch-icon.png"") });
         }).catch(() => { try { new Notification(title, { body }); } catch (_) {} });
       } else {
         try { new Notification(title, { body }); } catch (_) {}
@@ -2397,7 +2407,7 @@ namespace MicroCode.Views
       ? activePreviewPath
       : `/preview/${port}/`;
     const sep = subPath.includes(""?"") ? ""&"" : ""?"";
-    const proxyUrl = `${subPath}${sep}token=${encodeURIComponent(TOKEN)}`;
+    const proxyUrl = `${withBase(subPath)}${sep}token=${encodeURIComponent(TOKEN)}`;
     document.getElementById(""previewTitle"").textContent = `Live Preview · :${port}`;
     document.getElementById(""previewExternalLink"").href = proxyUrl;
     document.getElementById(""previewFrame"").src = proxyUrl;
@@ -2409,7 +2419,7 @@ namespace MicroCode.Views
     document.getElementById(""customPreviewPort"").value = """";
     const base = (localPath && localPath.startsWith(""/preview/"")) ? localPath : ""/preview/local/"";
     const sep = base.includes(""?"") ? ""&"" : ""?"";
-    const proxyUrl = `${base}${sep}token=${encodeURIComponent(TOKEN)}`;
+    const proxyUrl = `${withBase(base)}${sep}token=${encodeURIComponent(TOKEN)}`;
     document.getElementById(""previewTitle"").textContent = ""Live Preview · Workspace"";
     document.getElementById(""previewExternalLink"").href = proxyUrl;
     document.getElementById(""previewFrame"").src = proxyUrl;
@@ -2739,15 +2749,16 @@ button{width:100%;background:#f3f4f6;color:#0d0f14;border:none;border-radius:10p
 <button onclick=""unlockPIN()"">Unlock with PIN</button>
 <div id=""err""></div></div>
 <script>
+const BASE_PATH=(function(){const p=(window.location.pathname||'/').replace(/\/(?:index\.html)?$/i,'');return p==='/'?'':p.replace(/\/$/,'');})();
 async function unlockPIN(){
   const pin=document.getElementById('pinBox').value.replace(/\D/g,'');
   const err=document.getElementById('err');
   if(pin.length!==6){err.textContent='Enter the 6-digit PIN shown on your PC.';return;}
   err.textContent='Verifying…';
   try{
-    const r=await fetch('/api/pair/verify-pin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin})});
+    const r=await fetch(BASE_PATH+'/api/pair/verify-pin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin})});
     const j=await r.json();
-    if(j&&j.ok){window.location.href='/';}else{err.textContent=(j&&j.error)||'Incorrect PIN.';}
+    if(j&&j.ok){window.location.href=(BASE_PATH||'')+'/';}else{err.textContent=(j&&j.error)||'Incorrect PIN.';}
   }catch(e){err.textContent='Network error.';}
 }
 document.getElementById('pinBox').addEventListener('keydown',e=>{if(e.key==='Enter')unlockPIN();});
@@ -2770,6 +2781,7 @@ button{width:100%;background:#f4f4f5;color:#09090b;border:none;border-radius:9px
 <button onclick=""unlockPIN()"">Approve with PIN</button>
 <div id=""pinErr""></div></div>
 <script>
+const BASE_PATH = (function() { const p = (window.location.pathname || ""/"").replace(/\/(?:index\.html)?$/i, """"); return p === ""/"" ? """" : p.replace(/\/$/, """"); })();
 if (window.location.search) { try { window.history.replaceState(null, """", window.location.pathname); } catch (_) {} }
 async function unlockPIN() {
   const pin = document.getElementById(""pinBox"").value.replace(/\D/g, """");
@@ -2777,7 +2789,7 @@ async function unlockPIN() {
   if (pin.length !== 6) { err.textContent = ""Enter the 6-digit PIN shown on your PC.""; return; }
   err.textContent = ""Verifying…"";
   try {
-    const r = await fetch(""/api/pair/verify-pin"", { method: ""POST"", headers: { ""Content-Type"": ""application/json"" }, body: JSON.stringify({ pin }) });
+    const r = await fetch(BASE_PATH + ""/api/pair/verify-pin"", { method: ""POST"", headers: { ""Content-Type"": ""application/json"" }, body: JSON.stringify({ pin }) });
     const j = await r.json();
     if (j && j.ok) { window.location.reload(); } else { err.textContent = (j && j.error) || ""Incorrect PIN.""; }
   } catch (_) { err.textContent = ""Network error.""; }
@@ -2785,7 +2797,7 @@ async function unlockPIN() {
 document.getElementById(""pinBox"").addEventListener(""keydown"", e => { if (e.key === ""Enter"") unlockPIN(); });
 setInterval(async () => {
   try {
-    const r = await fetch(""/api/pair/status"", { headers: { ""X-Companion-Token"": ""{{TOKEN}}"" } });
+    const r = await fetch(BASE_PATH + ""/api/pair/status"", { headers: { ""X-Companion-Token"": ""{{TOKEN}}"" } });
     if (r.status === 403) { document.getElementById(""statusDesc"").textContent = ""Connection was denied on your PC.""; return; }
     const j = await r.json();
     if (j && j.approved) { window.location.reload(); }

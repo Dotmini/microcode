@@ -79,8 +79,6 @@ struct ContentView: View {
         } message: {
             Text(appState.alertMessage ?? "")
         }
-        // Keyboard shortcuts
-        .onCommand(#selector(NSResponder.selectAll(_:))) { }
         .background(
             ZStack {
                 if appState.appTheme.isGlass || appState.appTheme.usesDarkGlassSidebar {

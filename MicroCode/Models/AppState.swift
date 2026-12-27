@@ -942,7 +942,31 @@ class AppState: ObservableObject {
     @Published var agenticContextVisible: Bool = false
     @Published var selectedInspectorTab: AgenticInspectorTab = .context
 
-    @Published var consoleOutput: String = ""
+    static let maxConsoleOutputChars: Int = 200_000
+
+    @Published var consoleOutput: String = "" {
+        didSet {
+            // Amortized O(1) cap: trim once output exceeds cap + 20K hysteresis so runaway builds/loops never OOM.
+            if consoleOutput.count > Self.maxConsoleOutputChars + 20_000 {
+                let prefix = "... [earlier output truncated]\n"
+                let keepCount = max(0, Self.maxConsoleOutputChars - prefix.count)
+                consoleOutput = prefix + String(consoleOutput.suffix(keepCount))
+            }
+        }
+    }
+
+    func appendConsoleOutput(_ chunk: String) {
+        guard !chunk.isEmpty else { return }
+        let combinedCount = consoleOutput.count + chunk.count
+        if combinedCount > Self.maxConsoleOutputChars {
+            let prefix = "... [earlier output truncated]\n"
+            let keepCount = max(0, Self.maxConsoleOutputChars - prefix.count)
+            let merged = consoleOutput + chunk
+            consoleOutput = prefix + String(merged.suffix(keepCount))
+        } else {
+            consoleOutput += chunk
+        }
+    }
     @Published var isExecuting: Bool = false
     @Published var consensusEnabled: Bool = false
     @Published var consensusThreshold: Int = 2

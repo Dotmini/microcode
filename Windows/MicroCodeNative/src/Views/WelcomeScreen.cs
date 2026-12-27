@@ -27,6 +27,9 @@ namespace MicroCode.Views
         readonly AppState _app;
         Tab _tab = Tab.Projects;
         readonly Border _left = new Border(), _right = new Border();
+        long _cacheBytes;
+        int _cacheCount;
+        bool _cacheLoaded, _cacheScanning;
 
         public WelcomeScreen(AppState app)
         {
@@ -66,7 +69,9 @@ namespace MicroCode.Views
             // MARK: rightMainView
             if (_tab == Tab.AIArchitect)
             {
-                _right.Child = new AgentView(_app, true);
+                // Reserve 36px at the top so the Windows 11 caption buttons (— □ ✕) never cover AgentView controls.
+                _right.Child = new Border { Padding = new Thickness(0, 36, 0, 0), Background = t.WorkspaceBackground, Child = new AgentView(_app, true) };
+                _right.Background = t.WorkspaceBackground;
                 return;
             }
             var content = _tab == Tab.Projects ? Projects() : _tab == Tab.Templates ? Templates() : SettingsTab();
@@ -241,31 +246,122 @@ namespace MicroCode.Views
         {
             string url = Prompt.Ask("Clone Repository", "Git repository URL:", "https://github.com/");
             if (string.IsNullOrWhiteSpace(url)) return;
+            string trimmedUrl = url.Trim();
+            if (trimmedUrl.StartsWith("-") || trimmedUrl.IndexOf('\r') >= 0 || trimmedUrl.IndexOf('\n') >= 0)
+            {
+                MessageBox.Show("Invalid repository URL.", "Clone failed");
+                return;
+            }
             var parent = Native.PickFolder("Choose where to clone the repository", null);
             if (parent == null) return;
-            string name = Path.GetFileNameWithoutExtension(url.TrimEnd('/'));
+            string name = Path.GetFileNameWithoutExtension(trimmedUrl.TrimEnd('/'));
+            if (string.IsNullOrWhiteSpace(name) || name == "." || name == "..") name = "repo";
             string target = Path.Combine(parent, name);
-            try
+            System.Threading.Tasks.Task.Run(() =>
             {
-                var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("git", "clone \"" + url.Trim() + "\" \"" + target + "\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true });
-                p.WaitForExit();
-                if (p.ExitCode != 0) { MessageBox.Show(p.StandardError.ReadToEnd(), "Clone failed"); return; }
-                _app.OpenWorkspace(target);
-            }
-            catch (Exception ex) { MessageBox.Show(ex.Message, "Clone failed"); }
+                try
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo("git")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = System.Text.Encoding.UTF8,
+                        StandardErrorEncoding = System.Text.Encoding.UTF8
+                    };
+#if NET8_0_OR_GREATER
+                    psi.ArgumentList.Add("clone");
+                    psi.ArgumentList.Add("--");
+                    psi.ArgumentList.Add(trimmedUrl);
+                    psi.ArgumentList.Add(target);
+#else
+                    psi.Arguments = "clone -- " + McpConnection.Quote(trimmedUrl) + " " + McpConnection.Quote(target);
+#endif
+                    using (var p = System.Diagnostics.Process.Start(psi))
+                    {
+                        if (p == null) throw new InvalidOperationException("Could not start git.");
+                        var o = p.StandardOutput.ReadToEndAsync();
+                        var e = p.StandardError.ReadToEndAsync();
+                        if (!p.WaitForExit(120000))
+                        {
+                            try { p.Kill(); } catch { }
+                            try { p.StandardOutput.Close(); } catch { }
+                            try { p.StandardError.Close(); } catch { }
+                            Dispatcher.BeginInvoke(new Action(() => MessageBox.Show("git clone timed out after 120s.", "Clone failed")));
+                            return;
+                        }
+                        if (!System.Threading.Tasks.Task.WhenAll(o, e).Wait(1500))
+                        {
+                            try { p.StandardOutput.Close(); } catch { }
+                            try { p.StandardError.Close(); } catch { }
+                            try { System.Threading.Tasks.Task.WhenAll(o, e).Wait(250); } catch { }
+                        }
+                        string stderr = e.Status == System.Threading.Tasks.TaskStatus.RanToCompletion ? (e.Result ?? "") : "";
+                        int code = p.ExitCode;
+                        Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            if (code != 0) MessageBox.Show(stderr, "Clone failed");
+                            else _app.OpenWorkspace(target);
+                        }));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    string msg = ex.Message;
+                    Dispatcher.BeginInvoke(new Action(() => MessageBox.Show(msg, "Clone failed")));
+                }
+            });
+        }
+
+        void RefreshCacheSizeAsync(string cache)
+        {
+            if (_cacheScanning) return;
+            _cacheScanning = true;
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                long size = 0; int count = 0;
+                try
+                {
+                    if (Directory.Exists(cache))
+                    {
+                        foreach (var f in new DirectoryInfo(cache).EnumerateFiles("*", SearchOption.AllDirectories))
+                            try { size += f.Length; } catch { }
+                        count = Directory.GetDirectories(cache).Length;
+                    }
+                }
+                catch { }
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _cacheBytes = size;
+                    _cacheCount = count;
+                    _cacheLoaded = true;
+                    _cacheScanning = false;
+                    if (_tab == Tab.Settings && IsLoaded) Render();
+                }));
+            });
         }
 
         UIElement SettingsTab()
         {
             var t = Theme.Current;
             string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MicroCode", "Cache");
-            long size = 0; int count = 0;
-            try { if (Directory.Exists(cache)) { foreach (var f in new DirectoryInfo(cache).GetFiles("*", SearchOption.AllDirectories)) { size += f.Length; } count = Directory.GetDirectories(cache).Length; } } catch { }
-            var purge = V.Button(V.Box(V.T("Purge Cache", 13, FontWeights.Normal, t.SysRed), V.P(12, 6), t.Op(t.SysRed, 0.15), 6), () => { try { if (Directory.Exists(cache)) Directory.Delete(cache, true); } catch { } Render(); });
-            var refresh = V.Button(V.Box(Sym.Icon("arrow.clockwise", 13, t.Primary), V.P(6), Theme.B(Theme.WithAlpha(Colors.White, 0.06)), 6), Render);
+            if (!_cacheLoaded && !_cacheScanning) RefreshCacheSizeAsync(cache);
+            string sizeLabel = _cacheScanning && !_cacheLoaded
+                ? "Calculating cache size…"
+                : ((_cacheBytes / (1024.0 * 1024 * 1024)).ToString("0.00") + " GB (" + _cacheCount + " projects)");
+            var purge = V.Button(V.Box(V.T("Purge Cache", 13, FontWeights.Normal, t.SysRed), V.P(12, 6), t.Op(t.SysRed, 0.15), 6), () =>
+            {
+                System.Threading.Tasks.Task.Run(() =>
+                {
+                    try { if (Directory.Exists(cache)) Directory.Delete(cache, true); } catch { }
+                    Dispatcher.BeginInvoke(new Action(() => { _cacheLoaded = false; RefreshCacheSizeAsync(cache); Render(); }));
+                });
+            });
+            var refresh = V.Button(V.Box(Sym.Icon("arrow.clockwise", 13, t.Primary), V.P(6), Theme.B(Theme.WithAlpha(Colors.White, 0.06)), 6), () => { _cacheLoaded = false; RefreshCacheSizeAsync(cache); Render(); });
             var root = V.VLead(24,
                 V.VLead(6, V.T("Workspace & Cache Settings", 24, FontWeights.Bold, t.Primary), V.T("Manage temporary data, purge build caches, and configure disk quotas.", 13, FontWeights.Normal, t.Secondary)),
-                V.Self(V.H(10, V.VLead(4, V.T("Derived Data Cache Size", 14, FontWeights.SemiBold, t.Primary), V.T((size / (1024.0 * 1024 * 1024)).ToString("0.00") + " GB (" + count + " projects)", 12, FontWeights.Normal, t.Secondary)), V.Sp(), purge, refresh), Cross.Stretch));
+                V.Self(V.H(10, V.VLead(4, V.T("Derived Data Cache Size", 14, FontWeights.SemiBold, t.Primary), V.T(sizeLabel, 12, FontWeights.Normal, t.Secondary)), V.Sp(), purge, refresh), Cross.Stretch));
             root.Align = Cross.Stretch;
             return root;
         }

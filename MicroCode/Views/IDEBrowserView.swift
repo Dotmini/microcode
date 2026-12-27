@@ -1203,7 +1203,11 @@ final class IDEBrowserAutomationService: NSObject, ObservableObject, WKScriptMes
 
         if needsLoad, let bestURL = resolveBestWebAppURL(preferredURL: preferredURL) {
             if bestURL.isFileURL {
-                wv.loadFileURL(bestURL, allowingReadAccessTo: URL(fileURLWithPath: "/"))
+                let wsRoot = AgentToolBox.shared.workspaceRoot ?? AppState.shared?.workspaceFolder?.path ?? ""
+                let readAccessDir: URL = (!wsRoot.isEmpty && WorkspacePathPolicy.contains(bestURL.path, in: wsRoot))
+                    ? URL(fileURLWithPath: wsRoot, isDirectory: true)
+                    : bestURL.deletingLastPathComponent()
+                wv.loadFileURL(bestURL, allowingReadAccessTo: readAccessDir)
             } else if wv.url?.absoluteString != bestURL.absoluteString {
                 wv.load(URLRequest(url: bestURL))
             }
@@ -1319,6 +1323,16 @@ final class IDEBrowserAutomationService: NSObject, ObservableObject, WKScriptMes
             guard let url = targetURL else {
                 throw NSError(domain: "IDEBrowser", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid URL: \(urlStr)"])
             }
+            if url.isFileURL {
+                let wsRoot = AgentToolBox.shared.workspaceRoot ?? AppState.shared?.workspaceFolder?.path ?? ""
+                guard !wsRoot.isEmpty, WorkspacePathPolicy.contains(url.path, in: wsRoot) else {
+                    throw NSError(
+                        domain: "IDEBrowser",
+                        code: -3,
+                        userInfo: [NSLocalizedDescriptionKey: "Security: file:// navigation is restricted to the active workspace."]
+                    )
+                }
+            }
             var targetWV = wv
             if target != "browser" {
                 AppState.shared?.showPreviewInspector(tab: "web")
@@ -1338,7 +1352,11 @@ final class IDEBrowserAutomationService: NSObject, ObservableObject, WKScriptMes
                 NotificationCenter.default.post(name: .browserNavigate, object: url.absoluteString)
             }
             if url.isFileURL {
-                targetWV.loadFileURL(url, allowingReadAccessTo: URL(fileURLWithPath: "/"))
+                let wsRoot = AgentToolBox.shared.workspaceRoot ?? AppState.shared?.workspaceFolder?.path ?? ""
+                let readAccessDir: URL = (!wsRoot.isEmpty && WorkspacePathPolicy.contains(url.path, in: wsRoot))
+                    ? URL(fileURLWithPath: wsRoot, isDirectory: true)
+                    : url.deletingLastPathComponent()
+                targetWV.loadFileURL(url, allowingReadAccessTo: readAccessDir)
             } else {
                 targetWV.load(URLRequest(url: url))
             }

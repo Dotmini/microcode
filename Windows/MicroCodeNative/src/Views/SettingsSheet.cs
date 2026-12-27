@@ -87,12 +87,13 @@ namespace MicroCode.Views
             // drag the sheet by its sidebar / title area
             MouseLeftButtonDown += (s, e) => { if (e.GetPosition(this).Y < 60 && e.ClickCount == 1) { try { DragMove(); } catch { } } };
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) { Close(); e.Handled = true; } };
-            if (SkillStore.Skills.Count == 0) SkillStore.Rescan();
+            if (SkillStore.Skills.Count == 0)
+                Task.Run(() => { SkillStore.Rescan(); Dispatcher.BeginInvoke(new Action(() => { if (IsLoaded && _tab == 10) Rerender(); })); });
             Action live = () => Dispatcher.BeginInvoke(new Action(() => { if (IsLoaded && (_tab == 6 || _tab == 2)) Rerender(); }));
             Action phoneLive = () => Dispatcher.BeginInvoke(new Action(() => { if (IsLoaded && _tab == 11) Rerender(); }));
-            DotminiAuth.Changed += live; DotminiPlatformKey.Changed += live; DotminiCloud.Changed += live;
+            DotminiAuth.Changed += live; DotminiPlatformKey.Changed += live; DotminiCloud.Changed += live; Subscription.CopilotTokenChanged += live;
             PhoneCompanionService.Shared.Changed += phoneLive;
-            Closed += delegate { DotminiAuth.Changed -= live; DotminiPlatformKey.Changed -= live; DotminiCloud.Changed -= live; PhoneCompanionService.Shared.Changed -= phoneLive; };
+            Closed += delegate { DotminiAuth.Changed -= live; DotminiPlatformKey.Changed -= live; DotminiCloud.Changed -= live; Subscription.CopilotTokenChanged -= live; PhoneCompanionService.Shared.Changed -= phoneLive; };
             Render();
         }
 
@@ -191,6 +192,7 @@ namespace MicroCode.Views
 
         void Rerender()
         {
+            if (!IsLoaded) return;
             double off = _scroll.VerticalOffset;
             var focused = Keyboard.FocusedElement as FrameworkElement;
             string tag = focused != null ? focused.Tag as string : null;
@@ -200,6 +202,7 @@ namespace MicroCode.Views
             if (tag != null && tag.StartsWith("field:"))
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
+                    if (!IsLoaded) return;
                     var el = FindTagged(_content, tag);
                     if (el == null) return;
                     el.Focus();
@@ -220,7 +223,11 @@ namespace MicroCode.Views
         /// <summary>Runs async work off the UI thread and refreshes the sheet when it completes.</summary>
         void RunAsync(Func<Task> work)
         {
-            Task.Run(work).ContinueWith(tk => Dispatcher.BeginInvoke(new Action(Rerender)));
+            Task.Run(work).ContinueWith(tk =>
+            {
+                var unused = tk.Exception;
+                Dispatcher.BeginInvoke(new Action(() => { if (IsLoaded) Rerender(); }));
+            });
         }
 
         Btn SmallBtn(string label, string icon, Action a)
@@ -476,7 +483,7 @@ namespace MicroCode.Views
             root.Children.Add(FontCard("Playground Font", "playgroundFontName", "SF Mono", "playgroundFontSize", 13, 10, 24, "playgroundFontWeight", FontNames.Take(5).ToArray()));
             root.Children.Add(FontCard("Cell Mode Font", "cellFontName", "SF Mono", "cellFontSize", 13, 10, 24, "cellFontWeight", FontNames.Take(5).ToArray()));
             root.Children.Add(Card(SectionHeader("Editing Preferences"), Checkbox("Show line numbers", "showLineNumbers", true),
-                V.T("Off by default. Large files in Performance mode hide line numbers automatically for stability.", 11, FontWeights.Normal, t.Secondary),
+                V.T("On by default. Large files in Performance mode hide line numbers automatically for stability.", 11, FontWeights.Normal, t.Secondary),
                 Checkbox("Word wrap", "wordWrap", false)));
             root.Children.Add(V.T("Windows maps SF Pro → Segoe UI and SF Mono / Menlo / Monaco → Consolas (Apple fonts are licensed for Apple platforms only).", 10.5, FontWeights.Normal, t.S(0.75)));
             return root;
@@ -491,13 +498,12 @@ namespace MicroCode.Views
             var t = Theme.Current;
             string mode = Get("ai_key_mode", AIConfig.Mode);
             var root = V.VLead(18); root.Align = Cross.Stretch;
-            var modes = new UniformGrid { Rows = 1, Columns = 5 };
+            var modes = new WrapPanel { Orientation = Orientation.Horizontal };
             Action<string, string, string> modeBtn = (id, label, icon) =>
             {
                 bool on = mode == id;
-                var b = V.Button(V.Size(V.Box(V.Self(V.H(6, Sym.Icon(icon, 12, t.Primary), V.T(label, 11.5, on ? FontWeights.SemiBold : FontWeights.Normal, t.Primary)), Cross.Center), V.P(6, 0), on ? t.P(0.12) : t.P(0.03), 6, on ? t.P(0.25) : t.P(0.06), 1), double.NaN, 34), () => { Set("ai_key_mode", id); Rerender(); });
-                ((Stack)((Border)b.Child).Child).HorizontalAlignment = HorizontalAlignment.Center;
-                b.Margin = new Thickness(0, 0, 8, 0);
+                var b = V.Button(V.Size(V.Box(V.Self(V.H(6, Sym.Icon(icon, 12, t.Primary), V.T(label, 11.5, on ? FontWeights.SemiBold : FontWeights.Normal, t.Primary)), Cross.Center), V.P(10, 0), on ? t.P(0.12) : t.P(0.03), 6, on ? t.P(0.25) : t.P(0.06), 1), double.NaN, 32), () => { Set("ai_key_mode", id); Rerender(); });
+                b.Margin = new Thickness(0, 0, 8, 8);
                 modes.Children.Add(b);
             };
             modeBtn("cloud", "Dotmini Cloud", "globe");
@@ -698,7 +704,7 @@ namespace MicroCode.Views
         {
             var t = Theme.Current;
             var pc = PhoneCompanionService.Shared;
-            pc.RefreshNetworks();
+            pc.RefreshNetworksAsync();
             string statusText = !pc.IsEnabled ? "OFF" : (pc.ConnectionMode == PhoneConnectionMode.Online ? "CLOUD RELAY" : ("ON :" + pc.ListeningPort));
             Color statusClr = !pc.IsEnabled ? Color.FromRgb(142, 142, 147) : Color.FromRgb(48, 209, 88);
             var statusBadge = V.Box(V.H(5, V.Dot(6, Theme.B(statusClr)), V.Mono(statusText, 10, FontWeights.SemiBold, pc.IsEnabled ? t.Primary : t.Secondary)), V.P(8, 3), t.P(0.08), 5);
@@ -763,19 +769,19 @@ namespace MicroCode.Views
                             if (picked == a.InterfaceName + " (" + a.IpAddress + ")") { pc.SetSelectedLanIp(a.IpAddress); break; }
                         Rerender();
                     }, double.NaN);
-                    connKids.Add(V.Self(V.H(8, V.T("Network Adapter:", 12, FontWeights.Medium, t.Secondary), V.Flex(pop), SmallBtn("Refresh", "arrow.clockwise", () => { pc.RefreshNetworks(); Rerender(); })), Cross.Stretch));
+                    connKids.Add(V.Self(V.H(8, V.T("Network Adapter:", 12, FontWeights.Medium, t.Secondary), V.Flex(pop), SmallBtn("Refresh", "arrow.clockwise", () => { pc.RefreshNetworksAsync(); })), Cross.Stretch));
                 }
                 else
                 {
-                    connKids.Add(V.Self(V.H(8, V.Flex(Note("No active IPv4 LAN adapter detected. Check your Wi-Fi / Ethernet connection.")), SmallBtn("Refresh", "arrow.clockwise", () => { pc.RefreshNetworks(); Rerender(); })), Cross.Stretch));
+                    connKids.Add(V.Self(V.H(8, V.Flex(Note("No active IPv4 LAN adapter detected. Check your Wi-Fi / Ethernet connection.")), SmallBtn("Refresh", "arrow.clockwise", () => { pc.RefreshNetworksAsync(); })), Cross.Stretch));
                 }
             }
             else if (pc.ConnectionMode == PhoneConnectionMode.Tailscale)
             {
                 if (!string.IsNullOrEmpty(pc.TailscaleIp))
-                    connKids.Add(V.Self(V.H(8, V.Dot(7, Theme.B(Color.FromRgb(48, 209, 88))), V.T("Tailscale Interface Ready:", 12, FontWeights.Medium, t.Primary), V.Mono(pc.TailscaleIp, 12, FontWeights.SemiBold, t.Accent), V.Sp(), SmallBtn("Refresh", "arrow.clockwise", () => { pc.RefreshNetworks(); Rerender(); })), Cross.Stretch));
+                    connKids.Add(V.Self(V.H(8, V.Dot(7, Theme.B(Color.FromRgb(48, 209, 88))), V.T("Tailscale Interface Ready:", 12, FontWeights.Medium, t.Primary), V.Mono(pc.TailscaleIp, 12, FontWeights.SemiBold, t.Accent), V.Sp(), SmallBtn("Refresh", "arrow.clockwise", () => { pc.RefreshNetworksAsync(); })), Cross.Stretch));
                 else
-                    connKids.Add(V.Self(V.H(8, V.Flex(Note("Tailscale IPv4 (100.64.0.0/10) not found on this PC. Ensure Tailscale is connected.")), SmallBtn("Refresh", "arrow.clockwise", () => { pc.RefreshNetworks(); Rerender(); })), Cross.Stretch));
+                    connKids.Add(V.Self(V.H(8, V.Flex(Note("Tailscale IPv4 (100.64.0.0/10) not found on this PC. Ensure Tailscale is connected.")), SmallBtn("Refresh", "arrow.clockwise", () => { pc.RefreshNetworksAsync(); })), Cross.Stretch));
             }
             else
             {
@@ -892,15 +898,20 @@ namespace MicroCode.Views
                 V.Flex(V.VLead(2, V.H(8, V.T("Agent Skills Engine", 15, FontWeights.SemiBold, t.Primary), V.Box(V.T(active + " / " + all.Count + " Active", 10, FontWeights.SemiBold, t.SysGreen), V.P(6, 2), t.Op(t.SysGreen, 0.12), 4)),
                     V.T("Live-loaded real instruction toolkits from Antigravity, Codex, Science & MCP on disk", 11.5, FontWeights.Normal, t.Secondary))));
             Func<string, string, Action, UIElement> btn = (icon, label, a) => V.Button(V.Box(V.H(5, Sym.Icon(icon, 11, t.Primary), V.T(label, 12, FontWeights.Medium, t.Primary)), V.P(10, 5), t.P(0.08), 6), a);
-            var actions = V.H(8, btn("arrow.clockwise", "Rescan Disk", () => { SkillStore.Rescan(); Rerender(); }),
+            var actions = V.H(8, btn("arrow.clockwise", "Rescan Disk", () => RunAsync(() => Task.Run(() => SkillStore.Rescan()))),
                 btn("square.and.arrow.down", "Import Skill / .md...", () => { var d = new Microsoft.Win32.OpenFileDialog { Filter = "Skill (*.md)|*.md" }; if (d.ShowDialog() == true) { SkillStore.Import(d.FileName); Rerender(); } }),
                 V.Sp(), btn("checkmark", "Enable All", () => { foreach (var s in all) Set("skill_enabled_" + s.Path.ToLowerInvariant(), true); Rerender(); }),
                 btn("xmark", "Disable All", () => { foreach (var s in all) Set("skill_enabled_" + s.Path.ToLowerInvariant(), false); Rerender(); }));
             TextBox search;
             var sf = Styles.Field("Search skills…", 12, t.Primary, t.Secondary, out search);
+            search.Tag = "field:skillsSearch";
             search.Text = _skillQuery;
-            search.TextChanged += delegate { _skillQuery = search.Text; };
-            search.KeyUp += delegate { Rerender(); var tb = search; };
+            search.TextChanged += delegate
+            {
+                if (search.Text == _skillQuery) return;
+                _skillQuery = search.Text;
+                Rerender();
+            };
             var list = V.VLead(6); list.Align = Cross.Stretch;
             var shown = all.Where(s => _skillQuery.Length == 0 || (s.Name + " " + s.Description).IndexOf(_skillQuery, StringComparison.OrdinalIgnoreCase) >= 0).ToList();
             if (shown.Count == 0)
@@ -1046,7 +1057,7 @@ namespace MicroCode.Views
             {
                 if (_cloudProbing) return;
                 _cloudProbing = true; Rerender();
-                RunAsync(async () => { _cloudProbeSteps = await DotminiCloud.RunProbe(); _cloudProbing = false; });
+                RunAsync(async () => { try { _cloudProbeSteps = await DotminiCloud.RunProbe(); } finally { _cloudProbing = false; } });
             });
             s.Children.Add(V.Self(V.H(8, tile, V.VLead(1, V.T("Dotmini Cloud Subscription", 13, FontWeights.SemiBold, t.Primary), V.Mono("microcode.dotmini.net/v1", 10, FontWeights.Normal, t.Secondary)), V.Sp(), V.T(DotminiCloud.Source, 10, FontWeights.Normal, t.Secondary), testBtn, refresh), Cross.Stretch));
             s.Children.Add(V.Self(V.Line(t.Op(t.Separator, 0.6), true), Cross.Stretch));
@@ -1174,7 +1185,7 @@ namespace MicroCode.Views
             {
                 if (_working) return;
                 _working = true; Rerender();
-                RunAsync(async () => { await DotminiAuth.AccessToken(true); await DotminiAuth.RefreshEntitlement(); _working = false; });
+                RunAsync(async () => { try { await DotminiAuth.AccessToken(true); await DotminiAuth.RefreshEntitlement(); } finally { _working = false; } });
             });
             var outTb = V.T("Sign Out", 11.5, FontWeights.Medium, t.Op(t.SysRed, 0.9));
             var signOut = V.Button(V.Box(outTb, V.P(9, 3.5), t.P(0.09), 5, t.P(0.12), 0.5), () => { DotminiAuth.SignOut(); _status = "Signed out from this PC."; Rerender(); });
@@ -1301,7 +1312,7 @@ namespace MicroCode.Views
                 kids.Add(V.Self(V.Box(strip, V.P(12), t.P(0.03), 8, t.P(0.06), 1), Cross.Stretch));
             }
             kids.Add(V.Self(V.H(8, V.T("Monthly Subscriptions", 11.5, FontWeights.SemiBold, t.Primary), V.Sp(), V.T("PromptPay QR / Credit Card via Beam Checkout", 10.5, FontWeights.Normal, t.Secondary)), Cross.Stretch));
-            var tiles = new UniformGrid { Rows = 1, Columns = 4 };
+            var tiles = new UniformGrid { Columns = 2 };
             Action<string, string, string, string, bool> tileFn = (title, price, quota, key, current) =>
             {
                 var head = V.H(4, V.T(title, 12, FontWeights.SemiBold, t.Primary), V.Sp());
@@ -1310,7 +1321,7 @@ namespace MicroCode.Views
                     V.T(quota, 10.5, FontWeights.Normal, t.Secondary), current ? (UIElement)V.T("Current Plan", 11, FontWeights.Medium, t.SysGreen) : SmallBtn("Subscribe", null, () => StartCheckout(key, null, title)));
                 col.Align = Cross.Stretch;
                 var card = V.Box(col, V.P(10), current ? t.Op(t.SysGreen, 0.06) : t.P(0.03), 8, current ? t.Op(t.SysGreen, 0.35) : t.P(0.08), 1);
-                card.Margin = new Thickness(0, 0, 10, 0);
+                card.Margin = new Thickness(0, 0, 10, 10);
                 tiles.Children.Add(card);
             };
             tileFn("Lite", "฿179", "฿179 AI Credit Pool", "microai_lite", active == "lite" || active == "microai_lite");
@@ -1318,21 +1329,27 @@ namespace MicroCode.Views
             tileFn("Advanced", "฿990", "฿990 AI Credit Pool", "microai_advanced", active == "advanced" || active == "microai_advanced");
             tileFn("Bundle Pro", "฿1,365", "฿1,365 Credit + IDE", "bundle_pro", active == "bundle_pro" || active == "bundle");
             kids.Add(V.Self(tiles, Cross.Stretch));
-            var topRow = V.H(8, V.T("Top-Up Wallet:", 11.5, FontWeights.Medium, t.Secondary));
+            var topWrap = new WrapPanel { Orientation = Orientation.Horizontal };
+            var topLbl = V.T("Top-Up Wallet:", 11.5, FontWeights.Medium, t.Secondary);
+            topLbl.VerticalAlignment = VerticalAlignment.Center;
+            topLbl.Margin = new Thickness(0, 0, 8, 6);
+            topWrap.Children.Add(topLbl);
             foreach (var amt in new[] { new[] { "+฿100", "ai_topup_100" }, new[] { "+฿300", "ai_topup_300" }, new[] { "+฿500", "ai_topup_500" }, new[] { "+฿1,000", "ai_topup_1000" } })
             {
                 var a = amt;
-                topRow.Children.Add(SmallBtn(a[0], null, () => StartCheckout(a[1], null, a[0])));
+                var b = SmallBtn(a[0], null, () => StartCheckout(a[1], null, a[0]));
+                b.Margin = new Thickness(0, 0, 6, 6);
+                topWrap.Children.Add(b);
             }
-            topRow.Children.Add(V.Sp());
-            topRow.Children.Add(Field("Custom ฿ (≥20)", _customTopup, false, v => _customTopup = v, 108));
-            topRow.Children.Add(SmallBtn("Top Up", null, () =>
+            var customBox = V.H(6, Field("Custom ฿ (≥20)", _customTopup, false, v => _customTopup = v, 116), SmallBtn("Top Up", null, () =>
             {
                 double amt;
                 if (!double.TryParse((_customTopup ?? "").Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out amt) || amt < 20) { _checkout = "กรุณาระบุยอดเติมเครดิต Cloud AI ขั้นต่ำ ฿20"; _checkoutOk = false; Rerender(); return; }
                 StartCheckout("ai_topup_custom", amt, "฿" + (int)amt);
             }));
-            kids.Add(V.Self(V.Box(topRow, V.P(12, 9), t.P(0.03), 8, t.P(0.06), 1), Cross.Stretch));
+            customBox.Margin = new Thickness(0, 0, 0, 6);
+            topWrap.Children.Add(customBox);
+            kids.Add(V.Self(V.Box(topWrap, V.P(12, 9), t.P(0.03), 8, t.P(0.06), 1), Cross.Stretch));
             string watchMsg = DotminiAuth.PaymentWatchMessage;
             if (!string.IsNullOrEmpty(watchMsg)) kids.Add(StatusText(watchMsg, watchMsg.Contains("สำเร็จ")));
             else if (_checkout.Length > 0) kids.Add(StatusText(_checkout, _checkoutOk));

@@ -964,7 +964,11 @@ public final class PreviewHotReloadEngine: ObservableObject {
                 scrollY = arr[1].doubleValue
             }
             if webView.url?.isFileURL == true, let fileURL = webView.url {
-                webView.loadFileURL(fileURL, allowingReadAccessTo: URL(fileURLWithPath: "/"))
+                let wsRoot = AgentService.shared.currentWorkspace ?? AppState.shared?.workspaceFolder?.path ?? ""
+                let readAccessDir: URL = (!wsRoot.isEmpty && WorkspacePathPolicy.contains(fileURL.path, in: wsRoot))
+                    ? URL(fileURLWithPath: wsRoot, isDirectory: true)
+                    : fileURL.deletingLastPathComponent()
+                webView.loadFileURL(fileURL, allowingReadAccessTo: readAccessDir)
             } else {
                 webView.reloadFromOrigin()
             }

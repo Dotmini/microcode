@@ -1413,6 +1413,8 @@ namespace MicroCode.Views
             }
         }
 
+        public static int CurrentDaemonPort { get { return Shared != null ? Shared.DaemonPort : DefaultDaemonPort; } }
+
         public async Task<bool> PollDaemonOnce() { return await Poll(DaemonPort); }
 
         async Task<bool> Poll(int port)

@@ -184,6 +184,7 @@ final class PhoneCompanionService: ObservableObject {
     private var relayWebSocketTask: URLSessionWebSocketTask?
     private var relayWebSocketSession: URLSession?
     private var relayConnectTask: Task<Void, Never>?
+    private var relayReconnectAttempt: Int = 0
     private var relayPingTimer: Timer?
     private var lastSyncedCloudOpSeq: Int64 = 0
     private var lastShadowFingerprint: String = ""
@@ -221,6 +222,9 @@ final class PhoneCompanionService: ObservableObject {
     private var workspaceLanguageCache: [String: (primary: String, label: String, langs: [String])] = [:]
     private var approvedDeviceIDs: Set<String> = []
     private var promptedPendingDeviceIDs: Set<String> = []
+    /// Scoped pending-approval poll tokens (`pendingToken -> deviceId`) so `.pending` devices can poll
+    /// `/api/pair/status` and redeem `mc_token` ONLY after Mac-side approval — never leaking `pairingToken` pre-approval.
+    private var pendingApprovalTokens: [String: String] = [:]
     lazy var cachedMacName: String = {
         let raw = ProcessInfo.processInfo.hostName
             .replacingOccurrences(of: ".local", with: "")
@@ -774,8 +778,8 @@ final class PhoneCompanionService: ObservableObject {
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    func startOnlineTunnel() {
-        stopOnlineTunnel()
+    func startOnlineTunnel(resetBackoff: Bool = true) {
+        stopOnlineTunnel(resetBackoff: resetBackoff)
         tunnelState = .starting("Connecting to cloudai.dotmini.net…")
         startCloudAITunnel(port: Int(listeningPort))
     }
@@ -833,6 +837,7 @@ final class PhoneCompanionService: ObservableObject {
                     }
 
                     self.activeRelayShapeID = json["shape_id"] as? Int
+                    self.relayReconnectAttempt = 0
                     let publicBaseURL = "https://\(host)\(polyPrefix)"
 
                     self.tunnelState = .connected(
@@ -857,10 +862,12 @@ final class PhoneCompanionService: ObservableObject {
             }
 
             guard !Task.isCancelled, self.isEnabled, self.connectionMode == .online else { return }
-            self.tunnelState = .failed("Unable to reach cloudai.dotmini.net. Retrying automatically…")
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            let delaySeconds = min(60, 5 * (1 << min(self.relayReconnectAttempt, 4)))
+            self.relayReconnectAttempt = min(self.relayReconnectAttempt + 1, 10)
+            self.tunnelState = .failed("Unable to reach cloudai.dotmini.net. Retrying in \(delaySeconds)s…")
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
             guard !Task.isCancelled, self.isEnabled, self.connectionMode == .online else { return }
-            self.startOnlineTunnel()
+            self.startOnlineTunnel(resetBackoff: false)
         }
     }
 
@@ -922,9 +929,11 @@ final class PhoneCompanionService: ObservableObject {
         self.relayPingTimer?.invalidate()
         self.relayPingTimer = nil
         self.relayWebSocketTask = nil
-        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        let reconnectDelay = min(60, 5 * (1 << min(self.relayReconnectAttempt, 4)))
+        self.relayReconnectAttempt = min(self.relayReconnectAttempt + 1, 10)
+        try? await Task.sleep(nanoseconds: UInt64(reconnectDelay) * 1_000_000_000)
         guard !Task.isCancelled, self.isEnabled, self.connectionMode == .online else { return }
-        self.startOnlineTunnel()
+        self.startOnlineTunnel(resetBackoff: false)
     }
 
     // MARK: - Cloud Standby Shadow Sync & Wake Reconciliation
@@ -958,7 +967,8 @@ final class PhoneCompanionService: ObservableObject {
         }
 
         var stateObj = (try? JSONSerialization.jsonObject(with: stateData) as? [String: Any]) ?? [:]
-        stateObj["workspacePath"] = currentCompanionWorkspacePath()
+        let wsPath = currentCompanionWorkspacePath()
+        stateObj["workspacePath"] = wsPath
 
         let activeState = appState ?? AppState.shared
         let activeModelId = activeState?.aiModel ?? UserDefaults.standard.string(forKey: "aiModel") ?? ""
@@ -980,18 +990,24 @@ final class PhoneCompanionService: ObservableObject {
         if needsHeavyAssets {
             lastFullShadowPushAt = now
             payload["models"] = buildAvailableModelsPayload()
-            let files = searchWorkspaceFiles(query: "", limit: 120)
-            payload["files_manifest"] = files
-            var fileCache: [String: String] = [:]
-            for f in files.prefix(8) {
-                if let p = f["path"] as? String {
-                    let readRes = readWorkspaceFileSafe(relativePath: p)
-                    if (readRes["ok"] as? Bool) == true, let content = readRes["content"] as? String, content.utf8.count <= 24_000 {
-                        fileCache[p] = content
+            // Move workspace file enumeration & file reads off @MainActor so the UI never freezes.
+            let heavySnapshot = await Task.detached(priority: .utility) { () -> ([[String: Any]], [String: String]) in
+                let files = PhoneCompanionService.searchWorkspaceFilesOffMain(wsPath: wsPath, query: "", limit: 120)
+                var fileCache: [String: String] = [:]
+                for f in files.prefix(8) {
+                    if let p = f["path"] as? String {
+                        let readRes = PhoneCompanionService.readWorkspaceFileSafeOffMain(wsPath: wsPath, relativePath: p)
+                        if (readRes["ok"] as? Bool) == true,
+                           let content = readRes["content"] as? String,
+                           content.utf8.count <= 24_000 {
+                            fileCache[p] = content
+                        }
                     }
                 }
-            }
-            payload["file_cache"] = fileCache
+                return (files, fileCache)
+            }.value
+            payload["files_manifest"] = heavySnapshot.0
+            payload["file_cache"] = heavySnapshot.1
             payload["git_status"] = await handleGitStatus()
             payload["pwa_html_template"] = buildMobileCompanionHTML(token: "__MC_TOKEN_PLACEHOLDER__", localLLMGatewayInfo: nil)
         }
@@ -1211,9 +1227,12 @@ final class PhoneCompanionService: ObservableObject {
         }
     }
 
-    func stopOnlineTunnel() {
+    func stopOnlineTunnel(resetBackoff: Bool = true) {
         relayConnectTask?.cancel()
         relayConnectTask = nil
+        if resetBackoff {
+            relayReconnectAttempt = 0
+        }
         relayPingTimer?.invalidate()
         relayPingTimer = nil
         if let ws = relayWebSocketTask {
@@ -1365,16 +1384,17 @@ final class PhoneCompanionService: ObservableObject {
             guard let cookieHeader = headers["cookie"] else { return nil }
             for pair in cookieHeader.components(separatedBy: ";") {
                 let kv = pair.trimmingCharacters(in: .whitespaces).components(separatedBy: "=")
-                if kv.count == 2 && (kv[0] == "mc_token" || kv[0] == "mc_llm_token") {
+                if kv.count == 2 && kv[0] == "mc_token" {
                     return kv[1]
                 }
             }
             return nil
         }()
         
+        // SECURITY [SEC-01]: Never accept LocalLLMGatewayService.shared.apiToken as a Companion session token.
         let suppliedToken = queryToken ?? headerToken ?? bearerToken ?? cookieToken ?? ""
         let matchedOneTimePair = (queryPairCode != nil) && Self.constantTimeEquals(queryPairCode ?? "", oneTimePairingCode)
-        let matchedSessionToken = Self.constantTimeEquals(suppliedToken, pairingToken) || Self.constantTimeEquals(suppliedToken, LocalLLMGatewayService.shared.apiToken)
+        let matchedSessionToken = Self.constantTimeEquals(suppliedToken, pairingToken)
         // SECURITY: only the Mac itself is trusted without the pairing token/code. Every other peer, including devices on the same
         // Wi-Fi / office LAN, must present either the one-time QR pairing code (`?pair=`) or the `mc_token` session token.
         // Loopback alone is not "the Mac": relay frames and tunnels arrive on 127.0.0.1, and so do requests from any web page
@@ -1393,6 +1413,39 @@ final class PhoneCompanionService: ObservableObject {
                 )
             }
             return makeHTTPResponse(status: "404 Not Found", contentType: "text/plain", body: Data())
+        }
+
+        // Pending-approval status polling via scoped one-time pending token (never exposes `pairingToken` while `.pending`)
+        if method == "GET" && path == "/api/pair/status",
+           let pendingTok = (headers["x-pending-token"] ?? queryItems.first(where: { $0.name == "pending" })?.value),
+           !pendingTok.isEmpty,
+           let matchedKey = pendingApprovalTokens.keys.first(where: { Self.constantTimeEquals($0, pendingTok) }),
+           let pendingDeviceId = pendingApprovalTokens[matchedKey],
+           let dev = connectedDevices.first(where: { $0.id == pendingDeviceId }) {
+            if dev.approvalState == .rejected {
+                pendingApprovalTokens.removeValue(forKey: matchedKey)
+                return makeHTTPResponse(status: "403 Forbidden", contentType: "text/plain; charset=utf-8", body: Data("Connection denied on Mac.".utf8))
+            }
+            if dev.approvalState == .approved {
+                pendingApprovalTokens.removeValue(forKey: matchedKey)
+                let viaHTTPS = (headers["x-forwarded-proto"]?.lowercased() == "https")
+                let extraHeaders = ["Set-Cookie": "mc_token=\(pairingToken); Path=/; SameSite=Lax; HttpOnly" + (viaHTTPS ? "; Secure" : "")]
+                let body = (try? JSONSerialization.data(withJSONObject: [
+                    "ok": true,
+                    "approved": true,
+                    "status": dev.approvalState.rawValue,
+                    "deviceId": dev.id,
+                    "deviceName": dev.name
+                ])) ?? Data("{\"ok\":true,\"approved\":true}".utf8)
+                return makeHTTPResponse(status: "200 OK", contentType: "application/json; charset=utf-8", extraHeaders: extraHeaders, body: body)
+            }
+            return makeJSONResponse([
+                "ok": true,
+                "approved": false,
+                "status": dev.approvalState.rawValue,
+                "deviceId": dev.id,
+                "deviceName": dev.name
+            ])
         }
 
         // 6-Digit Pairing PIN verification endpoint (rate-limited per IP, rotates PIN on success)
@@ -1449,7 +1502,36 @@ final class PhoneCompanionService: ObservableObject {
             regenerateQRCode()
         }
 
-        // OpenAI-compatible `/v1/*` Local LLM Gateway endpoints work seamlessly on both Mobile Connect and Local LLM Gateway
+        // SECURITY [SEC-07]: Enforce Mac-side new device approval BEFORE `/v1/*` and all authenticated routes.
+        // Never set `mc_token` cookie or embed `pairingToken` in HTML while the device is `.pending`.
+        let device = recordConnectedDevice(headers: headers, remoteIP: remoteIP, isLocalMac: isLocalMac)
+        if !isLocalMac {
+            if device.approvalState == .rejected {
+                return makeHTTPResponse(status: "403 Forbidden", contentType: "text/plain; charset=utf-8", body: Data("Connection denied on Mac.".utf8))
+            }
+            if path == "/api/pair/status" {
+                return makeJSONResponse([
+                    "ok": true,
+                    "approved": device.approvalState == .approved,
+                    "status": device.approvalState.rawValue,
+                    "deviceId": device.id,
+                    "deviceName": device.name
+                ])
+            }
+            if device.approvalState == .pending {
+                promptMacApprovalIfNeeded(for: device)
+                if method == "GET" && path == "/" {
+                    let pendingTok = issuePendingApprovalToken(for: device.id)
+                    let pendingHTML = buildPendingApprovalHTML(device: device, pendingToken: pendingTok)
+                    return makeHTTPResponse(status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(pendingHTML.utf8))
+                }
+                return makeJSONResponse(["ok": false, "error": "Pending approval on Mac"], status: "403 Forbidden")
+            }
+        } else if path == "/api/pair/status" {
+            return makeJSONResponse(["ok": true, "approved": true, "status": "approved", "deviceId": device.id])
+        }
+
+        // OpenAI-compatible `/v1/*` Local LLM Gateway endpoints (only reachable after device approval)
         if (path.hasPrefix("/v1/") || path == "/models" || path == "/api/tags"), let conn = connection {
             await LocalLLMGatewayService.shared.handleDirectOpenAIEndpoint(
                 method: method,
@@ -1471,37 +1553,8 @@ final class PhoneCompanionService: ObservableObject {
             path.hasPrefix("/api/session/") || path.hasPrefix("/api/run") || path.hasPrefix("/api/pair/")
         )
         if method == "POST" && !path.hasPrefix("/preview/") && (isCompanionControlAPI || refererPreviewTarget == nil),
-           !(Self.constantTimeEquals(postCustomToken, pairingToken) || Self.constantTimeEquals(postCustomToken, LocalLLMGatewayService.shared.apiToken)) {
+           !Self.constantTimeEquals(postCustomToken, pairingToken) {
             return makeJSONResponse(["ok": false, "error": "Missing X-Companion-Token header"], status: "403 Forbidden")
-        }
-
-        // Record connected mobile device & enforce Mac-side new device approval
-        let device = recordConnectedDevice(headers: headers, remoteIP: remoteIP, isLocalMac: isLocalMac)
-        if !isLocalMac {
-            if device.approvalState == .rejected {
-                return makeHTTPResponse(status: "403 Forbidden", contentType: "text/plain; charset=utf-8", body: Data("Connection denied on Mac.".utf8))
-            }
-            if path == "/api/pair/status" {
-                return makeJSONResponse([
-                    "ok": true,
-                    "approved": device.approvalState == .approved,
-                    "status": device.approvalState.rawValue,
-                    "deviceId": device.id,
-                    "deviceName": device.name
-                ])
-            }
-            if device.approvalState == .pending {
-                promptMacApprovalIfNeeded(for: device)
-                if method == "GET" && path == "/" {
-                    let viaHTTPS = (headers["x-forwarded-proto"]?.lowercased() == "https")
-                    let extraHeaders = ["Set-Cookie": "mc_token=\(pairingToken); Path=/; SameSite=Lax; HttpOnly" + (viaHTTPS ? "; Secure" : "")]
-                    let pendingHTML = buildPendingApprovalHTML(device: device, token: pairingToken)
-                    return makeHTTPResponse(status: "200 OK", contentType: "text/html; charset=utf-8", extraHeaders: extraHeaders, body: Data(pendingHTML.utf8))
-                }
-                return makeJSONResponse(["ok": false, "error": "Pending approval on Mac"], status: "403 Forbidden")
-            }
-        } else if path == "/api/pair/status" {
-            return makeJSONResponse(["ok": true, "approved": true, "status": "approved", "deviceId": device.id])
         }
 
         return await handleAuthenticatedRoute(
@@ -1514,8 +1567,21 @@ final class PhoneCompanionService: ObservableObject {
             connection: connection,
             sessionToken: pairingToken,
             cookieName: "mc_token",
-            localLLMGatewayInfo: nil
+            localLLMGatewayInfo: nil,
+            remoteIP: remoteIP
         )
+    }
+
+    private func issuePendingApprovalToken(for deviceId: String) -> String {
+        if let existing = pendingApprovalTokens.first(where: { $0.value == deviceId })?.key {
+            return existing
+        }
+        if pendingApprovalTokens.count > 64 {
+            pendingApprovalTokens.removeAll()
+        }
+        let token = Self.generateSecureToken()
+        pendingApprovalTokens[token] = deviceId
+        return token
     }
 
     nonisolated static func extractPreviewTargetFromReferer(_ referer: String?) -> String? {
@@ -1538,7 +1604,8 @@ final class PhoneCompanionService: ObservableObject {
         connection: NWConnection?,
         sessionToken: String,
         cookieName: String = "mc_token",
-        localLLMGatewayInfo: (nodeName: String, apiToken: String)? = nil
+        localLLMGatewayInfo: (nodeName: String, apiToken: String)? = nil,
+        remoteIP: String = "127.0.0.1"
     ) async -> Data? {
         // Reverse-proxy authenticated local dev servers (/preview/<port>/*) over LAN, Tailscale, or 4G/5G Tunnel
         if path.hasPrefix("/preview/") {
@@ -1546,7 +1613,8 @@ final class PhoneCompanionService: ObservableObject {
                 method: method,
                 rawTarget: rawTarget ?? path,
                 headers: headers,
-                bodyData: bodyData
+                bodyData: bodyData,
+                remoteIP: remoteIP
             )
         }
 
@@ -1930,13 +1998,26 @@ final class PhoneCompanionService: ObservableObject {
         }
     }
 
+    /// Extracts the real client IP, honoring `CF-Connecting-IP` / `X-Forwarded-For` ONLY when the request
+    /// arrives over loopback from our own Dotmini relay (`x-dotmini-relay: 1`). Never trust spoofed headers from LAN peers.
+    nonisolated static func effectiveClientIP(remoteIP: String, headers: [String: String]) -> (ip: String, isTrustedRelay: Bool) {
+        let isTrustedRelay = LocalServerTrust.isLoopbackAddress(remoteIP) && headers["x-dotmini-relay"] == "1"
+        if isTrustedRelay,
+           let forwarded = headers["cf-connecting-ip"] ?? headers["x-forwarded-for"],
+           let first = forwarded.components(separatedBy: ",").first?.trimmingCharacters(in: .whitespaces),
+           !first.isEmpty {
+            return (first, true)
+        }
+        return (remoteIP, isTrustedRelay)
+    }
+
     @discardableResult
     func recordConnectedDevice(headers: [String: String], remoteIP: String, isLocalMac: Bool = false) -> ConnectedPhoneDevice {
         let ua = headers["user-agent"] ?? ""
-        let forwardedFor = headers["cf-connecting-ip"] ?? headers["x-forwarded-for"]
-        let effectiveIP = forwardedFor?.components(separatedBy: ",").first?.trimmingCharacters(in: .whitespaces) ?? remoteIP
+        let resolvedClient = Self.effectiveClientIP(remoteIP: remoteIP, headers: headers)
+        let effectiveIP = resolvedClient.ip
         let via: String = {
-            if forwardedFor != nil || effectiveIP == "127.0.0.1" { return "Online Tunnel" }
+            if resolvedClient.isTrustedRelay || effectiveIP == "127.0.0.1" { return "Online Tunnel" }
             let octets = effectiveIP.split(separator: ".").compactMap { Int($0) }
             if octets.count == 4 && octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127 {
                 return "Tailscale VPN"
@@ -1988,7 +2069,7 @@ final class PhoneCompanionService: ObservableObject {
         notifyMacNewPendingDeviceNonBlocking(device)
     }
 
-    private func buildPendingApprovalHTML(device: ConnectedPhoneDevice, token: String) -> String {
+    private func buildPendingApprovalHTML(device: ConnectedPhoneDevice, pendingToken: String) -> String {
         return """
         <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
         <title>MicroCode Companion — Approve Session</title>
@@ -2021,7 +2102,7 @@ final class PhoneCompanionService: ObservableObject {
         document.getElementById("pinBox").addEventListener("keydown", e => { if (e.key === "Enter") unlockPIN(); });
         setInterval(async () => {
           try {
-            const r = await fetch("/api/pair/status", { headers: { "X-Companion-Token": "\(token)" } });
+            const r = await fetch("/api/pair/status", { headers: { "X-Pending-Token": "\(pendingToken)" } });
             if (r.status === 403) { document.getElementById("statusDesc").textContent = "Connection was denied on your Mac."; return; }
             const j = await r.json();
             if (j && j.approved) { window.location.reload(); }
@@ -5793,6 +5874,21 @@ final class PhoneCompanionService: ObservableObject {
 
           connectSSEStream();
           pollLoop();
+
+          // Seamless MicroCode Android App Handoff (only shown on external Android browsers, never inside MicroCode-Android WebView)
+          (function setupAndroidAppHandoff() {
+            const ua = navigator.userAgent || "";
+            if (!/Android/i.test(ua) || /MicroCode-Android/i.test(ua)) return;
+            const base = location.origin + location.pathname.replace(/\/$/, "");
+            const q = "url=" + encodeURIComponent(base) + (TOKEN ? "&token=" + encodeURIComponent(TOKEN) : "");
+            const fallback = encodeURIComponent(location.href);
+            const intentHref = "intent://mobile-connect?" + q + "#Intent;scheme=microcode;package=com.dotmini.microcode;S.browser_fallback_url=" + fallback + ";end";
+            const bar = document.createElement("div");
+            bar.style.cssText = "position:fixed;bottom:78px;right:12px;z-index:9999;display:flex;align-items:center;gap:6px;background:#141418;border:1px solid rgba(59,130,246,0.55);border-radius:999px;padding:6px 10px 6px 12px;box-shadow:0 8px 24px rgba(0,0,0,0.45);font-family:-apple-system,sans-serif;";
+            bar.innerHTML = '<a href="' + intentHref + '" style="color:#fff;text-decoration:none;font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px;">Open in MicroCode App ↗</a><button type="button" style="background:none;border:none;color:#9898a0;font-size:14px;cursor:pointer;padding:0 2px;" aria-label="Dismiss">×</button>';
+            bar.querySelector("button").onclick = () => bar.remove();
+            document.body.appendChild(bar);
+          })();
         </script>
         </body>
         </html>

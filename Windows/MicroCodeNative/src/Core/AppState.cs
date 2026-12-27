@@ -827,21 +827,43 @@ namespace MicroCode.Core
     /// <summary>Local runtimes on Windows for runCode()/buildProject().</summary>
     public static class Runner
     {
-        static string Q(string p) { return "\"" + p + "\""; }
+        static string Q(string p)
+        {
+            string s = (p ?? "").Replace("\r", "").Replace("\n", "");
+            var sb = new System.Text.StringBuilder("\"");
+            int bs = 0;
+            foreach (char c in s)
+            {
+                if (c == '\\') { bs++; continue; }
+                if (c == '"') { sb.Append('\\', bs * 2 + 1).Append('"'); bs = 0; continue; }
+                sb.Append('\\', bs).Append(c); bs = 0;
+            }
+            sb.Append('\\', bs * 2).Append('"');
+            return sb.ToString();
+        }
+
+        static string CmdQ(string p)
+        {
+            // cmd.exe /d /s /c strips outer quotes and expands %VAR% unless escaped as %% inside quoted paths
+            string s = (p ?? "").Replace("\r", "").Replace("\n", "").Replace("\"", "").Replace("%", "%%");
+            return "\"" + s + "\"";
+        }
 
         public static bool CommandFor(string lang, string file, out string exe, out string args)
         {
             exe = null; args = null;
-            string outExe = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "microcode_" + System.IO.Path.GetFileNameWithoutExtension(file) + ".exe");
+            string stem = System.Text.RegularExpressions.Regex.Replace(System.IO.Path.GetFileNameWithoutExtension(file) ?? "out", @"[^A-Za-z0-9._-]", "_");
+            if (stem.Length == 0) stem = "out";
+            string outExe = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "microcode_" + stem + ".exe");
             switch (lang)
             {
                 case "python": exe = "python"; args = "-u " + Q(file); return true;
                 case "javascript": exe = "node"; args = Q(file); return true;
-                case "typescript": exe = "cmd.exe"; args = "/c npx --yes tsx " + Q(file); return true;
+                case "typescript": exe = "cmd.exe"; args = "/d /s /c \"npx --yes tsx " + CmdQ(file) + "\""; return true;
                 case "go": exe = "go"; args = "run " + Q(file); return true;
-                case "rust": exe = "cmd.exe"; args = "/c rustc " + Q(file) + " -o " + Q(outExe) + " && " + Q(outExe); return true;
-                case "c": exe = "cmd.exe"; args = "/c gcc " + Q(file) + " -o " + Q(outExe) + " && " + Q(outExe); return true;
-                case "cpp": exe = "cmd.exe"; args = "/c g++ -std=c++17 " + Q(file) + " -o " + Q(outExe) + " && " + Q(outExe); return true;
+                case "rust": exe = "cmd.exe"; args = "/d /s /c \"rustc " + CmdQ(file) + " -o " + CmdQ(outExe) + " && " + CmdQ(outExe) + "\""; return true;
+                case "c": exe = "cmd.exe"; args = "/d /s /c \"gcc " + CmdQ(file) + " -o " + CmdQ(outExe) + " && " + CmdQ(outExe) + "\""; return true;
+                case "cpp": exe = "cmd.exe"; args = "/d /s /c \"g++ -std=c++17 " + CmdQ(file) + " -o " + CmdQ(outExe) + " && " + CmdQ(outExe) + "\""; return true;
                 case "java": exe = "java"; args = Q(file); return true;
                 case "ruby": exe = "ruby"; args = Q(file); return true;
                 case "php": exe = "php"; args = Q(file); return true;
@@ -851,10 +873,10 @@ namespace MicroCode.Core
                 case "julia": exe = "julia"; args = Q(file); return true;
                 case "dart": exe = "dart"; args = "run " + Q(file); return true;
                 case "swift": exe = "swift"; args = Q(file); return true;
-                case "kotlin": exe = "cmd.exe"; args = "/c kotlinc -script " + Q(file); return true;
+                case "kotlin": exe = "cmd.exe"; args = "/d /s /c \"kotlinc -script " + CmdQ(file) + "\""; return true;
                 case "shell": exe = "bash"; args = Q(file); return true;
                 case "powershell": exe = "powershell.exe"; args = "-NoProfile -ExecutionPolicy Bypass -File " + Q(file); return true;
-                case "batch": exe = "cmd.exe"; args = "/c " + Q(file); return true;
+                case "batch": exe = "cmd.exe"; args = "/d /s /c \"" + CmdQ(file) + "\""; return true;
                 case "csharp": exe = "dotnet"; args = "run"; return true;
                 case "html": exe = "explorer.exe"; args = Q(file); return true;
             }
@@ -865,15 +887,15 @@ namespace MicroCode.Core
         {
             exe = "cmd.exe"; args = null;
             Func<string, bool> has = n => File.Exists(System.IO.Path.Combine(ws, n));
-            if (has("package.json")) { args = "/c npm run build"; return true; }
-            if (has("Cargo.toml")) { args = "/c cargo build"; return true; }
-            if (has("go.mod")) { args = "/c go build ./..."; return true; }
-            if (Directory.GetFiles(ws, "*.sln").Length > 0 || Directory.GetFiles(ws, "*.csproj").Length > 0) { args = "/c dotnet build"; return true; }
-            if (has("CMakeLists.txt")) { args = "/c cmake -S . -B build && cmake --build build"; return true; }
-            if (has("Makefile")) { args = "/c make"; return true; }
-            if (has("Package.swift")) { args = "/c swift build"; return true; }
-            if (has("pom.xml")) { args = "/c mvn -q package"; return true; }
-            if (has("build.gradle") || has("build.gradle.kts")) { args = "/c gradle build"; return true; }
+            if (has("package.json")) { args = "/d /s /c \"npm run build\""; return true; }
+            if (has("Cargo.toml")) { args = "/d /s /c \"cargo build\""; return true; }
+            if (has("go.mod")) { args = "/d /s /c \"go build ./...\""; return true; }
+            if (Directory.GetFiles(ws, "*.sln").Length > 0 || Directory.GetFiles(ws, "*.csproj").Length > 0) { args = "/d /s /c \"dotnet build\""; return true; }
+            if (has("CMakeLists.txt")) { args = "/d /s /c \"cmake -S . -B build && cmake --build build\""; return true; }
+            if (has("Makefile")) { args = "/d /s /c \"make\""; return true; }
+            if (has("Package.swift")) { args = "/d /s /c \"swift build\""; return true; }
+            if (has("pom.xml")) { args = "/d /s /c \"mvn -q package\""; return true; }
+            if (has("build.gradle") || has("build.gradle.kts")) { args = "/d /s /c \"gradle build\""; return true; }
             return false;
         }
     }

@@ -5263,13 +5263,7 @@ struct AIAgentView: View {
                     }
                     return
                 case .model:
-                    // Model switching placeholder — show current info
-                    let modelMsg = AgentMessageModel(
-                        id: UUID().uuidString, role: .assistant,
-                        content: "Model selection is available in the settings panel. Use the model picker above the chat input.",
-                        toolResults: [], pendingChanges: [], timestamp: Date()
-                    )
-                    agent.messages.append(modelMsg)
+                    showModelPicker = true
                     return
                 case .learn:
                     let ruleText = parsed.argument.trimmingCharacters(in: .whitespacesAndNewlines)

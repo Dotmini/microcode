@@ -454,3 +454,142 @@ final class WorkspaceScopeGuard: ObservableObject {
     }
 }
 
+// MARK: - Deadlock-Safe Subprocess Runner
+
+/// Runs a subprocess while concurrently draining both `stdout` and `stderr` BEFORE waiting for exit,
+/// preventing 64 KB pipe buffer deadlocks and ensuring subprocess I/O stays off `@MainActor`.
+enum SafeProcessRunner {
+    struct Output: Sendable {
+        let terminationStatus: Int32
+        let stdout: Data
+        let stderr: Data
+        let timedOut: Bool
+    }
+
+    private final class LockedDataBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func set(_ newData: Data) {
+            lock.lock()
+            data = newData
+            lock.unlock()
+        }
+
+        func get() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return data
+        }
+    }
+
+    static func runSync(
+        executablePath: String,
+        arguments: [String],
+        currentDirectoryURL: URL? = nil,
+        environment: [String: String]? = nil,
+        stdinData: Data? = nil,
+        timeout: TimeInterval? = nil
+    ) throws -> Output {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        if let dir = currentDirectoryURL {
+            process.currentDirectoryURL = dir
+        }
+        if let env = environment {
+            process.environment = env
+        }
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        var inPipe: Pipe? = nil
+        if stdinData != nil {
+            let pipe = Pipe()
+            process.standardInput = pipe
+            inPipe = pipe
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
+
+        let exitSema = timeout != nil ? DispatchSemaphore(value: 0) : nil
+        if let sema = exitSema {
+            process.terminationHandler = { _ in
+                sema.signal()
+            }
+        }
+
+        try process.run()
+
+        if let data = stdinData, let writer = inPipe?.fileHandleForWriting {
+            try? writer.write(contentsOf: data)
+            try? writer.close()
+        }
+
+        let group = DispatchGroup()
+        let outBox = LockedDataBox()
+        let errBox = LockedDataBox()
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.set(outPipe.fileHandleForReading.readDataToEndOfFile())
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.set(errPipe.fileHandleForReading.readDataToEndOfFile())
+            group.leave()
+        }
+
+        var timedOut = false
+        if let timeout = timeout, let sema = exitSema {
+            if sema.wait(timeout: .now() + timeout) == .timedOut {
+                timedOut = true
+                if process.isRunning {
+                    process.terminate()
+                }
+                if sema.wait(timeout: .now() + 1.0) == .timedOut, process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                    _ = sema.wait(timeout: .now() + 1.0)
+                }
+            }
+            _ = group.wait(timeout: .now() + 2.0)
+        } else {
+            group.wait()
+            process.waitUntilExit()
+        }
+
+        return Output(
+            terminationStatus: timedOut ? 124 : process.terminationStatus,
+            stdout: outBox.get(),
+            stderr: errBox.get(),
+            timedOut: timedOut
+        )
+    }
+
+    static func runAsync(
+        executablePath: String,
+        arguments: [String],
+        currentDirectoryURL: URL? = nil,
+        environment: [String: String]? = nil,
+        stdinData: Data? = nil,
+        timeout: TimeInterval? = nil
+    ) async throws -> Output {
+        try await Task.detached(priority: .userInitiated) {
+            try runSync(
+                executablePath: executablePath,
+                arguments: arguments,
+                currentDirectoryURL: currentDirectoryURL,
+                environment: environment,
+                stdinData: stdinData,
+                timeout: timeout
+            )
+        }.value
+    }
+}
+
+

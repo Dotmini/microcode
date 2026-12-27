@@ -159,7 +159,7 @@ struct MicroCodeApp: App {
             ContentView()
                 .environmentObject(appState)
                 .ignoresSafeArea(.all, edges: .top)
-                .frame(minWidth: 1200, minHeight: 800)
+                .frame(minWidth: 840, idealWidth: 1320, minHeight: 600, idealHeight: 840)
                 .preferredColorScheme(appState.appTheme.colorScheme)
                 .onAppear {
                     // Critical: Perform window setup on main thread

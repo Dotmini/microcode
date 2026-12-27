@@ -476,11 +476,16 @@ namespace MicroCode.Views
             "dir", "where ", "findstr ", "more ", "tree", "tasklist", "get-childitem", "get-content", "select-string"
         };
 
-        /// <summary>isReadOnlyShellCommand: every ;/&amp;/| segment starts with a read-only command and nothing redirects.</summary>
+        /// <summary>isReadOnlyShellCommand: every ;/&amp;/| segment starts with a read-only command and nothing redirects or executes subcommands.</summary>
+        static readonly Regex FindExecRe = new Regex(@"(?:^|\s)-(?:exec|execdir|ok|okdir|delete|fls|fprint|fprint0|fprintf)(?:\s|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex AwkUnsafeRe = new Regex(@"\bsystem\s*\(|\bgetline\b|[>|]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         public static bool IsReadOnlyCommand(string command)
         {
             string t = (command ?? "").Trim();
             if (t.Length == 0) return true;
+            // Reject multi-line commands (cmd.exe runs them as a temp batch script) and command substitution
+            if (t.IndexOf('\r') >= 0 || t.IndexOf('\n') >= 0 || t.IndexOf('`') >= 0 || t.Contains("$(")) return false;
             if (t.Contains(" >") || t.Contains(">>") || t.Contains("| tee ") || t.Contains("sed -i")) return false;
             // cmd.exe writes with `echo x>file` (no space): any redirection except 2>&1 / >nul is a write
             if (Regex.Replace(t, @"\d?>\s*&\d|\d?>\s*nul\b", "", RegexOptions.IgnoreCase).Contains(">")) return false;
@@ -492,6 +497,8 @@ namespace MicroCode.Views
                 // bare `set` / `set PREFIX` only lists variables; `set X=…`, `set /a`, `set /p` and `setx` change state
                 if (seg.StartsWith("set ") && !seg.Contains("=") && !seg.StartsWith("set /")) continue;
                 if (!ReadOnlyPrefixes.Any(p => seg == p || seg.StartsWith(p))) return false;
+                if ((seg == "find" || seg.StartsWith("find ")) && FindExecRe.IsMatch(seg)) return false;
+                if ((seg == "awk" || seg.StartsWith("awk ")) && AwkUnsafeRe.IsMatch(seg)) return false;
             }
             return true;
         }

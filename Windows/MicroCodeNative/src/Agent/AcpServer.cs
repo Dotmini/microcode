@@ -691,6 +691,9 @@ namespace MicroCode.Views
 
         void HandleLegacyTask(string reqId, string content)
         {
+            string key = "legacy:" + reqId;
+            var cts = new CancellationTokenSource();
+            lock (_gate) _active[key] = cts;
             Write(AcpJson.D("type", "task_started", "id", reqId, "message", "Processing task"));
             Task.Run(async () =>
             {
@@ -699,10 +702,22 @@ namespace MicroCode.Views
                 {
                     var cb = new AgentCallbacks { OnText = t => { full.Append(t); Write(AcpJson.D("type", "text", "id", reqId, "content", t)); } };
                     var history = new List<ChatMessage> { new ChatMessage { Role = "user", Content = content } };
-                    await AgentRunner.Run(history, "You are MicroCode AI Agent operating in " + _defaultWorkspace + ".", false, true, null, cb, CancellationToken.None);
-                    Write(AcpJson.D("type", "result", "id", reqId, "session_id", Guid.NewGuid().ToString(), "result", full.ToString()));
+                    await AgentRunner.Run(history, "You are MicroCode AI Agent operating in " + _defaultWorkspace + ".", false, true, null, cb, cts.Token);
+                    if (cts.IsCancellationRequested)
+                        Write(AcpJson.D("type", "cancelled", "id", reqId, "message", "Task cancelled"));
+                    else
+                        Write(AcpJson.D("type", "result", "id", reqId, "session_id", Guid.NewGuid().ToString(), "result", full.ToString()));
+                }
+                catch (OperationCanceledException)
+                {
+                    Write(AcpJson.D("type", "cancelled", "id", reqId, "message", "Task cancelled"));
                 }
                 catch (Exception ex) { Write(AcpJson.D("type", "error", "id", reqId, "message", ex.GetBaseException().Message)); }
+                finally
+                {
+                    lock (_gate) _active.Remove(key);
+                    try { cts.Dispose(); } catch { }
+                }
             });
         }
     }

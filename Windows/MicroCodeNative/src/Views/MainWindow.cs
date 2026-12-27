@@ -42,8 +42,8 @@ namespace MicroCode.Views
             Title = DotminiNet.StandaloneAI ? "MicroCode AI" : "MicroCode";
             var wa = SystemParameters.WorkArea;
             Width = Math.Min(1440, wa.Width * 0.92); Height = Math.Min(900, wa.Height * 0.92);
-            // README §1.1: min content 1200×800, never below the hard minimum 720×480 (small screens get the work area)
-            MinWidth = Math.Max(Math.Min(720, wa.Width), Math.Min(1200, wa.Width)); MinHeight = Math.Max(Math.Min(480, wa.Height), Math.Min(800, wa.Height));
+            // Windows 11 HIG: allow 50/50 Snap Assist & 1280x720 @ 150% DPI without clamping window size
+            MinWidth = Math.Min(760, wa.Width); MinHeight = Math.Min(520, wa.Height);
             Width = Math.Max(Width, MinWidth); Height = Math.Max(Height, MinHeight);
             TaskbarItemInfo = new TaskbarItemInfo();
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -95,7 +95,7 @@ namespace MicroCode.Views
                 }
                 Defaults.Flush();
             };
-            Closed += delegate { if (_tray != null) _tray.Dispose(); AgentRunner.RunStateChanged -= OnAgentRunState; };
+            Closed += delegate { DisposeCachedViews(); if (_tray != null) _tray.Dispose(); AgentRunner.RunStateChanged -= OnAgentRunState; };
             AgentRunner.RunStateChanged += OnAgentRunState;
             Keymap.Load();
             Keymap.Watch();
@@ -238,6 +238,28 @@ namespace MicroCode.Views
             }
         }
 
+        static void SafeDispose(object obj)
+        {
+            var d = obj as IDisposable;
+            if (d != null) { try { d.Dispose(); } catch { } }
+        }
+
+        void DisposeCachedViews()
+        {
+            _page.Child = null;
+            if (_surfaceHost != null) _surfaceHost.Child = null;
+            if (_inspectorHost != null) _inspectorHost.Child = null;
+            if (_sidebarInner != null) _sidebarInner.Child = null;
+            SafeDispose(_welcome);
+            SafeDispose(_editorArea);
+            SafeDispose(_agentView);
+            SafeDispose(_xcodeSidebar);
+            SafeDispose(_agentSidebar);
+            foreach (var v in _modeViews.Values) SafeDispose(v);
+            _workspace = null; _welcome = null; _editorArea = null; _agentView = null; _xcodeSidebar = null; _agentSidebar = null;
+            _modeViews.Clear();
+        }
+
         void OnChanged(string what)
         {
             switch (what)
@@ -245,7 +267,7 @@ namespace MicroCode.Views
                 case "theme":
                     Native.StyleWindow(this, Theme.Current.IsDark);
                     ApplyBackdrop();
-                    _workspace = null; _welcome = null; _editorArea = null; _agentView = null; _xcodeSidebar = null; _agentSidebar = null; _modeViews.Clear();
+                    DisposeCachedViews();
                     Render(); break;
                 case "workspace": case "mode": case "files":
                     Render(); break;
@@ -720,7 +742,7 @@ namespace MicroCode.Views
             SizeChanged += delegate { var b = From(ActualWidth); if (b != _bucket) { _bucket = b; Render(); } };
         }
 
-        static Bucket From(double w) { return w >= 1120 ? Bucket.Regular : w >= 760 ? Bucket.Compact : w >= 540 ? Bucket.Tight : Bucket.UltraTight; }
+        static Bucket From(double w) { return w >= 1240 ? Bucket.Regular : w >= 980 ? Bucket.Compact : w >= 780 ? Bucket.Tight : Bucket.UltraTight; }
 
         public void SetRevealedSidebar(double w, bool shown)
         {
@@ -1006,8 +1028,13 @@ namespace MicroCode.Views
                 MenuItemSpec.Item("Index Project (Repo Map)", "database", () =>
                 {
                     if (_app.WorkspaceFolder == null) { MessageBox.Show("Open a folder first to index its symbols.", "MicroCode"); return; }
-                    string map = RepoMapService.BuildRepoMap(_app.WorkspaceFolder, 8000);
-                    MessageBox.Show("Indexed workspace symbols:\n\n" + (map.Length > 1200 ? map.Substring(0, 1200) + "…" : map), "Index Project");
+                    string ws = _app.WorkspaceFolder;
+                    System.Threading.Tasks.Task.Run(() =>
+                    {
+                        string map = RepoMapService.BuildRepoMap(ws, 8000);
+                        Dispatcher.BeginInvoke(new Action(() =>
+                            MessageBox.Show("Indexed workspace symbols:\n\n" + (map.Length > 1200 ? map.Substring(0, 1200) + "…" : map), "Index Project")));
+                    });
                 }),
                 MenuItemSpec.Sep(),
                 MenuItemSpec.Item("Export .ARX Capsule…", "shippingbox.and.arrow.backward", () => MainWindow.ExportArxCapsule(_app)),
@@ -1045,7 +1072,6 @@ namespace MicroCode.Views
                 MenuItemSpec.Item("CI/CD Pipelines", "checklist", () => ModeViews.ShowStudio("CI/CD Pipelines")),
                 MenuItemSpec.Item("Realtime Collaboration", "person.2.fill", () => CollabView.ShowWindow()),
                 MenuItemSpec.Header("Window & Panels"),
-                new MenuItemSpec { Title = "Auto-Hide Window Controls", Icon = "macwindow", Checked = _app.AutoHideTrafficLights, Action = () => { _app.AutoHideTrafficLights = !_app.AutoHideTrafficLights; Defaults.Set("autoHideWindowTrafficLights", _app.AutoHideTrafficLights); _app.Notify("lights"); } },
                 MenuItemSpec.Item(_app.AgenticContextVisible ? "Hide Context Inspector" : "Show Context Inspector (Ctrl+I)", "sidebar.right", _app.ToggleAgenticContext),
                 MenuItemSpec.Item("Connect with Phone (QR)…", "qrcode", () => SettingsWindow.Show(_app, 11))
             };
@@ -1058,6 +1084,7 @@ namespace MicroCode.Views
         readonly Window _win;
         readonly Border[] _btns = new Border[3];
         readonly System.Windows.Shapes.Path[] _glyphs = new System.Windows.Shapes.Path[3];
+        int _pressedIdx = -1;
 
         public TrafficLights(Window win, AppState app)
         {
@@ -1093,13 +1120,25 @@ namespace MicroCode.Views
                 Grid.SetColumn(b, i);
                 b.MouseEnter += delegate { ApplyHover(idx, true); };
                 b.MouseLeave += delegate { ApplyHover(idx, false); };
-                b.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
-                b.MouseLeftButtonUp += delegate
+                b.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
                 {
+                    _pressedIdx = idx;
+                    b.CaptureMouse();
+                    e.Handled = true;
+                };
+                b.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    bool fire = _pressedIdx == idx;
+                    _pressedIdx = -1;
+                    if (b.IsMouseCaptured) b.ReleaseMouseCapture();
+                    var pos = e.GetPosition(b);
+                    bool inside = pos.X >= 0 && pos.Y >= 0 && pos.X <= b.ActualWidth && pos.Y <= b.ActualHeight;
+                    if (!fire || !inside) { ApplyHover(idx, inside); return; }
                     if (idx == 0) _win.WindowState = WindowState.Minimized;
                     else if (idx == 1) _win.WindowState = _win.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
                     else _win.Close();
                 };
+                b.LostMouseCapture += delegate { if (_pressedIdx == idx) { _pressedIdx = -1; ApplyHover(idx, b.IsMouseOver); } };
                 _btns[i] = b;
                 _glyphs[i] = glyph;
                 Children.Add(b);
@@ -1153,6 +1192,7 @@ namespace MicroCode.Views
         {
             _win = win;
             VerticalAlignment = VerticalAlignment.Top;
+            Margin = new Thickness(0, 0, 138, 0);
             Visibility = Visibility.Collapsed;
             Height = 28;
         }

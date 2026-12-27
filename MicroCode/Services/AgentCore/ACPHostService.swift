@@ -2523,7 +2523,11 @@ class ACPAgentSession: ObservableObject, Identifiable {
             let cmd = (params["command"] as? String) ?? "/bin/zsh"
             let cmdArgs = (params["args"] as? [String]) ?? []
             let cwd = (params["cwd"] as? String).map { resolveWorkspacePath($0) }
-                ?? (activeWorkspacePath.isEmpty ? FileManager.default.currentDirectoryPath : activeWorkspacePath)
+                ?? activeWorkspacePath
+            guard !activeWorkspacePath.isEmpty, WorkspacePathPolicy.contains(cwd, in: activeWorkspacePath) else {
+                writeJsonRpc(["jsonrpc": "2.0", "id": reqId, "error": ["code": -32602, "message": "Terminal cwd is outside the active workspace"]])
+                return
+            }
             let termId = "term_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
             let executable: String
             let arguments: [String]
@@ -2532,7 +2536,7 @@ class ACPAgentSession: ObservableObject, Identifiable {
                 arguments = cmdArgs
             } else {
                 executable = "/bin/zsh"
-                arguments = ["-lc", ([cmd] + cmdArgs.map(Self.shellQuoted)).joined(separator: " ")]
+                arguments = ["-lc", ([Self.shellQuoted(cmd)] + cmdArgs.map(Self.shellQuoted)).joined(separator: " ")]
             }
             var env = ProcessInfo.processInfo.environment
             env.removeValue(forKey: "MICROCODE_LOCAL_API_TOKEN")
@@ -2639,10 +2643,8 @@ class ACPAgentSession: ObservableObject, Identifiable {
     }
 
     private func isPathInsideWorkspace(_ targetPath: String) -> Bool {
-        guard !activeWorkspacePath.isEmpty else { return true }
-        let wsURL = URL(fileURLWithPath: activeWorkspacePath).standardizedFileURL.resolvingSymlinksInPath()
-        let targetURL = URL(fileURLWithPath: targetPath).standardizedFileURL.resolvingSymlinksInPath()
-        return targetURL.path == wsURL.path || targetURL.path.hasPrefix(wsURL.path + "/")
+        guard !activeWorkspacePath.isEmpty else { return false }
+        return WorkspacePathPolicy.contains(targetPath, in: activeWorkspacePath)
     }
 
     // MARK: - Event dispatch (immediate state, coalesced delivery)

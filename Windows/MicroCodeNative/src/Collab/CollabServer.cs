@@ -244,6 +244,7 @@ namespace MicroCode.Views
             }
             catch (IOException) { /* client went away */ } catch (ObjectDisposedException) { /* server stopped */ } catch (SocketException) { /* reset */ }
             catch (InvalidOperationException) { /* Stop closed the socket before this thread started (GetStream on a closed client) */ }
+            catch (Exception ex) { Debug.WriteLine("collab conn error: " + ex); }
             finally { if (!keepOpen) { try { tcp.Close(); } catch (SocketException) { /* closing anyway */ } } }
         }
 
@@ -329,7 +330,7 @@ namespace MicroCode.Views
                     long len = b1 & 0x7F;
                     if (len == 126) { var l2 = ReadExact(s, 2); len = (l2[0] << 8) | l2[1]; }
                     else if (len == 127) { var l8 = ReadExact(s, 8); len = 0; foreach (var x in l8) len = (len << 8) | x; }
-                    if (len > MaxBody) break;
+                    if (len < 0 || len > MaxBody) break;
                     var mask = masked ? ReadExact(s, 4) : null;
                     var payload = ReadExact(s, (int)len);
                     if (mask != null) for (int i = 0; i < payload.Length; i++) payload[i] ^= mask[i & 3];
@@ -338,6 +339,7 @@ namespace MicroCode.Views
                     if (opcode == 0xA) continue;
                     if (opcode == 0x1 || opcode == 0x0 || opcode == 0x2)
                     {
+                        if (message.Count + payload.Length > MaxBody) break;
                         message.AddRange(payload);
                         if (!fin) continue;
                         string text = Encoding.UTF8.GetString(message.ToArray());

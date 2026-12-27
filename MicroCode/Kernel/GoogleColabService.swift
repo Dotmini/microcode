@@ -267,9 +267,17 @@ class GoogleColabService: ObservableObject {
         return (endpoint: endpoint, token: token)
     }
     
+    private static let colabTokenSecretAccount = "microcode_colab_token"
+
     private init() {
         self.jupyterEndpoint = UserDefaults.standard.string(forKey: "microcode_colab_endpoint") ?? ""
-        self.colabSessionToken = UserDefaults.standard.string(forKey: "microcode_colab_token") ?? ""
+        if let legacyToken = UserDefaults.standard.string(forKey: "microcode_colab_token"), !legacyToken.isEmpty {
+            _ = KeychainManager.shared.saveIntegrationSecret(legacyToken, account: Self.colabTokenSecretAccount)
+            UserDefaults.standard.removeObject(forKey: "microcode_colab_token")
+            self.colabSessionToken = legacyToken
+        } else {
+            self.colabSessionToken = KeychainManager.shared.readIntegrationSecret(account: Self.colabTokenSecretAccount) ?? ""
+        }
         if UserDefaults.standard.object(forKey: "microcode_colab_anti_idle") == nil {
             self.antiIdleKeepAlive = true
             UserDefaults.standard.set(true, forKey: "microcode_colab_anti_idle")
@@ -309,7 +317,8 @@ class GoogleColabService: ObservableObject {
         self.jupyterEndpoint = rawEndpoint
         self.colabSessionToken = rawToken
         UserDefaults.standard.set(rawEndpoint, forKey: "microcode_colab_endpoint")
-        UserDefaults.standard.set(rawToken, forKey: "microcode_colab_token")
+        _ = KeychainManager.shared.saveIntegrationSecret(rawToken, account: Self.colabTokenSecretAccount)
+        UserDefaults.standard.removeObject(forKey: "microcode_colab_token")
         
         status = .connecting(message: "Connecting to Colab Session…")
         appendLog("[CONN] Connecting to Colab: \(rawEndpoint)")

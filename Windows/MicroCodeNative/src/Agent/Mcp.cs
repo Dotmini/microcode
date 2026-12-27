@@ -292,16 +292,71 @@ namespace MicroCode.Views
             catch (IOException) { } catch (System.Security.SecurityException) { }
         }
 
+        static readonly char[] CmdMetaChars = { '&', '|', '<', '>', '^', '%', '!', '\r', '\n', '"' };
+
+        /// <summary>Attempts to unwrap an npm/yarn/pnpm Windows .cmd shim into a direct node.exe + script invocation so cmd.exe is never spawned.</summary>
+        static bool TryUnwrapNodeCmdShim(string cmdPath, out string nodeExe, out string scriptPath)
+        {
+            nodeExe = null; scriptPath = null;
+            try
+            {
+                string content = File.ReadAllText(cmdPath);
+                var m = Regex.Match(content, @"""%dp0%\\([^""\r\n]+\.(?:js|cjs|mjs))""", RegexOptions.IgnoreCase);
+                if (!m.Success) return false;
+                string dir = Path.GetDirectoryName(cmdPath) ?? "";
+                string candidate = Path.GetFullPath(Path.Combine(dir, m.Groups[1].Value));
+                if (!File.Exists(candidate)) return false;
+                string localNode = Path.Combine(dir, "node.exe");
+                string resolvedNode = File.Exists(localNode) ? localNode : ResolveCommand("node");
+                if (string.IsNullOrEmpty(resolvedNode)) return false;
+                nodeExe = resolvedNode;
+                scriptPath = candidate;
+                return true;
+            }
+            catch { return false; }
+        }
+
         void SpawnProcess()
         {
             AvoidStdinBom();
             string exe = ResolveCommand(Spec.Command);
             if (exe == null) throw new McpException("Command not found: " + Spec.Command);
-            string args = string.Join(" ", Spec.Args.Select(Quote));
             ProcessStartInfo psi;
             string ext = Path.GetExtension(exe).ToLowerInvariant();
-            if (ext == ".cmd" || ext == ".bat") psi = new ProcessStartInfo("cmd.exe", "/d /s /c \"" + Quote(exe) + (args.Length > 0 ? " " + args : "") + "\"");
-            else psi = new ProcessStartInfo(exe, args);
+            if (ext == ".cmd" || ext == ".bat")
+            {
+                string nodeExe, shimScript;
+                if (TryUnwrapNodeCmdShim(exe, out nodeExe, out shimScript))
+                {
+                    var allArgs = new List<string> { shimScript };
+                    allArgs.AddRange(Spec.Args);
+#if NET8_0_OR_GREATER
+                    psi = new ProcessStartInfo(nodeExe);
+                    foreach (var a in allArgs) psi.ArgumentList.Add(a ?? "");
+#else
+                    psi = new ProcessStartInfo(nodeExe, string.Join(" ", allArgs.Select(Quote)));
+#endif
+                }
+                else
+                {
+                    if (exe.IndexOfAny(CmdMetaChars) >= 0) throw new McpException("Refused unsafe batch command path: " + exe);
+                    foreach (var a in Spec.Args)
+                        if (a != null && a.IndexOfAny(CmdMetaChars) >= 0)
+                            throw new McpException("Refused unsafe metacharacter in argument for batch MCP server '" + Name + "'.");
+                    string args = string.Join(" ", Spec.Args.Select(Quote));
+                    psi = new ProcessStartInfo("cmd.exe", "/d /s /c \"" + Quote(exe) + (args.Length > 0 ? " " + args : "") + "\"");
+                }
+            }
+            else
+            {
+#if NET8_0_OR_GREATER
+                psi = new ProcessStartInfo(exe);
+                foreach (var a in Spec.Args) psi.ArgumentList.Add(a ?? "");
+#else
+                string args = string.Join(" ", Spec.Args.Select(Quote));
+                psi = new ProcessStartInfo(exe, args);
+#endif
+            }
             psi.UseShellExecute = false; psi.CreateNoWindow = true;
             psi.RedirectStandardInput = true; psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
             psi.StandardOutputEncoding = new UTF8Encoding(false); psi.StandardErrorEncoding = new UTF8Encoding(false);
@@ -480,18 +535,24 @@ namespace MicroCode.Views
                             throw new McpException("HTTP " + st + " from " + Spec.Url + ": " + (body.Length > 200 ? body.Substring(0, 200) : body));
                         }
                         // JSON reply, or an SSE stream that carries the response (and possibly server requests) as data: lines
+                        using (cts.Token.Register(() => { try { resp.Dispose(); } catch { } }))
                         using (var stream = resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
                         using (var rd = new StreamReader(stream, Encoding.UTF8))
                         {
                             var data = new StringBuilder();
                             string line;
-                            while ((line = rd.ReadLine()) != null)
+                            try
                             {
-                                if (cts.IsCancellationRequested) break;
-                                if (line.StartsWith("data:")) { data.Append(line.Substring(5).Trim()); continue; }
-                                if (line.Length == 0 && data.Length > 0) { HandleLine(data.ToString()); data.Clear(); if (IsAnswered(id)) break; continue; }
-                                if (!line.StartsWith("event:") && !line.StartsWith("id:") && !line.StartsWith(":") && !line.StartsWith("retry:")) data.Append(line);
+                                while ((line = rd.ReadLine()) != null)
+                                {
+                                    if (cts.IsCancellationRequested) break;
+                                    if (line.StartsWith("data:")) { data.Append(line.Substring(5).Trim()); continue; }
+                                    if (line.Length == 0 && data.Length > 0) { HandleLine(data.ToString()); data.Clear(); if (IsAnswered(id)) break; continue; }
+                                    if (!line.StartsWith("event:") && !line.StartsWith("id:") && !line.StartsWith(":") && !line.StartsWith("retry:")) data.Append(line);
+                                }
                             }
+                            catch (IOException) { if (cts.IsCancellationRequested) throw new McpException("HTTP stream from " + Spec.Url + " timed out"); throw; }
+                            catch (ObjectDisposedException) { if (cts.IsCancellationRequested) throw new McpException("HTTP stream from " + Spec.Url + " timed out"); throw; }
                             if (data.Length > 0) HandleLine(data.ToString());
                         }
                     }
@@ -1151,7 +1212,10 @@ namespace MicroCode.Views
                     + "&code_challenge=" + Uri.EscapeDataString(challenge)
                     + "&code_challenge_method=S256&state=" + Uri.EscapeDataString(state);
 
-                DotminiNet.OpenExternalUrl(fullAuthUrl);
+                Uri authUri;
+                if (!DotminiNet.IsSafeExternalUrl(fullAuthUrl, out authUri))
+                    return "Error: OAuth authorization endpoint rejected (only https:// or loopback/LAN http:// allowed): " + authEndpoint;
+                DotminiNet.OpenExternalUrl(authUri.AbsoluteUri);
 
                 // Wait up to 90s for the browser callback. Only GET /callback carrying exactly our state is accepted: anything else
                 // on the port (a favicon request, another page probing it, a forged redirect with someone else's code) is answered

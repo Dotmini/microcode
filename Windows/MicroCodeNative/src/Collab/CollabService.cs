@@ -16,6 +16,7 @@ using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -1652,13 +1653,13 @@ namespace MicroCode.Views
             string raw = r.Header("Cookie");
             if (raw != null) foreach (var pair in raw.Split(';')) { var kv = pair.Trim().Split('='); if (kv.Length >= 2 && kv[0] == "mc_collab_code") cookie = kv[1].Trim().ToUpperInvariant(); }
             string wsName = s != null ? s.WorkspaceName : "Workspace";
+            string esc = wsName.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;").Replace("'", "&#39;");
             if (expected.Length == 0 || q == expected || (q.Length == 0 && cookie == expected))
             {
-                var resp = CollabResponse.Text("200 OK", "text/html; charset=utf-8", CollabPortal.Portal.Replace("{{WS_NAME}}", wsName).Replace("{{CODE}}", expected));
+                var resp = CollabResponse.Text("200 OK", "text/html; charset=utf-8", CollabPortal.Portal.Replace("{{WS_NAME}}", esc).Replace("{{CODE}}", WebUtility.HtmlEncode(expected)));
                 if (expected.Length > 0) resp.Extra["Set-Cookie"] = "mc_collab_code=" + expected + "; Path=/; Max-Age=86400; SameSite=Lax";
                 return resp;
             }
-            string esc = wsName.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
             string err = q.Length > 0 ? "<div class=\"err\">Room Code does not match the active session. Check the 6-character Room Code shown in MicroCode → Team Collaboration on the host computer.</div>" : "";
             return CollabResponse.Text("200 OK", "text/html; charset=utf-8", CollabPortal.Gate.Replace("{{WS_NAME}}", esc).Replace("{{ERROR_HTML}}", err));
         }
@@ -1666,8 +1667,8 @@ namespace MicroCode.Views
         CollabResponse OpenInMicroCodePage(CollabRequest r)
         {
             CollabSession s = Session;
+            // SECURITY: never fall back to s.ShareCode on unauthenticated GET /join; only reflect QueryCode(r)
             string code = QueryCode(r);
-            if (code.Length == 0 && s != null) code = (s.ShareCode ?? "").ToUpperInvariant();
             string wsName = s != null ? s.WorkspaceName : "Workspace";
             string codeJson = Json(new[] { code });
             string nameJson = Json(new[] { wsName });
@@ -2092,13 +2093,19 @@ namespace MicroCode.Views
 
         async Task MountWorkspaceBundle(string baseEndpoint, string code, string wsName, bool mount)
         {
-            string safe = string.Join("-", (wsName ?? "").Split(Path.GetInvalidFileNameChars())).Trim();
-            if (safe.Length == 0) safe = "SharedWorkspace";
-            string root = Path.Combine(_dataDir, "CollabWorkspaces", code, safe);
+            string normCode = (code ?? "").Trim().ToUpperInvariant();
+            if (!Regex.IsMatch(normCode, "^[A-Z0-9]{4,16}$"))
+                throw new InvalidOperationException("Invalid collaboration room code.");
+            string safe = string.Join("-", (wsName ?? "").Split(Path.GetInvalidFileNameChars())).Trim().Trim('.');
+            if (safe.Length == 0 || safe == "." || safe == ".." || safe.IndexOf('\\') >= 0 || safe.IndexOf('/') >= 0) safe = "SharedWorkspace";
+            string baseRoot = Path.GetFullPath(Path.Combine(_dataDir, "CollabWorkspaces")).TrimEnd('\\', '/') + "\\";
+            string root = Path.GetFullPath(Path.Combine(_dataDir, "CollabWorkspaces", normCode, safe));
+            if (!root.StartsWith(baseRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Refused to mount collaboration workspace outside CollabWorkspaces.");
             Directory.CreateDirectory(root);
             string hostActive = "";
             var lazy = new List<string>();
-            lock (_gate) SharedRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+            lock (_gate) SharedRoot = root.TrimEnd(Path.DirectorySeparatorChar);
             try
             {
                 string text;

@@ -1178,9 +1178,11 @@ struct GitHubActionsView: View {
                                     }
                                 }
                                 Spacer()
-                                Link(destination: URL(string: run.html_url)!) {
-                                    Label("Open in GitHub", systemImage: "arrow.up.right.square")
-                                        .font(.caption)
+                                if let runURL = URL(string: run.html_url) {
+                                    Link(destination: runURL) {
+                                        Label("Open in GitHub", systemImage: "arrow.up.right.square")
+                                            .font(.caption)
+                                    }
                                 }
                             }
                             .padding(10)

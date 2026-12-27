@@ -71,6 +71,85 @@ namespace MicroCode.Views
             return "\"" + s.Replace("\"", "\\\"") + "\"";
         }
 
+        public static string PosixSingleQuote(string s)
+        {
+            return "'" + (s ?? "").Replace("'", "'\\''") + "'";
+        }
+
+        public static StudioExecResult RunArgs(string exe, IEnumerable<string> argList, string workDir, int timeoutMs, Action<string> onLine)
+        {
+            var res = new StudioExecResult();
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exe,
+                    WorkingDirectory = (!string.IsNullOrEmpty(workDir) && Directory.Exists(workDir)) ? workDir : Environment.CurrentDirectory,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                if (argList != null)
+                {
+#if NET8_0_OR_GREATER
+                    foreach (var a in argList) psi.ArgumentList.Add(a ?? "");
+#else
+                    psi.Arguments = string.Join(" ", argList.Select(a => McpConnection.Quote(a ?? "")));
+#endif
+                }
+                using (var proc = new Process { StartInfo = psi })
+                {
+                    var outSb = new StringBuilder();
+                    var errSb = new StringBuilder();
+                    var gate = new object();
+                    proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                    {
+                        if (e.Data == null) return;
+                        lock (gate) { outSb.AppendLine(e.Data); }
+                        if (onLine != null) onLine(e.Data);
+                    };
+                    proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                    {
+                        if (e.Data == null) return;
+                        lock (gate) { errSb.AppendLine(e.Data); }
+                        if (onLine != null) onLine(e.Data);
+                    };
+                    proc.Start();
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    int wait = timeoutMs > 0 ? timeoutMs : 30000;
+                    if (!proc.WaitForExit(wait))
+                    {
+                        res.TimedOut = true;
+                        try { proc.Kill(); } catch { }
+                        res.ExitCode = -1;
+                    }
+                    else
+                    {
+                        proc.WaitForExit();
+                        res.ExitCode = proc.ExitCode;
+                    }
+                    lock (gate)
+                    {
+                        res.StdOut = outSb.ToString();
+                        res.StdErr = errSb.ToString();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                res.ExitCode = -1;
+                res.StdErr = ex.Message;
+            }
+            sw.Stop();
+            res.ElapsedMs = sw.ElapsedMilliseconds;
+            return res;
+        }
+
         public static StudioExecResult Run(string exe, string args, string workDir, int timeoutMs, Action<string> onLine)
         {
             var res = new StudioExecResult();
@@ -1392,28 +1471,32 @@ namespace MicroCode.Views
 
             Action runLookup = async delegate
             {
-                string q = _lookupQuery.Text.Trim();
-                _lookupOut.Text = "Querying " + _lookupProvider + " for \"" + q + "\"...";
-                if (_lookupProvider == "PubChem")
+                try
                 {
-                    var r = await ScienceService.LookupPubChemAsync(q);
-                    if (!r.Ok) { _lookupOut.Text = "Error: " + r.Error; return; }
-                    _lookupOut.Text = "CID: " + r.Cid + "\nFormula: " + r.Formula + "\nMolecular Weight: " + r.MolecularWeight +
-                        "\nCanonical SMILES: " + r.CanonicalSmiles + "\nIUPAC: " + r.IupacName + "\nXLogP: " + r.XLogP + " | TPSA: " + r.Tpsa;
+                    string q = _lookupQuery.Text.Trim();
+                    _lookupOut.Text = "Querying " + _lookupProvider + " for \"" + q + "\"...";
+                    if (_lookupProvider == "PubChem")
+                    {
+                        var r = await ScienceService.LookupPubChemAsync(q);
+                        if (!r.Ok) { _lookupOut.Text = "Error: " + r.Error; return; }
+                        _lookupOut.Text = "CID: " + r.Cid + "\nFormula: " + r.Formula + "\nMolecular Weight: " + r.MolecularWeight +
+                            "\nCanonical SMILES: " + r.CanonicalSmiles + "\nIUPAC: " + r.IupacName + "\nXLogP: " + r.XLogP + " | TPSA: " + r.Tpsa;
+                    }
+                    else
+                    {
+                        BioEntryResult r;
+                        if (_lookupProvider == "UniProt") r = await ScienceService.LookupUniProtAsync(q);
+                        else if (_lookupProvider == "RCSB PDB") r = await ScienceService.LookupPdbAsync(q);
+                        else r = await ScienceService.LookupAlphaFoldAsync(q);
+                        if (!r.Ok) { _lookupOut.Text = "Error: " + r.Error; return; }
+                        _lookupOut.Text = r.Source + " [" + r.Id + "]\nTitle: " + r.Title +
+                            (string.IsNullOrEmpty(r.Organism) ? "" : "\nOrganism: " + r.Organism) +
+                            (string.IsNullOrEmpty(r.Details) ? "" : "\nDetails: " + r.Details) +
+                            (string.IsNullOrEmpty(r.ModelUrl) ? "" : "\nModel URL: " + r.ModelUrl) +
+                            (string.IsNullOrEmpty(r.Sequence) ? "" : "\nSequence (" + r.Sequence.Length + " aa):\n" + r.Sequence);
+                    }
                 }
-                else
-                {
-                    BioEntryResult r;
-                    if (_lookupProvider == "UniProt") r = await ScienceService.LookupUniProtAsync(q);
-                    else if (_lookupProvider == "RCSB PDB") r = await ScienceService.LookupPdbAsync(q);
-                    else r = await ScienceService.LookupAlphaFoldAsync(q);
-                    if (!r.Ok) { _lookupOut.Text = "Error: " + r.Error; return; }
-                    _lookupOut.Text = r.Source + " [" + r.Id + "]\nTitle: " + r.Title +
-                        (string.IsNullOrEmpty(r.Organism) ? "" : "\nOrganism: " + r.Organism) +
-                        (string.IsNullOrEmpty(r.Details) ? "" : "\nDetails: " + r.Details) +
-                        (string.IsNullOrEmpty(r.ModelUrl) ? "" : "\nModel URL: " + r.ModelUrl) +
-                        (string.IsNullOrEmpty(r.Sequence) ? "" : "\nSequence (" + r.Sequence.Length + " aa):\n" + r.Sequence);
-                }
+                catch (Exception ex) { _lookupOut.Text = "Lookup error: " + ex.Message; }
             };
 
             var col = V.VLead(10,
@@ -1665,16 +1748,28 @@ namespace MicroCode.Views
             if (p.Port > 0 && p.Port != 22) sb.Append("-p ").Append(p.Port).Append(" ");
             if (!string.IsNullOrWhiteSpace(p.IdentityFile)) sb.Append("-i ").Append(StudioProcess.QuoteArg(p.IdentityFile)).Append(" ");
             if (!string.IsNullOrWhiteSpace(p.ProxyJump)) sb.Append("-J ").Append(StudioProcess.QuoteArg(p.ProxyJump)).Append(" ");
-            sb.Append(BuildSshTarget(p));
+            sb.Append("-- ").Append(StudioProcess.QuoteArg(BuildSshTarget(p)));
             if (!string.IsNullOrWhiteSpace(remoteCommand)) sb.Append(" ").Append(StudioProcess.QuoteArg(remoteCommand));
             return sb.ToString();
+        }
+
+        public static List<string> BuildSshArgList(SSHConfigProfile p, string remoteCommand)
+        {
+            var args = new List<string> { "-o", "BatchMode=yes", "-o", "ConnectTimeout=10" };
+            if (p.Port > 0 && p.Port != 22) { args.Add("-p"); args.Add(p.Port.ToString(CultureInfo.InvariantCulture)); }
+            if (!string.IsNullOrWhiteSpace(p.IdentityFile)) { args.Add("-i"); args.Add(p.IdentityFile); }
+            if (!string.IsNullOrWhiteSpace(p.ProxyJump)) { args.Add("-J"); args.Add(p.ProxyJump); }
+            args.Add("--");
+            args.Add(BuildSshTarget(p));
+            if (!string.IsNullOrWhiteSpace(remoteCommand)) args.Add(remoteCommand);
+            return args;
         }
 
         public static StudioExecResult RunCommand(SSHConfigProfile p, string command, int timeoutMs)
         {
             string ssh = FindSshExe();
             if (ssh == null) return new StudioExecResult { ExitCode = -1, StdErr = "OpenSSH ssh.exe not found on PATH." };
-            return StudioProcess.Run(ssh, BuildSshArgs(p, command), null, timeoutMs, null);
+            return StudioProcess.RunArgs(ssh, BuildSshArgList(p, command), null, timeoutMs, null);
         }
 
         public static List<RemoteEntry> ParseLsOutput(string output, string baseDir)
@@ -1714,7 +1809,7 @@ namespace MicroCode.Views
         {
             error = "";
             string dir = string.IsNullOrWhiteSpace(remoteDir) ? "." : remoteDir;
-            var res = RunCommand(p, "ls -la " + StudioProcess.QuoteArg(dir), 15000);
+            var res = RunCommand(p, "ls -la -- " + StudioProcess.PosixSingleQuote(dir), 15000);
             if (!res.Ok) { error = res.Combined; return new List<RemoteEntry>(); }
             return ParseLsOutput(res.StdOut, dir);
         }
@@ -1726,12 +1821,13 @@ namespace MicroCode.Views
             if (scp == null) { error = "OpenSSH scp.exe not found."; return null; }
             Directory.CreateDirectory(localDir);
             string localPath = Path.Combine(localDir, Path.GetFileName(remotePath.Replace('\\', '/')));
-            var sb = new StringBuilder();
-            sb.Append("-o BatchMode=yes -o ConnectTimeout=10 ");
-            if (p.Port > 0 && p.Port != 22) sb.Append("-P ").Append(p.Port).Append(" ");
-            if (!string.IsNullOrWhiteSpace(p.IdentityFile)) sb.Append("-i ").Append(StudioProcess.QuoteArg(p.IdentityFile)).Append(" ");
-            sb.Append(StudioProcess.QuoteArg(BuildSshTarget(p) + ":" + remotePath)).Append(" ").Append(StudioProcess.QuoteArg(localPath));
-            var res = StudioProcess.Run(scp, sb.ToString(), null, 30000, null);
+            var args = new List<string> { "-o", "BatchMode=yes", "-o", "ConnectTimeout=10" };
+            if (p.Port > 0 && p.Port != 22) { args.Add("-P"); args.Add(p.Port.ToString(CultureInfo.InvariantCulture)); }
+            if (!string.IsNullOrWhiteSpace(p.IdentityFile)) { args.Add("-i"); args.Add(p.IdentityFile); }
+            args.Add("--");
+            args.Add(BuildSshTarget(p) + ":" + remotePath);
+            args.Add(localPath);
+            var res = StudioProcess.RunArgs(scp, args, null, 30000, null);
             if (!res.Ok) { error = res.Combined; return null; }
             return localPath;
         }
@@ -1741,12 +1837,13 @@ namespace MicroCode.Views
             error = "";
             string scp = FindScpExe();
             if (scp == null) { error = "OpenSSH scp.exe not found."; return false; }
-            var sb = new StringBuilder();
-            sb.Append("-o BatchMode=yes -o ConnectTimeout=10 ");
-            if (p.Port > 0 && p.Port != 22) sb.Append("-P ").Append(p.Port).Append(" ");
-            if (!string.IsNullOrWhiteSpace(p.IdentityFile)) sb.Append("-i ").Append(StudioProcess.QuoteArg(p.IdentityFile)).Append(" ");
-            sb.Append(StudioProcess.QuoteArg(localPath)).Append(" ").Append(StudioProcess.QuoteArg(BuildSshTarget(p) + ":" + remotePath));
-            var res = StudioProcess.Run(scp, sb.ToString(), null, 30000, null);
+            var args = new List<string> { "-o", "BatchMode=yes", "-o", "ConnectTimeout=10" };
+            if (p.Port > 0 && p.Port != 22) { args.Add("-P"); args.Add(p.Port.ToString(CultureInfo.InvariantCulture)); }
+            if (!string.IsNullOrWhiteSpace(p.IdentityFile)) { args.Add("-i"); args.Add(p.IdentityFile); }
+            args.Add("--");
+            args.Add(localPath);
+            args.Add(BuildSshTarget(p) + ":" + remotePath);
+            var res = StudioProcess.RunArgs(scp, args, null, 30000, null);
             if (!res.Ok) { error = res.Combined; return false; }
             return true;
         }
@@ -1868,7 +1965,7 @@ namespace MicroCode.Views
 
     /// <summary>Port of RemoteXView: server list + add form (with cloud presets), and per server a dashboard or, once
     /// connected, Terminal (interactive ssh in ConPTY) · Files (ls / scp) · Info tabs.</summary>
-    public class RemoteXStudioView : Grid
+    public class RemoteXStudioView : Grid, IDisposable
     {
         readonly AppState _app;
         List<SSHConfigProfile> _profiles = new List<SSHConfigProfile>();
@@ -2074,7 +2171,7 @@ namespace MicroCode.Views
             if (p.Port > 0 && p.Port != 22) sb.Append("-p ").Append(p.Port).Append(" ");
             if (!string.IsNullOrWhiteSpace(p.IdentityFile)) sb.Append("-i ").Append(StudioProcess.QuoteArg(p.IdentityFile)).Append(" ");
             if (!string.IsNullOrWhiteSpace(p.ProxyJump)) sb.Append("-J ").Append(StudioProcess.QuoteArg(p.ProxyJump)).Append(" ");
-            sb.Append(RemoteWorkspaceManager.BuildSshTarget(p));
+            sb.Append("-- ").Append(StudioProcess.QuoteArg(RemoteWorkspaceManager.BuildSshTarget(p)));
             _term = new TerminalSession();
             var session = _term;
             _term.OutputReceived += raw => { string clean = ConPty.StripAnsi(raw); if (!string.IsNullOrEmpty(clean)) Dispatcher.BeginInvoke(new Action(() => { if (_term == session) TermAppend(clean); })); };
@@ -2089,6 +2186,8 @@ namespace MicroCode.Views
             try { _term.Dispose(); } catch { }
             _term = null;
         }
+
+        public void Dispose() { StopTerminal(); }
 
         void Connect(SSHConfigProfile p, int tab)
         {
@@ -3072,8 +3171,9 @@ namespace MicroCode.Views
     }
 
     /// <summary>Port of EmbeddedStudioView: board picker, the ten-tool sidebar (DEVELOP · HARDWARE) and the AI panel.</summary>
-    public class EmbeddedStudioView : Grid
+    public class EmbeddedStudioView : Grid, IDisposable
     {
+        public void Dispose() { try { _svc.Dispose(); } catch { } }
         static readonly string[][] Tools =
         {
             new[] { "Sketch IDE", "chevron.left.forwardslash.chevron.right", "DEVELOP" }, new[] { "Terminal", "terminal", "DEVELOP" }, new[] { "Plotter", "waveform.path.ecg", "DEVELOP" },
@@ -3746,48 +3846,36 @@ namespace MicroCode.Views
             if (string.IsNullOrEmpty(vsixPath) || !File.Exists(vsixPath))
                 throw new FileNotFoundException("VSIX package not found.", vsixPath);
             Directory.CreateDirectory(targetDir);
+            string fullRoot = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
-            // 1. Try System.IO.Compression.ZipFile via reflection so build.cmd needs no extra /r: flag.
+            // 1. Safe extraction via System.IO.Compression.ZipFile (with ZipSlip canonical root verification; never spawns PowerShell).
             try
             {
-                var asm = Assembly.Load("System.IO.Compression.FileSystem, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089");
-                if (asm != null)
+                using (var archive = ZipFile.OpenRead(vsixPath))
                 {
-                    var zipType = asm.GetType("System.IO.Compression.ZipFile");
-                    if (zipType != null)
+                    foreach (var entry in archive.Entries)
                     {
-                        var mi = zipType.GetMethod("ExtractToDirectory", new[] { typeof(string), typeof(string) });
-                        if (mi != null)
+                        string rel = (entry.FullName ?? "").Replace('/', Path.DirectorySeparatorChar);
+                        if (string.IsNullOrEmpty(rel)) continue;
+                        string dest = Path.GetFullPath(Path.Combine(targetDir, rel));
+                        if (!dest.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\"))
                         {
-                            mi.Invoke(null, new object[] { vsixPath, targetDir });
-                            return;
+                            Directory.CreateDirectory(dest);
+                            continue;
                         }
+                        string parent = Path.GetDirectoryName(dest);
+                        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                        entry.ExtractToFile(dest, true);
                     }
                 }
+                return;
             }
             catch { }
 
-            // 2. Pure-C# ZIP extractor using System.IO.Compression.DeflateStream (built into System.dll).
+            // 2. Pure-C# ZIP extractor using System.IO.Compression.DeflateStream fallback.
             if (TryExtractZipWithDeflateStream(vsixPath, targetDir)) return;
 
-            // 3. PowerShell Expand-Archive fallback on Windows.
-            if (StudioProcess.IsWindows)
-            {
-                string tmpZip = vsixPath + ".zip";
-                File.Copy(vsixPath, tmpZip, true);
-                try
-                {
-                    var res = StudioProcess.Run("powershell.exe",
-                        "-NoProfile -ExecutionPolicy Bypass -Command " + StudioProcess.QuoteArg("Expand-Archive -Force -Path " + StudioProcess.QuoteArg(tmpZip) + " -DestinationPath " + StudioProcess.QuoteArg(targetDir)),
-                        null, 30000, null);
-                    if (!res.Ok) throw new InvalidOperationException("Expand-Archive failed: " + res.Combined);
-                    return;
-                }
-                finally
-                {
-                    try { File.Delete(tmpZip); } catch { }
-                }
-            }
             throw new InvalidOperationException("Unable to unpack VSIX archive.");
         }
 
@@ -4146,12 +4234,12 @@ namespace MicroCode.Views
 
         async void DoSearch()
         {
-            _tab = 0;
-            BuildHeader();
-            string q = _searchBox.Text.Trim();
-            _statusLbl.Text = "Searching Open VSX...";
             try
             {
+                _tab = 0;
+                BuildHeader();
+                string q = _searchBox.Text.Trim();
+                _statusLbl.Text = "Searching Open VSX...";
                 _results = await OpenVsxService.SearchAsync(q, 25);
                 _statusLbl.Text = _results.Count + " extensions found";
                 RenderList();
@@ -4182,9 +4270,9 @@ namespace MicroCode.Views
                 {
                     rightBtns.Children.Add(StudioUi.PillButton("Install", "arrow.down.circle", true, async delegate
                     {
-                        _statusLbl.Text = "Downloading " + ext.Id + "...";
                         try
                         {
+                            _statusLbl.Text = "Downloading " + ext.Id + "...";
                             await OpenVsxService.DownloadAndInstallAsync(ext);
                             _statusLbl.Text = "Installed " + ext.Id;
                         }
@@ -5710,8 +5798,9 @@ namespace MicroCode.Views
         }
     }
 
-    public class CloudGpuHubView : Grid
+    public class CloudGpuHubView : Grid, IDisposable
     {
+        public void Dispose() { try { if (_meter != null) _meter.Stop(); } catch { } }
         readonly AppState _app;
         int _tab;
         List<CloudGpuType> _catalog = CloudGpuService.DefaultCatalog;
@@ -5762,12 +5851,19 @@ namespace MicroCode.Views
 
         async void RefreshCloud()
         {
-            _catalog = await CloudGpuService.FetchCatalogAsync();
-            var w = await CloudGpuService.FetchWalletAsync();
-            _walletSatang = w.Item1;
-            _currency = w.Item2;
-            _walletLbl.Text = "Wallet: " + CloudGpuService.FormatMoney(_walletSatang, _currency);
-            if (_tab == 0) RenderTab();
+            try
+            {
+                _catalog = await CloudGpuService.FetchCatalogAsync();
+                var w = await CloudGpuService.FetchWalletAsync();
+                _walletSatang = w.Item1;
+                _currency = w.Item2;
+                _walletLbl.Text = "Wallet: " + CloudGpuService.FormatMoney(_walletSatang, _currency);
+                if (_tab == 0) RenderTab();
+            }
+            catch (Exception ex)
+            {
+                _walletLbl.Text = "Refresh error: " + ex.Message;
+            }
         }
 
         void RenderTab()
@@ -5786,20 +5882,24 @@ namespace MicroCode.Views
                 _meter = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
                 _meter.Tick += async delegate
                 {
-                    if (_session == null) { _meter.Stop(); return; }
-                    int elapsed = (int)(DateTime.Now - _sessionStart).TotalSeconds;
-                    int cost = CloudGpuService.EstimateCostSatang(elapsed, _session.PricePerMinute);
-                    string reason = CloudGpuService.AutoStopReason(cost, CloudGpuService.MaxSessionBudgetThb, Native.IdleSeconds, CloudGpuService.IdleTimeoutMinutes);
-                    if (reason != null)
+                    try
                     {
-                        _meter.Stop();
-                        var s = _session;
-                        bool ok = await CloudGpuService.StopSessionAsync(s.SessionId);
-                        _gpuMessage = ok ? reason : "GPU stop is not confirmed — retry Stop Session; charges may continue.";
-                        if (ok) _session = null;
-                        RefreshCloud();
+                        var sess = _session;
+                        if (sess == null) { _meter.Stop(); return; }
+                        int elapsed = (int)(DateTime.Now - _sessionStart).TotalSeconds;
+                        int cost = CloudGpuService.EstimateCostSatang(elapsed, sess.PricePerMinute);
+                        string reason = CloudGpuService.AutoStopReason(cost, CloudGpuService.MaxSessionBudgetThb, Native.IdleSeconds, CloudGpuService.IdleTimeoutMinutes);
+                        if (reason != null)
+                        {
+                            _meter.Stop();
+                            bool ok = await CloudGpuService.StopSessionAsync(sess.SessionId);
+                            _gpuMessage = ok ? reason : "GPU stop is not confirmed — retry Stop Session; charges may continue.";
+                            if (ok && _session == sess) _session = null;
+                            RefreshCloud();
+                        }
+                        if (_tab == 0) RenderDotminiTab();
                     }
-                    if (_tab == 0) RenderDotminiTab();
+                    catch (Exception ex) { _gpuMessage = "Meter error: " + ex.Message; }
                 };
             }
             Unloaded -= StopMeterOnUnload; Unloaded += StopMeterOnUnload;
@@ -5827,14 +5927,19 @@ namespace MicroCode.Views
             var t = Theme.Current;
             Action<string, int> topUp = async (pkg, amount) =>
             {
-                _topUpMsg = "Opening checkout…"; RenderDotminiTab();
-                var r = await CloudGpuService.TopUpAsync(pkg, amount);
-                if (r.Item1 != null)
+                try
                 {
-                    try { Process.Start(new ProcessStartInfo(r.Item1) { UseShellExecute = true }); _topUpMsg = "Opened secure checkout in your browser…"; }
-                    catch (Exception ex) { _topUpMsg = "Could not open the browser: " + ex.Message; }
+                    _topUpMsg = "Opening checkout…"; RenderDotminiTab();
+                    var r = await CloudGpuService.TopUpAsync(pkg, amount);
+                    if (r.Item1 != null)
+                    {
+                        string openErr;
+                        if (DotminiNet.TryOpenExternalUrl(r.Item1, out openErr)) _topUpMsg = "Opened secure checkout in your browser…";
+                        else _topUpMsg = "Could not open the browser: " + openErr;
+                    }
+                    else _topUpMsg = r.Item2 ?? "Top-up failed.";
                 }
-                else _topUpMsg = r.Item2 ?? "Top-up failed.";
+                catch (Exception ex) { _topUpMsg = "Top-up error: " + ex.Message; }
                 RenderDotminiTab();
             };
             var pkgs = new System.Windows.Controls.Primitives.UniformGrid { Rows = 1 };
@@ -5883,9 +5988,15 @@ namespace MicroCode.Views
                             V.Mono("Endpoint: " + _session.WssUrl, 10.5, FontWeights.Normal, t.Secondary))),
                         StudioUi.PillButton("Stop Session", "stop.fill", true, async delegate
                         {
-                            await CloudGpuService.StopSessionAsync(_session.SessionId);
-                            _session = null;
-                            RenderDotminiTab();
+                            try
+                            {
+                                var sess = _session;
+                                if (sess == null) return;
+                                await CloudGpuService.StopSessionAsync(sess.SessionId);
+                                if (_session == sess) _session = null;
+                                RenderDotminiTab();
+                            }
+                            catch (Exception ex) { _gpuMessage = "Stop failed: " + ex.Message; RenderDotminiTab(); }
                         })),
                     V.P(12, 10), t.Op(t.SysGreen, 0.12), 8, t.SysGreen, 1);
                 sessCard.Margin = new Thickness(0, 0, 0, 12);
@@ -5905,20 +6016,24 @@ namespace MicroCode.Views
                                 (estMins > 0 ? (" · ~" + estMins + " min with current wallet") : ""), 11, FontWeights.Normal, t.Secondary))),
                         StudioUi.PillButton(gpu.Available ? "Launch GPU" : "Unavailable", "play.fill", gpu.Available, async delegate
                         {
-                            if (!gpu.Available) return;
-                            var started = await CloudGpuService.StartSessionAsync(gpu.Id);
-                            if (started.Item1 != null)
+                            try
                             {
-                                _session = started.Item1;
-                                if (_session.PricePerMinute <= 0) _session.PricePerMinute = gpu.PricePerMinute;
-                                _sessionStart = DateTime.Now; _gpuMessage = "";
-                                StartMeter();
-                                RenderDotminiTab();
+                                if (!gpu.Available) return;
+                                var started = await CloudGpuService.StartSessionAsync(gpu.Id);
+                                if (started.Item1 != null)
+                                {
+                                    _session = started.Item1;
+                                    if (_session.PricePerMinute <= 0) _session.PricePerMinute = gpu.PricePerMinute;
+                                    _sessionStart = DateTime.Now; _gpuMessage = "";
+                                    StartMeter();
+                                    RenderDotminiTab();
+                                }
+                                else
+                                {
+                                    _walletLbl.Text = "Launch: " + (string.IsNullOrEmpty(started.Item2) ? "Sign in & top up GPU wallet" : started.Item2);
+                                }
                             }
-                            else
-                            {
-                                _walletLbl.Text = "Launch: " + (string.IsNullOrEmpty(started.Item2) ? "Sign in & top up GPU wallet" : started.Item2);
-                            }
+                            catch (Exception ex) { _walletLbl.Text = "Launch error: " + ex.Message; }
                         })),
                     V.P(12, 10), t.ElevatedBackground, 8, t.Separator, 1);
                 card.Margin = new Thickness(0, 0, 0, 8);
@@ -5955,14 +6070,18 @@ namespace MicroCode.Views
                     V.Flex(keyBorder),
                     StudioUi.PillButton("Fetch Instances", "arrow.clockwise", true, async delegate
                     {
-                        string k = _byoKeyBox.Text.Trim();
-                        if (!string.IsNullOrEmpty(k)) Defaults.Set("byo_gpu_key_" + _byoProvider, Dpapi.Protect(k));
-                        var r = _byoProvider == "RunPod"
-                            ? await CloudGpuService.FetchRunPodAsync(k)
-                            : await CloudGpuService.FetchVastAsync(k);
-                        _byoInstances = r.Item1;
-                        if (!string.IsNullOrEmpty(r.Item2)) _walletLbl.Text = r.Item2;
-                        RenderByoTab();
+                        try
+                        {
+                            string k = _byoKeyBox.Text.Trim();
+                            if (!string.IsNullOrEmpty(k)) Defaults.Set("byo_gpu_key_" + _byoProvider, Dpapi.Protect(k));
+                            var r = _byoProvider == "RunPod"
+                                ? await CloudGpuService.FetchRunPodAsync(k)
+                                : await CloudGpuService.FetchVastAsync(k);
+                            _byoInstances = r.Item1;
+                            if (!string.IsNullOrEmpty(r.Item2)) _walletLbl.Text = r.Item2;
+                            RenderByoTab();
+                        }
+                        catch (Exception ex) { _walletLbl.Text = "Fetch error: " + ex.Message; }
                     })),
                 listPanel);
             col.Margin = V.P(14);
@@ -5979,21 +6098,23 @@ namespace MicroCode.Views
                     StudioUi.PillButton("Inspect Refs", "magnifyingglass", false, delegate
                     {
                         string u = _gitUrlBox.Text.Trim();
+                        if (string.IsNullOrEmpty(u) || u.StartsWith("-")) { _gitOutBox.Text = "Invalid Git repository URL."; return; }
                         _gitOutBox.Text = "Running git ls-remote " + u + "...";
                         Task.Run(delegate
                         {
-                            var r = StudioProcess.Run("git", "ls-remote --heads " + StudioProcess.QuoteArg(u), null, 20000, null);
+                            var r = StudioProcess.RunArgs("git", new[] { "ls-remote", "--heads", "--", u }, null, 20000, null);
                             Dispatcher.BeginInvoke(new Action(delegate { _gitOutBox.Text = r.Combined; }));
                         });
                     }),
                     StudioUi.PillButton("Clone to Workspace", "arrow.down.circle", true, delegate
                     {
                         string u = _gitUrlBox.Text.Trim();
+                        if (string.IsNullOrEmpty(u) || u.StartsWith("-")) { _gitOutBox.Text = "Invalid Git repository URL."; return; }
                         string ws = _app.WorkspaceFolder ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
                         _gitOutBox.Text = "Cloning " + u + " into " + ws + "...";
                         Task.Run(delegate
                         {
-                            var r = StudioProcess.Run("git", "clone --depth 1 " + StudioProcess.QuoteArg(u), ws, 60000, null);
+                            var r = StudioProcess.RunArgs("git", new[] { "clone", "--depth", "1", "--", u }, ws, 60000, null);
                             Dispatcher.BeginInvoke(new Action(delegate { _gitOutBox.Text = r.Combined; }));
                         });
                     })),

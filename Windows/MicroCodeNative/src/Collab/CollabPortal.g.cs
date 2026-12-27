@@ -1095,7 +1095,7 @@ namespace MicroCode.Views
       const fileLabel = c && c.filePath ? `${c.filePath.split('/').pop()}:${c.line || 1}` : (target.aiStatusText || ""In workspace"");
       if (banner) {
         banner.style.display = ""inline-flex"";
-        banner.innerHTML = `<span>👁 Following <strong>${escapeHtml(target.displayName)}</strong> · ${escapeHtml(fileLabel)}</span> <button class=""btn"" style=""padding:1px 6px;font-size:10px"" onclick=""toggleFollowPeer('${escapeHtml(followingPeerId)}', event)"">Unfollow</button>`;
+        banner.innerHTML = `<span>👁 Following <strong>${escapeHtml(target.displayName)}</strong> · ${escapeHtml(fileLabel)}</span> <button class=""btn"" style=""padding:1px 6px;font-size:10px"" data-follow-peer=""${escapeHtml(followingPeerId)}"">Unfollow</button>`;
       }
       if (c && c.filePath) {
         const stateKey = `${c.filePath}:${c.line || 1}`;
@@ -1416,7 +1416,7 @@ namespace MicroCode.Views
           const isClosed = collapsedFolders.has(item.path);
           const dirPeers = cachedPeers.filter(p => (p.userId || p.id) !== userId && p.cursor && p.cursor.filePath && p.cursor.filePath.startsWith(item.path + ""/""));
           const dots = dirPeers.slice(0, 3).map(p => `<span class=""dot"" style=""width:6px;height:6px;background:${escapeHtml(p.color)}""></span>`).join("""");
-          html.push(`<div class=""folder-row"" style=""padding-left:${pad}px"" onclick=""toggleFolder('${item.path.replace(/'/g, ""\\'"")}')"">
+          html.push(`<div class=""folder-row"" style=""padding-left:${pad}px"" data-folder-path=""${escapeHtml(item.path)}"">
             <span style=""font-size:9px;width:10px;color:var(--muted)"">${isClosed ? '▶' : '▼'}</span>
             <span class=""file-icon-wrap"">${getFolderIconSVG(name, isClosed)}</span>
             <span style=""overflow:hidden;text-overflow:ellipsis;white-space:nowrap"">${escapeHtml(name)}</span>
@@ -1428,7 +1428,7 @@ namespace MicroCode.Views
           const badge = topPeer
             ? `<span class=""badge"" style=""font-size:9.5px;padding:1px 5px;border-color:rgba(255,255,255,0.12);color:var(--secondary);background:rgba(255,255,255,0.05)"">${escapeHtml(topPeer.displayName)}:${topPeer.cursor.line || 1}</span>`
             : """";
-          html.push(`<div class=""file-row ${item.path === activeFile ? 'active' : ''}"" style=""padding-left:${pad + 14}px"" onclick=""openFile('${item.path.replace(/'/g, ""\\'"")}')"">
+          html.push(`<div class=""file-row ${item.path === activeFile ? 'active' : ''}"" style=""padding-left:${pad + 14}px"" data-file-path=""${escapeHtml(item.path)}"">
             <div class=""file-item-left"">
               <span class=""file-icon-wrap"">${getFileIconSVG(name)}</span>
               <span style=""overflow:hidden;text-overflow:ellipsis;white-space:nowrap"">${escapeHtml(name)}</span>
@@ -1454,9 +1454,9 @@ namespace MicroCode.Views
         if (isAI && p.aiStatusText) {
           act = c && c.filePath ? `${p.aiStatusText} · ${c.filePath.split('/').pop()}:${c.line || 1}` : p.aiStatusText;
         }
-        const clickAttr = c && c.filePath ? `onclick=""openFile('${c.filePath.replace(/'/g, ""\\'"")}', ${c.line || 1})""` : """";
+        const clickAttr = c && c.filePath ? `data-open-file=""${escapeHtml(c.filePath)}"" data-open-line=""${parseInt(c.line, 10) || 1}""` : """";
         const followBtn = pid !== userId
-          ? `<button class=""follow-btn ${isFollow ? 'active' : ''}"" onclick=""toggleFollowPeer('${escapeHtml(pid)}', event)"">${isFollow ? 'Following' : 'Follow'}</button>`
+          ? `<button class=""follow-btn ${isFollow ? 'active' : ''}"" data-follow-peer=""${escapeHtml(pid)}"">${isFollow ? 'Following' : 'Follow'}</button>`
           : """";
         const roleBadge = isAI
           ? `<span class=""badge"" style=""font-size:9px;padding:1px 5px;background:rgba(255,255,255,0.06);border-color:rgba(255,255,255,0.12);color:var(--secondary)"">AGENT</span>`
@@ -1591,6 +1591,17 @@ namespace MicroCode.Views
         renderChatMessages();
       } catch (e) {}
     }
+
+    document.addEventListener(""click"", (ev) => {
+      const followEl = ev.target.closest(""[data-follow-peer]"");
+      if (followEl) { toggleFollowPeer(followEl.getAttribute(""data-follow-peer""), ev); return; }
+      const folderEl = ev.target.closest(""[data-folder-path]"");
+      if (folderEl) { toggleFolder(folderEl.getAttribute(""data-folder-path"")); return; }
+      const fileEl = ev.target.closest(""[data-file-path]"");
+      if (fileEl) { openFile(fileEl.getAttribute(""data-file-path"")); return; }
+      const peerOpenEl = ev.target.closest(""[data-open-file]"");
+      if (peerOpenEl) { openFile(peerOpenEl.getAttribute(""data-open-file""), parseInt(peerOpenEl.getAttribute(""data-open-line""), 10) || 1); return; }
+    });
 
     joinRoom();
     setInterval(syncState, 1400);

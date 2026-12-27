@@ -81,6 +81,8 @@ class ContextProviderService: ObservableObject {
     @Published var isShowingSecondLevel: Bool = false
     @Published var selectedProviderType: ContextProviderType?
     @Published var attachedContexts: [ContextItem] = []
+    private var gitSnapshotTask: Task<Void, Never>?
+    private var cachedGitSnapshot: (workspace: String, content: String, fetchedAt: Date)?
     
     func getSuggestions(for prefix: String) -> [ContextProviderType] {
         let cleanPrefix = prefix.replacingOccurrences(of: "@", with: "").lowercased()
@@ -276,16 +278,55 @@ class ContextProviderService: ObservableObject {
             )
             
         case .git:
-            let gitSummary = Self.runGitContextSnapshot(in: workspaceRoot)
-            items.append(
-                ContextItem(
-                    provider: .git,
-                    title: "Git Working Tree & Diff",
-                    subtitle: workspaceRoot.isEmpty ? "Current repository" : URL(fileURLWithPath: workspaceRoot).lastPathComponent,
-                    content: gitSummary,
-                    tokenEstimate: max(20, gitSummary.count / 4)
+            let subtitle = workspaceRoot.isEmpty ? "Current repository" : URL(fileURLWithPath: workspaceRoot).lastPathComponent
+            if let cached = cachedGitSnapshot,
+               cached.workspace == workspaceRoot,
+               Date().timeIntervalSince(cached.fetchedAt) < 15.0 {
+                items.append(
+                    ContextItem(
+                        provider: .git,
+                        title: "Git Working Tree & Diff",
+                        subtitle: subtitle,
+                        content: cached.content,
+                        tokenEstimate: max(20, cached.content.count / 4)
+                    )
                 )
-            )
+            } else {
+                items.append(
+                    ContextItem(
+                        provider: .git,
+                        title: "Git Working Tree & Diff",
+                        subtitle: workspaceRoot.isEmpty ? "No workspace folder open" : "Loading git status for \(subtitle)…",
+                        content: workspaceRoot.isEmpty ? "No workspace folder open." : "Loading git working tree snapshot…",
+                        tokenEstimate: 20
+                    )
+                )
+                if !workspaceRoot.isEmpty {
+                    gitSnapshotTask?.cancel()
+                    let targetWorkspace = workspaceRoot
+                    gitSnapshotTask = Task { [weak self] in
+                        let snapshot = await Task.detached(priority: .utility) {
+                            Self.runGitContextSnapshot(in: targetWorkspace)
+                        }.value
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            guard let self = self else { return }
+                            self.cachedGitSnapshot = (targetWorkspace, snapshot, Date())
+                            if self.selectedProviderType == .git {
+                                self.secondLevelItems = [
+                                    ContextItem(
+                                        provider: .git,
+                                        title: "Git Working Tree & Diff",
+                                        subtitle: subtitle,
+                                        content: snapshot,
+                                        tokenEstimate: max(20, snapshot.count / 4)
+                                    )
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
             
         case .selection:
             if let current = appState.currentFile {
@@ -329,21 +370,22 @@ class ContextProviderService: ObservableObject {
         return items
     }
     
-    private static func runGitContextSnapshot(in workspaceRoot: String) -> String {
+    nonisolated private static func runGitContextSnapshot(in workspaceRoot: String) -> String {
         guard !workspaceRoot.isEmpty else { return "No workspace folder open." }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        proc.arguments = ["sh", "-c", "git status --short && echo '--- DIFF STAT ---' && git diff --stat && echo '--- DIFF ---' && git diff --unified=3 | head -c 12000"]
-        proc.currentDirectoryURL = URL(fileURLWithPath: workspaceRoot)
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = pipe
         do {
-            try proc.run()
-            proc.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return output.isEmpty ? "Working tree clean (no uncommitted git changes)." : output
+            let res = try SafeProcessRunner.runSync(
+                executablePath: "/usr/bin/env",
+                arguments: ["sh", "-c", "git status --short && echo '--- DIFF STAT ---' && git diff --stat && echo '--- DIFF ---' && git diff --unified=3 | head -c 12000"],
+                currentDirectoryURL: URL(fileURLWithPath: workspaceRoot),
+                timeout: 10
+            )
+            if res.timedOut {
+                return "Timed out reading git status."
+            }
+            let outStr = String(data: res.stdout, encoding: .utf8) ?? ""
+            let errStr = String(data: res.stderr, encoding: .utf8) ?? ""
+            let combined = (outStr.isEmpty ? errStr : outStr).trimmingCharacters(in: .whitespacesAndNewlines)
+            return combined.isEmpty ? "Working tree clean (no uncommitted git changes)." : combined
         } catch {
             return "Unable to read git status: \(error.localizedDescription)"
         }

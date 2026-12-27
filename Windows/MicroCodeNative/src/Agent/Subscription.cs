@@ -193,8 +193,16 @@ namespace MicroCode.Views
             return null;
         }
 
-        /// <summary>Auto-discovers GitHub Copilot token from env, github-copilot apps/hosts.json, gh hosts.yml, or `gh auth token`.</summary>
-        public static string DiscoverCopilotCliToken()
+        static readonly object _ghCacheGate = new object();
+        static string _ghTokenCached;
+        static DateTime _ghTokenProbedAt = DateTime.MinValue;
+        static int _ghTokenProbing;
+        public static event Action CopilotTokenChanged;
+
+        /// <summary>Auto-discovers GitHub Copilot token from env, github-copilot apps/hosts.json, gh hosts.yml, or cached `gh auth token` (offloaded to Task.Run so UI callers never block).</summary>
+        public static string DiscoverCopilotCliToken() { return DiscoverCopilotCliToken(false); }
+
+        public static string DiscoverCopilotCliToken(bool allowBlockingGh)
         {
             string env = Environment.GetEnvironmentVariable("COPILOT_TOKEN") ?? Environment.GetEnvironmentVariable("GITHUB_COPILOT_TOKEN");
             if (!string.IsNullOrWhiteSpace(env)) return env.Trim();
@@ -237,8 +245,37 @@ namespace MicroCode.Views
                         if (m.Success) return m.Groups[1].Value.Trim().Trim('"', '\'');
                     }
                 }
-                var pr = StudioProcess.Run("gh", "auth token --hostname github.com", null, 3000, null);
-                if (pr.ExitCode == 0 && !string.IsNullOrWhiteSpace(pr.StdOut)) return pr.StdOut.Trim();
+                string cached;
+                bool stale;
+                lock (_ghCacheGate)
+                {
+                    cached = _ghTokenCached;
+                    stale = (DateTime.UtcNow - _ghTokenProbedAt).TotalSeconds >= 60;
+                }
+                if (allowBlockingGh && (stale || string.IsNullOrEmpty(cached)))
+                {
+                    var pr = StudioProcess.Run("gh", "auth token --hostname github.com", null, 3000, null);
+                    string tok = pr.ExitCode == 0 && !string.IsNullOrWhiteSpace(pr.StdOut) ? pr.StdOut.Trim() : null;
+                    lock (_ghCacheGate) { _ghTokenCached = tok; _ghTokenProbedAt = DateTime.UtcNow; }
+                    return tok;
+                }
+                if (stale && Interlocked.Exchange(ref _ghTokenProbing, 1) == 0)
+                {
+                    Task.Run(() =>
+                    {
+                        try
+                        {
+                            var pr = StudioProcess.Run("gh", "auth token --hostname github.com", null, 3000, null);
+                            string tok = pr.ExitCode == 0 && !string.IsNullOrWhiteSpace(pr.StdOut) ? pr.StdOut.Trim() : null;
+                            bool changed;
+                            lock (_ghCacheGate) { changed = tok != _ghTokenCached; _ghTokenCached = tok; _ghTokenProbedAt = DateTime.UtcNow; }
+                            if (changed) DotminiNet.Raise(CopilotTokenChanged);
+                        }
+                        catch { }
+                        finally { Interlocked.Exchange(ref _ghTokenProbing, 0); }
+                    });
+                }
+                return cached;
             }
             catch { }
             return null;
@@ -426,7 +463,7 @@ namespace MicroCode.Views
                     throw NoSubscription(id, "Sign in to Antigravity (`agy`) or the Gemini CLI (`gemini`) on this PC, or paste a Gemini API key.");
                 case "copilot":
                 {
-                    string gh = tok.Length > 0 ? tok : (DiscoverCopilotCliToken() ?? "");
+                    string gh = tok.Length > 0 ? tok : (DiscoverCopilotCliToken(true) ?? "");
                     if (gh.Length == 0) throw NoSubscription(id, "Sign in with `gh auth login`, GitHub Copilot CLI, or paste a GitHub token.");
                     ep.Format = "openai"; ep.BaseUrl = "https://api.githubcopilot.com";
                     ep.Key = await Copilot.SessionToken(gh, forceRefresh);
@@ -451,7 +488,7 @@ namespace MicroCode.Views
 
         static async Task<ModelListOutcome> CopilotModels(string tok)
         {
-            string gh = tok.Length > 0 ? tok : (DiscoverCopilotCliToken() ?? Environment.GetEnvironmentVariable("COPILOT_TOKEN") ?? "");
+            string gh = tok.Length > 0 ? tok : (DiscoverCopilotCliToken(true) ?? Environment.GetEnvironmentVariable("COPILOT_TOKEN") ?? "");
             if (gh.Length == 0) return ModelListOutcome.NoCredentials();
             string session;
             try { session = await Copilot.SessionToken(gh, false); }

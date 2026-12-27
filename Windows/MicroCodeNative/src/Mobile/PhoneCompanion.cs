@@ -37,6 +37,7 @@ namespace MicroCode.Views
         public DateTime FirstConnectedAt;
         public DateTime LastSeenAt;
         public PhoneDeviceApprovalState ApprovalState;
+        public string PendingToken;
     }
 
     public class NetworkAdapterInfo
@@ -487,6 +488,15 @@ namespace MicroCode.Views
         long _lastSyncedCloudOpSeq;
         readonly HashSet<string> _appliedCloudMsgIds = new HashSet<string>();
         readonly Dictionary<string, PinAttemptState> _pinAttempts = new Dictionary<string, PinAttemptState>();
+        readonly string _relayInternalSecret = LocalServerTrust.NewToken();
+        public string RelayInternalSecret { get { return _relayInternalSecret; } }
+        int _sseTickActive;
+        int _netRefreshActive;
+        readonly object _cacheGate = new object();
+        List<Dictionary<string, object>> _cachedDevPorts = new List<Dictionary<string, object>>();
+        DateTime _cachedDevPortsAt = DateTime.MinValue;
+        int _portScanActive;
+        readonly Dictionary<string, Tuple<DateTime, Tuple<string, string, List<string>>, bool>> _wsLangCache = new Dictionary<string, Tuple<DateTime, Tuple<string, string, List<string>>, bool>>(StringComparer.OrdinalIgnoreCase);
 
         CancellationTokenSource _relayCts;
         ClientWebSocket _relayWs;
@@ -546,7 +556,7 @@ namespace MicroCode.Views
             OneTimePairingCode = GenerateSecureToken();
             SixDigitPIN = GenerateSixDigitPIN();
             foreach (var id in Defaults.List(PrefApprovedIds)) _approvedIds.Add(id);
-            RefreshNetworks();
+            RefreshNetworksAsync();
             DotminiAuth.Changed += () =>
             {
                 if (IsEnabled && ConnectionMode == PhoneConnectionMode.Online && DotminiAuth.SignedIn && TunnelStatus != "connected")
@@ -612,6 +622,17 @@ namespace MicroCode.Views
             string[] virt = { "vethernet", "wsl", "hyper-v", "virtualbox", "vmware", "virtual", "docker", "bluetooth", "zerotier", "tailscale", "wireguard", "tap-", "tun", "loopback", "pseudo", "npcap", "nordlynx" };
             foreach (var v in virt) if (txt.Contains(v)) return true;
             return false;
+        }
+
+        public void RefreshNetworksAsync()
+        {
+            if (Interlocked.Exchange(ref _netRefreshActive, 1) != 0) return;
+            Task.Run(() =>
+            {
+                try { RefreshNetworks(); NotifyChanged(); }
+                catch { }
+                finally { Interlocked.Exchange(ref _netRefreshActive, 0); }
+            });
         }
 
         public void RefreshNetworks()
@@ -1055,19 +1076,8 @@ namespace MicroCode.Views
             string method = (DJ.Str(payload, "method") ?? "GET").ToUpperInvariant();
             string target = DJ.Str(payload, "target") ?? "/";
             if (!target.StartsWith("/")) target = "/" + target;
-            // SSE stream cannot be buffered via request/response relay: return an immediate state event burst
-            if (method == "GET" && target.StartsWith("/api/stream", StringComparison.OrdinalIgnoreCase))
-            {
-                string fp;
-                string sseBody = "retry: 2500\ndata: " + JsonSer.Serialize(BuildStateObject(out fp)) + "\n\n";
-                var sseObj = new Dictionary<string, object> {
-                    { "type", "http_response" }, { "id", id }, { "status", 200 },
-                    { "headers", new Dictionary<string, object> { { "Content-Type", "text/event-stream; charset=utf-8" }, { "Cache-Control", "no-cache" } } },
-                    { "body_b64", Convert.ToBase64String(Encoding.UTF8.GetBytes(sseBody)) }
-                };
-                await SendRelayText(ws, JsonSer.Serialize(sseObj));
-                return;
-            }
+            // SECURITY: ALL relay requests (including /api/stream) MUST route through 127.0.0.1:<port>
+            // with X-Dotmini-Relay + internal per-process secret so ProcessHttpRequest enforces full auth + device approval.
             bool failed = false;
             try
             {
@@ -1079,11 +1089,12 @@ namespace MicroCode.Views
                         foreach (var kv in hdrs)
                         {
                             string lk = kv.Key.ToLowerInvariant();
-                            if (lk == "host" || lk == "content-length" || lk == "connection") continue;
+                            if (lk == "host" || lk == "content-length" || lk == "connection" || lk == "x-dotmini-relay" || lk == "x-dotmini-relay-secret") continue;
                             if (lk == "content-type") { ctype = Convert.ToString(kv.Value, CultureInfo.InvariantCulture); continue; }
                             req.Headers.TryAddWithoutValidation(kv.Key, Convert.ToString(kv.Value, CultureInfo.InvariantCulture));
                         }
                     req.Headers.TryAddWithoutValidation("X-Dotmini-Relay", "1");
+                    req.Headers.TryAddWithoutValidation("X-Dotmini-Relay-Secret", _relayInternalSecret);
                     string b64 = DJ.Str(payload, "body_b64");
                     if (!string.IsNullOrEmpty(b64))
                     {
@@ -1366,20 +1377,27 @@ namespace MicroCode.Views
             return -1;
         }
 
+        bool IsTrustedRelay(string remoteIp, Dictionary<string, string> hdrs)
+        {
+            return LocalServerTrust.IsLoopbackAddress(remoteIp)
+                && ConstantTimeEquals(Hdr(hdrs, "X-Dotmini-Relay-Secret"), _relayInternalSecret);
+        }
+
         /// <summary>DNS-rebinding and cross-site (CSRF) guard. Host must name this PC the way a client can reach it — loopback, an
         /// IP literal (LAN / Tailscale), the machine name, a Tailscale MagicDNS name or the public tunnel — never an attacker's
         /// domain that resolves to it. A browser's Origin must be the companion itself (same host), loopback, or the Dotmini
         /// relay for relayed requests. Returns the error text, or null when the request may proceed.</summary>
-        public string RefuseHostOrOrigin(Dictionary<string, string> hdrs)
+        public string RefuseHostOrOrigin(Dictionary<string, string> hdrs, string remoteIp = null)
         {
-            bool relayed = Hdr(hdrs, "X-Dotmini-Relay") != null;
+            bool trustedRelay = IsTrustedRelay(remoteIp, hdrs);
+            bool relayed = trustedRelay && Hdr(hdrs, "X-Dotmini-Relay") != null;
             string host = Hdr(hdrs, "Host");
             if (!relayed && !IsAcceptableHost(host)) return "Forbidden host";
             string origin = Hdr(hdrs, "Origin");
             if (string.IsNullOrEmpty(origin)) return null;
             if (origin == "null") return "Origin not allowed";
             if (LocalServerTrust.IsSameOrLoopbackOrigin(origin, host)) return null;
-            string fwdHost = Hdr(hdrs, "X-Forwarded-Host");
+            string fwdHost = trustedRelay ? Hdr(hdrs, "X-Forwarded-Host") : null;
             if (!string.IsNullOrEmpty(fwdHost) && LocalServerTrust.IsSameOrLoopbackOrigin(origin, fwdHost)) return null;
             Uri ou;
             if (Uri.TryCreate(origin, UriKind.Absolute, out ou))
@@ -1429,7 +1447,9 @@ namespace MicroCode.Views
             // and tunnels arrive on 127.0.0.1, and so do requests from any web page in the user's browser (incl. DNS
             // rebinding) — LocalServerTrust rejects those.
             bool isLocalPc = LocalServerTrust.IsTrustedLocalRequest(remoteIp, hdrs);
-            string refusal = RefuseHostOrOrigin(hdrs);
+            bool trustedRelay = IsTrustedRelay(remoteIp, hdrs);
+            bool viaHttps = trustedRelay && string.Equals(Hdr(hdrs, "X-Forwarded-Proto"), "https", StringComparison.OrdinalIgnoreCase);
+            string refusal = RefuseHostOrOrigin(hdrs, remoteIp);
             if (refusal != null) return MakeJson(new Dictionary<string, object> { { "ok", false }, { "error", refusal } }, "403 Forbidden");
 
             if (method == "GET" && path == "/api/icon/provider")
@@ -1443,9 +1463,10 @@ namespace MicroCode.Views
                 var o = DJ.Obj(Encoding.UTF8.GetString(body)) ?? new Dictionary<string, object>();
                 string supplied = new string((DJ.Str(o, "pin") ?? "").Where(char.IsDigit).ToArray());
                 string err;
-                if (VerifyPin(supplied, remoteIp, hdrs, out err))
+                if (VerifyPin(supplied, remoteIp, hdrs, trustedRelay, out err))
                 {
-                    bool viaHttps = string.Equals(Hdr(hdrs, "X-Forwarded-Proto"), "https", StringComparison.OrdinalIgnoreCase);
+                    var pinDev = RecordConnectedDevice(hdrs, remoteIp, isLocalPc, trustedRelay);
+                    ApproveDevice(pinDev.Id);
                     string sc = "mc_token=" + PairingToken + "; Path=/; SameSite=Lax; HttpOnly" + (viaHttps ? "; Secure" : "");
                     return MakeJson(new Dictionary<string, object> { { "ok", true }, { "token", PairingToken } }, "200 OK", sc);
                 }
@@ -1460,6 +1481,24 @@ namespace MicroCode.Views
 
             bool matchedPair = ConstantTimeEquals(qPair, OneTimePairingCode);
             bool matchedSession = ConstantTimeEquals(suppliedTok, PairingToken);
+            // Pending-approval status check uses a limited per-device PendingToken so PairingToken is NEVER leaked pre-approval.
+            if (method == "GET" && path == "/api/pair/status" && !matchedPair && !matchedSession && !isLocalPc && !string.IsNullOrEmpty(suppliedTok))
+            {
+                ConnectedPhoneDevice pendingDev = null;
+                lock (ConnectedDevices)
+                    pendingDev = ConnectedDevices.FirstOrDefault(x => !string.IsNullOrEmpty(x.PendingToken) && ConstantTimeEquals(suppliedTok, x.PendingToken));
+                if (pendingDev != null)
+                {
+                    if (pendingDev.ApprovalState == PhoneDeviceApprovalState.Rejected)
+                        return MakeJson(new Dictionary<string, object> { { "ok", false }, { "approved", false }, { "state", "rejected" } }, "403 Forbidden");
+                    if (pendingDev.ApprovalState == PhoneDeviceApprovalState.Approved)
+                    {
+                        string sc = "mc_token=" + PairingToken + "; Path=/; SameSite=Lax; HttpOnly" + (viaHttps ? "; Secure" : "");
+                        return MakeJson(new Dictionary<string, object> { { "ok", true }, { "approved", true }, { "state", "approved" } }, "200 OK", sc);
+                    }
+                    return MakeJson(new Dictionary<string, object> { { "ok", true }, { "approved", false }, { "state", "pending" } });
+                }
+            }
             if (!matchedPair && !matchedSession && !isLocalPc)
             {
                 return MakeHttp("401 Unauthorized", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(BuildPinUnlockHtml()));
@@ -1471,7 +1510,7 @@ namespace MicroCode.Views
             }
 
             // Record & check device approval
-            var dev = RecordConnectedDevice(hdrs, remoteIp, isLocalPc);
+            var dev = RecordConnectedDevice(hdrs, remoteIp, isLocalPc, trustedRelay);
             if (method == "GET" && path == "/api/pair/status")
             {
                 if (dev.ApprovalState == PhoneDeviceApprovalState.Rejected)
@@ -1481,10 +1520,11 @@ namespace MicroCode.Views
             }
             if (dev.ApprovalState == PhoneDeviceApprovalState.Pending)
             {
-                bool viaHttps = string.Equals(Hdr(hdrs, "X-Forwarded-Proto"), "https", StringComparison.OrdinalIgnoreCase);
-                string sc = "mc_token=" + PairingToken + "; Path=/; SameSite=Lax; HttpOnly" + (viaHttps ? "; Secure" : "");
-                if (method == "GET" && path == "/") return MakeHttp("403 Forbidden", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(BuildPendingApprovalHtml(dev, PairingToken)), sc);
-                return MakeJson(new Dictionary<string, object> { { "ok", false }, { "pendingApproval", true }, { "error", "Approve this phone on your Windows PC." } }, "403 Forbidden", sc);
+                // SECURITY: Never issue PairingToken cookie or embed PairingToken in HTML while approval is pending.
+                string pTok = dev.PendingToken;
+                if (string.IsNullOrEmpty(pTok)) { pTok = GenerateSecureToken(); dev.PendingToken = pTok; }
+                if (method == "GET" && path == "/") return MakeHttp("403 Forbidden", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(BuildPendingApprovalHtml(dev, pTok)));
+                return MakeJson(new Dictionary<string, object> { { "ok", false }, { "pendingApproval", true }, { "error", "Approve this phone on your Windows PC." } }, "403 Forbidden");
             }
             if (dev.ApprovalState == PhoneDeviceApprovalState.Rejected)
             {
@@ -1499,7 +1539,6 @@ namespace MicroCode.Views
             switch (method + " " + path)
             {
                 case "GET /":
-                    bool viaHttps = string.Equals(Hdr(hdrs, "X-Forwarded-Proto"), "https", StringComparison.OrdinalIgnoreCase);
                     string cookieHdr = "mc_token=" + PairingToken + "; Path=/; SameSite=Lax; HttpOnly" + (viaHttps ? "; Secure" : "");
                     return MakeHttp("200 OK", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(BuildCompanionHtml(PairingToken)), cookieHdr);
 
@@ -1527,7 +1566,7 @@ namespace MicroCode.Views
 
                 case "GET /api/stream":
                     string jsonStr = JsonSer.Serialize(BuildStateObject());
-                    if (hdrs.ContainsKey("X-Dotmini-Relay"))
+                    if (trustedRelay && hdrs.ContainsKey("X-Dotmini-Relay"))
                     {
                         byte[] frame = Encoding.UTF8.GetBytes("retry: 1100\ndata: " + jsonStr + "\n\n");
                         return MakeHttp("200 OK", "text/event-stream; charset=utf-8", frame);
@@ -1658,13 +1697,26 @@ namespace MicroCode.Views
 
         // ── Auth, PIN & Device Tracking ────────────────────────────────────────────────────────────
 
-        bool VerifyPin(string supplied, string remoteIp, Dictionary<string, string> hdrs, out string err)
+        bool VerifyPin(string supplied, string remoteIp, Dictionary<string, string> hdrs, bool trustedRelay, out string err)
         {
-            string fwd = Hdr(hdrs, "Cf-Connecting-Ip") ?? Hdr(hdrs, "X-Forwarded-For") ?? remoteIp;
+            string rawFwd = trustedRelay ? (Hdr(hdrs, "Cf-Connecting-Ip") ?? Hdr(hdrs, "X-Forwarded-For")) : null;
+            string fwd = !string.IsNullOrEmpty(rawFwd) ? rawFwd.Split(',')[0].Trim() : remoteIp;
+            if (string.IsNullOrEmpty(fwd)) fwd = "unknown";
+            var now = DateTime.UtcNow;
             lock (_pinAttempts)
             {
+                if (_pinAttempts.Count >= 256)
+                {
+                    var staleKeys = _pinAttempts.Where(kv => (now - kv.Value.LastAttempt).TotalSeconds >= 60).Select(kv => kv.Key).ToList();
+                    foreach (var k in staleKeys) _pinAttempts.Remove(k);
+                    if (_pinAttempts.Count >= 1024)
+                    {
+                        foreach (var k in _pinAttempts.OrderBy(kv => kv.Value.LastAttempt).Take(512).Select(kv => kv.Key).ToList())
+                            _pinAttempts.Remove(k);
+                    }
+                }
                 PinAttemptState st;
-                if (_pinAttempts.TryGetValue(fwd, out st) && st.Count >= 5 && (DateTime.UtcNow - st.LastAttempt).TotalSeconds < 60)
+                if (_pinAttempts.TryGetValue(fwd, out st) && st.Count >= 5 && (now - st.LastAttempt).TotalSeconds < 60)
                 {
                     err = "Too many PIN attempts. Wait 60 seconds and try again.";
                     return false;
@@ -1682,18 +1734,18 @@ namespace MicroCode.Views
             {
                 PinAttemptState st;
                 if (!_pinAttempts.TryGetValue(fwd, out st)) _pinAttempts[fwd] = st = new PinAttemptState();
-                st.Count++; st.LastAttempt = DateTime.UtcNow;
+                st.Count++; st.LastAttempt = now;
             }
             err = "Incorrect 6-digit PIN.";
             return false;
         }
 
-        ConnectedPhoneDevice RecordConnectedDevice(Dictionary<string, string> hdrs, string remoteIp, bool isLocalPc)
+        ConnectedPhoneDevice RecordConnectedDevice(Dictionary<string, string> hdrs, string remoteIp, bool isLocalPc, bool trustedRelay)
         {
             string ua = Hdr(hdrs, "User-Agent") ?? "";
-            string fwd = Hdr(hdrs, "Cf-Connecting-Ip") ?? Hdr(hdrs, "X-Forwarded-For");
+            string fwd = trustedRelay ? (Hdr(hdrs, "Cf-Connecting-Ip") ?? Hdr(hdrs, "X-Forwarded-For")) : null;
             string effIp = !string.IsNullOrEmpty(fwd) ? fwd.Split(',')[0].Trim() : remoteIp;
-            string via = (!string.IsNullOrEmpty(fwd) || effIp == "127.0.0.1") ? "Online Tunnel" : effIp.StartsWith("100.") ? "Tailscale VPN" : "Same Wi-Fi / LAN";
+            string via = (trustedRelay || effIp == "127.0.0.1") ? "Online Tunnel" : effIp.StartsWith("100.") ? "Tailscale VPN" : "Same Wi-Fi / LAN";
             string name = ua.Contains("iPhone") ? "iPhone (iOS)" : ua.Contains("iPad") ? "iPad (iPadOS)" : ua.Contains("Android") ? "Android Phone" : "Mobile Browser";
             string id = name + "-" + effIp;
             lock (ConnectedDevices)
@@ -1705,7 +1757,8 @@ namespace MicroCode.Views
                 var created = new ConnectedPhoneDevice
                 {
                     Id = id, Name = name, IpAddress = effIp, ConnectionVia = via,
-                    FirstConnectedAt = DateTime.Now, LastSeenAt = DateTime.Now, ApprovalState = st
+                    FirstConnectedAt = DateTime.Now, LastSeenAt = DateTime.Now, ApprovalState = st,
+                    PendingToken = st == PhoneDeviceApprovalState.Pending ? GenerateSecureToken() : null
                 };
                 ConnectedDevices.Insert(0, created);
                 NotifyChanged();
@@ -1722,20 +1775,26 @@ namespace MicroCode.Views
             {
                 if (_sseClients.Count == 0) return;
             }
-            string fp;
-            var obj = BuildStateObject(out fp);
-            if (fp == _lastBroadcastFp) return;
-            _lastBroadcastFp = fp;
-            byte[] frame = Encoding.UTF8.GetBytes("data: " + JsonSer.Serialize(obj) + "\n\n");
-            lock (_sseClients)
+            if (Interlocked.Exchange(ref _sseTickActive, 1) != 0) return;
+            try
             {
-                for (int i = _sseClients.Count - 1; i >= 0; i--)
+                string fp;
+                var obj = BuildStateObject(out fp);
+                if (fp == _lastBroadcastFp) return;
+                _lastBroadcastFp = fp;
+                byte[] frame = Encoding.UTF8.GetBytes("data: " + JsonSer.Serialize(obj) + "\n\n");
+                lock (_sseClients)
                 {
-                    var c = _sseClients[i];
-                    try { lock (c.WriteLock) { c.Stream.Write(frame, 0, frame.Length); c.Stream.Flush(); } }
-                    catch { c.Close(); _sseClients.RemoveAt(i); }
+                    for (int i = _sseClients.Count - 1; i >= 0; i--)
+                    {
+                        var c = _sseClients[i];
+                        try { lock (c.WriteLock) { c.Stream.Write(frame, 0, frame.Length); c.Stream.Flush(); } }
+                        catch { c.Close(); _sseClients.RemoveAt(i); }
+                    }
                 }
             }
+            catch { }
+            finally { Interlocked.Exchange(ref _sseTickActive, 0); }
         }
 
         Dictionary<string, object> BuildStateObject()
@@ -1874,6 +1933,54 @@ namespace MicroCode.Views
             return Tuple.Create(primary, label, langs);
         }
 
+        Tuple<Tuple<string, string, List<string>>, bool> GetCachedWorkspaceInfo(string ws)
+        {
+            if (string.IsNullOrEmpty(ws)) return Tuple.Create(Tuple.Create("code", "Code", new List<string> { "code" }), false);
+            Tuple<DateTime, Tuple<string, string, List<string>>, bool> entry = null;
+            lock (_cacheGate) _wsLangCache.TryGetValue(ws, out entry);
+            var now = DateTime.UtcNow;
+            if (entry != null && (now - entry.Item1).TotalSeconds < 15) return Tuple.Create(entry.Item2, entry.Item3);
+            if (entry != null)
+            {
+                string wsCopy = ws;
+                Task.Run(() =>
+                {
+                    var info = Tuple.Create(DateTime.UtcNow, DetectWorkspaceLang(wsCopy), HasLocalStaticPreview(wsCopy));
+                    lock (_cacheGate) _wsLangCache[wsCopy] = info;
+                });
+                return Tuple.Create(entry.Item2, entry.Item3);
+            }
+            var freshLang = DetectWorkspaceLang(ws);
+            bool freshPrev = HasLocalStaticPreview(ws);
+            lock (_cacheGate) _wsLangCache[ws] = Tuple.Create(now, freshLang, freshPrev);
+            return Tuple.Create(freshLang, freshPrev);
+        }
+
+        List<Dictionary<string, object>> GetCachedActiveDevPorts()
+        {
+            List<Dictionary<string, object>> snap;
+            bool stale;
+            lock (_cacheGate)
+            {
+                snap = _cachedDevPorts;
+                stale = (DateTime.UtcNow - _cachedDevPortsAt).TotalSeconds >= 3;
+            }
+            if (stale && Interlocked.Exchange(ref _portScanActive, 1) == 0)
+            {
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        var detected = DetectActiveDevPorts();
+                        lock (_cacheGate) { _cachedDevPorts = detected; _cachedDevPortsAt = DateTime.UtcNow; }
+                    }
+                    catch { }
+                    finally { Interlocked.Exchange(ref _portScanActive, 0); }
+                });
+            }
+            return snap;
+        }
+
         List<Dictionary<string, object>> DetectActiveDevPorts()
         {
             var ports = new List<Dictionary<string, object>>();
@@ -1885,7 +1992,7 @@ namespace MicroCode.Views
                 {
                     int p = ep.Port;
                     if (p < 3000 || p > 9999) continue;
-                    if (p == ListeningPort || p == LocalBridge.Port) continue;
+                    if (IsBlockedPreviewPort(p)) continue;
                     if (!seen.Add(p)) continue;
                     bool commonDev = p == 3000 || p == 3001 || p == 4173 || p == 4200 || p == 5000 || p == 5173 || p == 5174 || p == 8000 || p == 8080 || p == 8081 || p == 8888;
                     if (commonDev || ports.Count < 8)
@@ -1896,6 +2003,29 @@ namespace MicroCode.Views
             return ports.OrderByDescending(x => (bool)x["isWorkspace"]).ThenBy(x => (int)x["port"]).Take(12).ToList();
         }
 
+        bool IsBlockedPreviewPort(int port)
+        {
+            return LiveServerURLExtractor.IsReservedPort(port)
+                || port == ListeningPort
+                || port == LocalBridge.Port
+                || (port >= 8470 && port <= 8515)
+                || port == 18888
+                || port == 20128
+                || port == 11434
+                || port == 11436
+                || (SubscriptionGateway.Running && port == SubscriptionGateway.Port)
+                || port == PnsOrchestrator.DefaultDaemonPort
+                || port == PnsOrchestrator.CurrentDaemonPort;
+        }
+
+        static int ActiveDevServerPort()
+        {
+            var ds = DevServer.Current;
+            if (ds == null || !ds.Running || string.IsNullOrEmpty(ds.Url)) return 0;
+            Uri u;
+            return Uri.TryCreate(ds.Url, UriKind.Absolute, out u) ? u.Port : 0;
+        }
+
         bool HasLocalStaticPreview(string ws)
         {
             if (string.IsNullOrEmpty(ws) || !Directory.Exists(ws)) return false;
@@ -1904,17 +2034,30 @@ namespace MicroCode.Views
 
         Dictionary<string, object> BuildStateObject(out string fp)
         {
-            Dictionary<string, object> res = null;
-            string fpOut = "";
-            Func<Dictionary<string, object>> build = () =>
+            string ws = null;
+            List<Dictionary<string, object>> msgs = null;
+            List<Dictionary<string, object>> workspaces = null;
+            List<Dictionary<string, object>> scopedSessions = null;
+            string sessId = "", sessTitle = "New Chat";
+            bool isLoading = _remoteAcpRunning;
+            int stepCount = 0, queueCount = 0;
+            string pendingToolName = null, pendingToolDesc = null;
+            bool hasPendingPlan = false;
+            string activeLabel = "", activeProvBrand = "microcode";
+
+            // Collect only lightweight UI-owned snapshots on the Dispatcher; NEVER run disk/port scans on the UI thread!
+            Action snapshotUi = () =>
             {
-                var ws = AppState.Shared.WorkspaceFolder;
+                ws = AppState.Shared.WorkspaceFolder;
                 var sess = AgentStore.Active;
                 var av = AgentStore.CurrentView;
-                bool isLoading = (av != null && av.IsRunning) || _remoteAcpRunning;
-                var msgs = new List<Dictionary<string, object>>();
+                isLoading = (av != null && av.IsRunning) || _remoteAcpRunning;
+                msgs = new List<Dictionary<string, object>>();
                 if (sess != null)
                 {
+                    sessId = sess.Id;
+                    sessTitle = sess.Name ?? "Conversation";
+                    stepCount = sess.Messages.Count > 0 ? sess.Messages.Last().Steps.Count : 0;
                     foreach (var m in sess.Messages.Skip(Math.Max(0, sess.Messages.Count - 30)))
                     {
                         var steps = new List<Dictionary<string, object>>();
@@ -1940,17 +2083,22 @@ namespace MicroCode.Views
                             { "planState", m.PlanState ?? "" }
                         });
                     }
+                    hasPendingPlan = sess.Messages.LastOrDefault(x => x.PlanState == "pending") != null;
                 }
-                var workspaces = new List<Dictionary<string, object>>();
+                queueCount = av != null ? av.QueuedCount : 0;
+                if (av != null && !string.IsNullOrEmpty(av.PendingApprovalToolName))
+                {
+                    pendingToolName = av.PendingApprovalToolName;
+                    pendingToolDesc = av.PendingApprovalDescription ?? "";
+                }
+                workspaces = new List<Dictionary<string, object>>();
                 var byProj = AgentStore.Sessions.GroupBy(x => x.ProjectPath ?? "__general__");
                 foreach (var grp in byProj)
                 {
                     string gPath = grp.Key;
                     string gName = gPath == "__general__" ? "General" : Path.GetFileName(gPath.TrimEnd('\\'));
-                    var gLang = DetectWorkspaceLang(gPath == "__general__" ? null : gPath);
                     workspaces.Add(new Dictionary<string, object> {
                         { "id", gPath }, { "name", gName }, { "path", gPath },
-                        { "lang", gLang.Item1 }, { "langLabel", gLang.Item2 },
                         { "active", string.Equals(gPath, ws ?? "__general__", StringComparison.OrdinalIgnoreCase) },
                         { "chatCount", grp.Count() },
                         { "chats", grp.Take(30).Select(c => new Dictionary<string, object> {
@@ -1960,88 +2108,93 @@ namespace MicroCode.Views
                 }
                 if (!string.IsNullOrEmpty(ws) && !workspaces.Any(x => string.Equals(Convert.ToString(x["path"]), ws, StringComparison.OrdinalIgnoreCase)))
                 {
-                    var wLang = DetectWorkspaceLang(ws);
                     workspaces.Insert(0, new Dictionary<string, object> {
                         { "id", ws }, { "name", Path.GetFileName(ws.TrimEnd('\\')) }, { "path", ws },
-                        { "lang", wLang.Item1 }, { "langLabel", wLang.Item2 }, { "active", true }, { "chatCount", 0 }, { "chats", new object[0] }
+                        { "active", true }, { "chatCount", 0 }, { "chats", new object[0] }
                     });
                 }
-                string activeWsKey = string.IsNullOrEmpty(ws) ? "__general__" : ws;
-                var scopedSessions = AgentStore.Sessions
-                    .Where(c => string.Equals(c.ProjectPath ?? "__general__", activeWsKey, StringComparison.OrdinalIgnoreCase))
+                string activeWsKey0 = string.IsNullOrEmpty(ws) ? "__general__" : ws;
+                scopedSessions = AgentStore.Sessions
+                    .Where(c => string.Equals(c.ProjectPath ?? "__general__", activeWsKey0, StringComparison.OrdinalIgnoreCase))
                     .Take(40)
                     .Select(c => new Dictionary<string, object> {
                         { "id", c.Id }, { "name", c.Name ?? "Chat" }, { "active", sess != null && c.Id == sess.Id }
                     }).ToList();
-
-                var activeLang = DetectWorkspaceLang(ws);
-                var detPorts = DetectActiveDevPorts();
-                int activeDevPort = detPorts.Count > 0 ? (int)detPorts[0]["port"] : 0;
-                bool hasLocalPrev = activeDevPort == 0 && HasLocalStaticPreview(ws);
-                string wsTitle = !string.IsNullOrEmpty(ws) ? Path.GetFileName(ws.TrimEnd('\\')) : "General";
-                string activeProvBrand = InferBrandIconId(AIConfig.Model, AIConfig.Provider);
-                string activeLabel = !string.IsNullOrEmpty(_remoteAcpAgentId)
+                activeProvBrand = InferBrandIconId(AIConfig.Model, AIConfig.Provider);
+                activeLabel = !string.IsNullOrEmpty(_remoteAcpAgentId)
                     ? ("ACP · " + _remoteAcpAgentId)
                     : (AIConfig.BadgeTitle + " · " + AIConfig.ModelDisplayName);
-                var d = new Dictionary<string, object> {
-                    { "macName", Environment.MachineName },
-                    { "os", "windows" },
-                    { "workspace", wsTitle },
-                    { "workspacePath", activeWsKey },
-                    { "workspaceLang", activeLang.Item1 },
-                    { "workspaceLangLabel", activeLang.Item2 },
-                    { "workspaceLangs", activeLang.Item3 },
-                    { "sessionTitle", sess != null ? (sess.Name ?? "Conversation") : "New Chat" },
-                    { "activeChatId", sess != null ? sess.Id : "" },
-                    { "modelLabel", activeLabel },
-                    { "providerId", activeProvBrand },
-                    { "previewReloadSeq", 0 },
-                    { "hasLocalPreview", hasLocalPrev },
-                    { "detectedPorts", detPorts },
-                    { "isLoading", isLoading },
-                    { "phase", isLoading ? "Running agent step…" : "Ready" },
-                    { "currentTool", "" },
-                    { "stepCount", sess != null && sess.Messages.Count > 0 ? sess.Messages.Last().Steps.Count : 0 },
-                    { "queueCount", av != null ? av.QueuedCount : 0 },
-                    { "workspaces", workspaces },
-                    { "sessions", scopedSessions },
-                    { "messages", msgs },
-                    { "macOnline", true },
-                    { "cloudMode", false },
-                    { "executionMode", "pc" }
-                };
-                if (activeDevPort > 0)
-                {
-                    d["activeDevPort"] = activeDevPort;
-                    d["webPreviewProxyURL"] = "/preview/" + activeDevPort + "/";
-                    if (LanIpAddress != "127.0.0.1") d["webPreviewLANURL"] = "http://" + LanIpAddress + ":" + activeDevPort + "/";
-                }
-                else if (hasLocalPrev)
-                {
-                    d["webPreviewProxyURL"] = "/preview/local/";
-                }
-                if (av != null && !string.IsNullOrEmpty(av.PendingApprovalToolName))
-                {
-                    d["pendingTool"] = new Dictionary<string, object> {
-                        { "id", "win-tool" }, { "toolName", av.PendingApprovalToolName }, { "description", av.PendingApprovalDescription ?? "" }, { "risk", "moderate" }
-                    };
-                }
-                var pendingPlan = sess != null ? sess.Messages.LastOrDefault(x => x.PlanState == "pending") : null;
-                if (pendingPlan != null)
-                {
-                    d["plan"] = new Dictionary<string, object> { { "state", "pending" }, { "title", sess.Name ?? "Implementation Plan" }, { "summary", "" }, { "totalSteps", 1 }, { "completedSteps", 0 } };
-                }
-                var lastMsg = msgs.Count > 0 ? msgs[msgs.Count - 1] : null;
-                fpOut = (ws ?? "") + "|" + (sess != null ? sess.Id : "") + "|" + msgs.Count + "|" + (lastMsg != null ? Convert.ToString(lastMsg["content"]).Length.ToString() : "0") + "|" + isLoading + "|" + (av != null ? av.PendingApprovalToolName : "") + "|" + activeDevPort;
-                return d;
             };
             var app = Application.Current;
             if (app != null && !app.Dispatcher.CheckAccess())
-                app.Dispatcher.Invoke(() => { res = build(); });
+                app.Dispatcher.Invoke(snapshotUi);
             else
-                res = build();
-            fp = fpOut;
-            return res ?? new Dictionary<string, object>();
+                snapshotUi();
+
+            foreach (var wItem in workspaces)
+            {
+                string wp = Convert.ToString(wItem["path"]);
+                var gInfo = GetCachedWorkspaceInfo(wp == "__general__" ? null : wp).Item1;
+                wItem["lang"] = gInfo.Item1;
+                wItem["langLabel"] = gInfo.Item2;
+            }
+            string activeWsKey = string.IsNullOrEmpty(ws) ? "__general__" : ws;
+            var activeWsInfo = GetCachedWorkspaceInfo(ws);
+            var activeLang = activeWsInfo.Item1;
+            var detPorts = GetCachedActiveDevPorts();
+            int activeDevPort = detPorts.Count > 0 ? (int)detPorts[0]["port"] : 0;
+            bool hasLocalPrev = activeDevPort == 0 && activeWsInfo.Item2;
+            string wsTitle = !string.IsNullOrEmpty(ws) ? Path.GetFileName(ws.TrimEnd('\\')) : "General";
+            var d = new Dictionary<string, object> {
+                { "macName", Environment.MachineName },
+                { "os", "windows" },
+                { "workspace", wsTitle },
+                { "workspacePath", activeWsKey },
+                { "workspaceLang", activeLang.Item1 },
+                { "workspaceLangLabel", activeLang.Item2 },
+                { "workspaceLangs", activeLang.Item3 },
+                { "sessionTitle", sessTitle },
+                { "activeChatId", sessId },
+                { "modelLabel", activeLabel },
+                { "providerId", activeProvBrand },
+                { "previewReloadSeq", 0 },
+                { "hasLocalPreview", hasLocalPrev },
+                { "detectedPorts", detPorts },
+                { "isLoading", isLoading },
+                { "phase", isLoading ? "Running agent step…" : "Ready" },
+                { "currentTool", "" },
+                { "stepCount", stepCount },
+                { "queueCount", queueCount },
+                { "workspaces", workspaces },
+                { "sessions", scopedSessions },
+                { "messages", msgs },
+                { "macOnline", true },
+                { "cloudMode", false },
+                { "executionMode", "pc" }
+            };
+            if (activeDevPort > 0)
+            {
+                d["activeDevPort"] = activeDevPort;
+                d["webPreviewProxyURL"] = "/preview/" + activeDevPort + "/";
+                if (LanIpAddress != "127.0.0.1") d["webPreviewLANURL"] = "http://" + LanIpAddress + ":" + activeDevPort + "/";
+            }
+            else if (hasLocalPrev)
+            {
+                d["webPreviewProxyURL"] = "/preview/local/";
+            }
+            if (!string.IsNullOrEmpty(pendingToolName))
+            {
+                d["pendingTool"] = new Dictionary<string, object> {
+                    { "id", "win-tool" }, { "toolName", pendingToolName }, { "description", pendingToolDesc ?? "" }, { "risk", "moderate" }
+                };
+            }
+            if (hasPendingPlan)
+            {
+                d["plan"] = new Dictionary<string, object> { { "state", "pending" }, { "title", sessTitle }, { "summary", "" }, { "totalSteps", 1 }, { "completedSteps", 0 } };
+            }
+            var lastMsg = msgs.Count > 0 ? msgs[msgs.Count - 1] : null;
+            fp = (ws ?? "") + "|" + sessId + "|" + msgs.Count + "|" + (lastMsg != null ? Convert.ToString(lastMsg["content"]).Length.ToString() : "0") + "|" + isLoading + "|" + (pendingToolName ?? "") + "|" + activeDevPort;
+            return d;
         }
 
         List<Dictionary<string, object>> BuildAvailableModels()
@@ -2264,6 +2417,22 @@ namespace MicroCode.Views
             return results;
         }
 
+        static bool IsSafeChildPath(string rootDir, string candidateFull)
+        {
+            try
+            {
+                string normRoot = Path.GetFullPath(rootDir).TrimEnd('\\', '/') + "\\";
+                string normFull = Path.GetFullPath(candidateFull);
+                if (!normFull.StartsWith(normRoot, StringComparison.OrdinalIgnoreCase)) return false;
+                if (!File.Exists(normFull)) return false;
+                string realRoot = (AcpNativePath.FinalPath(normRoot.TrimEnd('\\')) ?? normRoot.TrimEnd('\\')).TrimEnd('\\', '/') + "\\";
+                string realFull = AcpNativePath.FinalPath(normFull);
+                if (realFull != null && !realFull.StartsWith(realRoot, StringComparison.OrdinalIgnoreCase)) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
         Dictionary<string, object> ReadWorkspaceFileSafe(string rel)
         {
             string ws = AppState.Shared.WorkspaceFolder;
@@ -2272,7 +2441,7 @@ namespace MicroCode.Views
             try
             {
                 string full = Path.GetFullPath(Path.Combine(ws, rel.Replace('/', '\\')));
-                if (!full.StartsWith(Path.GetFullPath(ws), StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+                if (!IsSafeChildPath(ws, full))
                     return new Dictionary<string, object> { { "ok", false }, { "error", "File not found" } };
                 var fi = new FileInfo(full);
                 if (fi.Length > 256 * 1024) return new Dictionary<string, object> { { "ok", false }, { "error", "File too large (" + (fi.Length / 1024) + " KB)" } };
@@ -2313,35 +2482,38 @@ namespace MicroCode.Views
         Dictionary<string, object> HandleGitDiff(string relPath, bool staged)
         {
             string ws = AppState.Shared.WorkspaceFolder ?? Environment.CurrentDirectory;
-            string flag = staged ? "diff --cached" : "diff";
-            string args = string.IsNullOrEmpty(relPath) ? flag : (flag + " -- \"" + relPath.Replace("\"", "") + "\"");
-            return new Dictionary<string, object> { { "ok", true }, { "diff", RunProcess("git", args, ws) } };
+            var args = new List<string> { "diff" };
+            if (staged) args.Add("--cached");
+            if (!string.IsNullOrEmpty(relPath)) { args.Add("--"); args.Add(relPath); }
+            return new Dictionary<string, object> { { "ok", true }, { "diff", RunProcessArgs("git", args, ws, null) } };
         }
 
         Dictionary<string, object> HandleGitAction(string action, Dictionary<string, object> body)
         {
             string ws = AppState.Shared.WorkspaceFolder;
             if (string.IsNullOrEmpty(ws)) return new Dictionary<string, object> { { "ok", false }, { "error", "No workspace" } };
-            string targetPath = (DJ.Str(body, "path") ?? "").Replace("\"", "");
+            string targetPath = (DJ.Str(body, "path") ?? "").Trim();
             string outText = "";
-            if (action == "pull") outText = RunProcess("git", "pull", ws);
-            else if (action == "push") outText = RunProcess("git", "push", ws);
-            else if (action == "stage_all") outText = RunProcess("git", "add -A", ws);
-            else if (action == "stage" && targetPath.Length > 0) outText = RunProcess("git", "add -- \"" + targetPath + "\"", ws);
-            else if (action == "unstage" && targetPath.Length > 0) outText = RunProcess("git", "reset HEAD -- \"" + targetPath + "\"", ws);
-            else if (action == "revert" && targetPath.Length > 0) outText = RunProcess("git", "checkout -- \"" + targetPath + "\"", ws);
+            if (action == "pull") outText = RunProcessArgs("git", new[] { "pull" }, ws, null);
+            else if (action == "push") outText = RunProcessArgs("git", new[] { "push" }, ws, null);
+            else if (action == "stage_all") outText = RunProcessArgs("git", new[] { "add", "-A" }, ws, null);
+            else if (action == "stage" && targetPath.Length > 0) outText = RunProcessArgs("git", new[] { "add", "--", targetPath }, ws, null);
+            else if (action == "unstage" && targetPath.Length > 0) outText = RunProcessArgs("git", new[] { "reset", "HEAD", "--", targetPath }, ws, null);
+            else if (action == "revert" && targetPath.Length > 0) outText = RunProcessArgs("git", new[] { "checkout", "--", targetPath }, ws, null);
             else if (action == "ai-message")
             {
-                string st = RunProcess("git", "status --short", ws).Trim();
+                string st = RunProcessArgs("git", new[] { "status", "--short" }, ws, null).Trim();
                 int count = st.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Length;
                 string suggested = count == 0 ? "chore: update workspace" : ("chore: update " + count + " workspace file" + (count == 1 ? "" : "s"));
                 return new Dictionary<string, object> { { "ok", true }, { "message", suggested } };
             }
             else if (action == "commit")
             {
-                string msg = (DJ.Str(body, "message") ?? "Update from Mobile Connect").Replace("\"", "\\\"");
-                RunProcess("git", "add -A", ws);
-                outText = RunProcess("git", "commit -m \"" + msg + "\"", ws);
+                string msg = DJ.Str(body, "message");
+                if (string.IsNullOrWhiteSpace(msg)) msg = "Update from Mobile Connect";
+                RunProcessArgs("git", new[] { "add", "-A" }, ws, null);
+                // Pass commit message over stdin (`git commit -F -`) to eliminate all shell/argv injection.
+                outText = RunProcessArgs("git", new[] { "commit", "-F", "-" }, ws, msg);
             }
             return new Dictionary<string, object> { { "ok", true }, { "message", string.IsNullOrEmpty(outText) ? ("git " + action + " completed.") : outText }, { "output", outText } };
         }
@@ -2459,7 +2631,7 @@ namespace MicroCode.Views
                     }
                     if (rel.Length == 0) rel = "index.html";
                     string full = Path.GetFullPath(Path.Combine(baseDir, rel.Replace('/', '\\')));
-                    if (full.StartsWith(Path.GetFullPath(ws), StringComparison.OrdinalIgnoreCase) && File.Exists(full))
+                    if (IsSafeChildPath(ws, full))
                         return MakeHttp("200 OK", MimeFromExt(full), File.ReadAllBytes(full));
                 }
                 return MakeHttp("404 Not Found", "text/plain", Encoding.UTF8.GetBytes("No local index.html"));
@@ -2467,14 +2639,26 @@ namespace MicroCode.Views
             int port;
             if (!int.TryParse(targetSeg, out port) || port < 1 || port > 65535)
                 return MakeHttp("400 Bad Request", "text/plain", Encoding.UTF8.GetBytes("Invalid port"));
+            if (IsBlockedPreviewPort(port))
+                return MakeHttp("403 Forbidden", "text/plain", Encoding.UTF8.GetBytes("Reserved port blocked"));
+            var activePorts = DetectActiveDevPorts();
+            int devServerPort = ActiveDevServerPort();
+            bool allowedPort = (devServerPort > 0 && port == devServerPort) || activePorts.Any(p => (int)p["port"] == port);
+            if (!allowedPort)
+                return MakeHttp("403 Forbidden", "text/plain", Encoding.UTF8.GetBytes("Preview port is not an active dev server"));
             try
             {
-                var req = new HttpRequestMessage(new HttpMethod(method), "http://127.0.0.1:" + port + sub);
-                if (body != null && body.Length > 0 && method != "GET" && method != "HEAD") req.Content = new ByteArrayContent(body);
-                var resp = LoopHttp.SendAsync(req).Result;
-                var b = resp.Content.ReadAsByteArrayAsync().Result;
-                string ct = resp.Content.Headers.ContentType != null ? resp.Content.Headers.ContentType.ToString() : "application/octet-stream";
-                return MakeHttp(((int)resp.StatusCode) + " " + resp.ReasonPhrase, ct, b);
+                using (var req = new HttpRequestMessage(new HttpMethod(method), "http://127.0.0.1:" + port + sub))
+                {
+                    req.Headers.TryAddWithoutValidation("X-Dotmini-Relay", "1");
+                    if (body != null && body.Length > 0 && method != "GET" && method != "HEAD") req.Content = new ByteArrayContent(body);
+                    using (var resp = LoopHttp.SendAsync(req).Result)
+                    {
+                        var b = resp.Content.ReadAsByteArrayAsync().Result;
+                        string ct = resp.Content.Headers.ContentType != null ? resp.Content.Headers.ContentType.ToString() : "application/octet-stream";
+                        return MakeHttp(((int)resp.StatusCode) + " " + resp.ReasonPhrase, ct, b);
+                    }
+                }
             }
             catch (Exception ex) { return MakeHttp("502 Bad Gateway", "text/plain", Encoding.UTF8.GetBytes(ex.GetBaseException().Message)); }
         }
@@ -2487,30 +2671,78 @@ namespace MicroCode.Views
             return RunProcessWithExit(file, args, cwd, out unused);
         }
 
+        static string RunProcessArgs(string file, IEnumerable<string> argList, string cwd, string stdinText)
+        {
+            int unused;
+            return RunProcessInternal(file, null, argList, cwd, stdinText, out unused);
+        }
+
         static string RunProcessWithExit(string file, string args, string cwd, out int exitCode)
+        {
+            return RunProcessInternal(file, args, null, cwd, null, out exitCode);
+        }
+
+        static string RunProcessInternal(string file, string rawArgs, IEnumerable<string> argList, string cwd, string stdinText, out int exitCode)
         {
             exitCode = -1;
             try
             {
-                var psi = new ProcessStartInfo(file, args)
+                var psi = new ProcessStartInfo
                 {
+                    FileName = file,
                     WorkingDirectory = cwd,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
+                    RedirectStandardInput = stdinText != null,
                     CreateNoWindow = true,
                     StandardOutputEncoding = Encoding.UTF8,
                     StandardErrorEncoding = Encoding.UTF8
                 };
+                if (argList != null)
+                {
+#if NET8_0_OR_GREATER
+                    foreach (var a in argList) psi.ArgumentList.Add(a ?? "");
+#else
+                    psi.Arguments = string.Join(" ", argList.Select(a => McpConnection.Quote(a ?? "")));
+#endif
+                }
+                else
+                {
+                    psi.Arguments = rawArgs ?? "";
+                }
                 string freshPath = AgentRunner.BuildWindowsShellPath();
                 if (!string.IsNullOrEmpty(freshPath)) psi.EnvironmentVariables["PATH"] = freshPath;
                 using (var p = Process.Start(psi))
                 {
+                    if (stdinText != null)
+                    {
+                        try
+                        {
+                            using (var sw = new StreamWriter(p.StandardInput.BaseStream, new UTF8Encoding(false)))
+                                sw.Write(stdinText);
+                        }
+                        catch { }
+                    }
                     var o = p.StandardOutput.ReadToEndAsync();
                     var e = p.StandardError.ReadToEndAsync();
-                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return "Command timed out after 15s."; }
+                    if (!p.WaitForExit(15000))
+                    {
+                        try { p.Kill(); } catch { }
+                        try { p.StandardOutput.Close(); } catch { }
+                        try { p.StandardError.Close(); } catch { }
+                        return "Command timed out after 15s.";
+                    }
                     exitCode = p.ExitCode;
-                    return (o.Result + (e.Result.Length > 0 ? "\n" + e.Result : "")).Trim();
+                    if (!Task.WhenAll(o, e).Wait(1500))
+                    {
+                        try { p.StandardOutput.Close(); } catch { }
+                        try { p.StandardError.Close(); } catch { }
+                        try { Task.WhenAll(o, e).Wait(250); } catch { }
+                    }
+                    string so = o.Status == TaskStatus.RanToCompletion ? (o.Result ?? "") : "";
+                    string se = e.Status == TaskStatus.RanToCompletion ? (e.Result ?? "") : "";
+                    return (so + (se.Length > 0 ? "\n" + se : "")).Trim();
                 }
             }
             catch (Exception ex) { return ex.Message; }

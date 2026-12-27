@@ -674,7 +674,19 @@ namespace MicroCode.Views
                     {
                         if (p != null)
                         {
-                            if (!p.WaitForExit(20000)) { try { p.Kill(); } catch { } }
+                            var outTask = p.StandardOutput.ReadToEndAsync();
+                            var errTask = p.StandardError.ReadToEndAsync();
+                            if (!p.WaitForExit(20000))
+                            {
+                                try { p.Kill(); } catch { }
+                                try { p.StandardOutput.Close(); } catch { }
+                                try { p.StandardError.Close(); } catch { }
+                            }
+                            else if (!System.Threading.Tasks.Task.WhenAll(outTask, errTask).Wait(1000))
+                            {
+                                try { p.StandardOutput.Close(); } catch { }
+                                try { p.StandardError.Close(); } catch { }
+                            }
                             if (File.Exists(tmpPdf) && new FileInfo(tmpPdf).Length > 512) renderedByEdge = true;
                         }
                     }

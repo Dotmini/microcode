@@ -1041,6 +1041,8 @@ final class MacLLMServer: ObservableObject {
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        // SECURITY [SEC-05]: Bind strictly to loopback so macLLM (:11436) is never reachable on 0.0.0.0 / LAN.
+        params.requiredInterfaceType = .loopback
 
         guard let nwPort = NWEndpoint.Port(rawValue: port),
               let newListener = try? NWListener(using: params, on: nwPort) else {
@@ -1254,8 +1256,9 @@ final class MacLLMServer: ObservableObject {
                     return
                 }
                 let bodyData = buffer.subdata(in: bodyStart..<min(buffer.count, bodyStart + expectedBodyLength))
+                let remoteIP = Self.extractRemoteIP(from: connection)
                 Task.detached(priority: .userInitiated) {
-                    await self.routeHTTPRequest(headerString: headerString, bodyData: bodyData, connection: connection)
+                    await self.routeHTTPRequest(headerString: headerString, bodyData: bodyData, remoteIP: remoteIP, connection: connection)
                 }
             } else if !isComplete && buffer.count < 1_048_576 {
                 self.receiveHTTPRequest(on: connection, accumulated: buffer)
@@ -1263,6 +1266,13 @@ final class MacLLMServer: ObservableObject {
                 connection.cancel()
             }
         }
+    }
+
+    nonisolated private static func extractRemoteIP(from connection: NWConnection) -> String {
+        if case .hostPort(let host, _) = connection.endpoint {
+            return "\(host)".components(separatedBy: "%").first ?? ""
+        }
+        return ""
     }
 
     nonisolated private static func parseContentLength(from header: String) -> Int {
@@ -1276,8 +1286,8 @@ final class MacLLMServer: ObservableObject {
         return 0
     }
 
-    nonisolated private func routeHTTPRequest(headerString: String, bodyData: Data, connection: NWConnection) async {
-        let lines = headerString.split(separator: "\r\n")
+    nonisolated private func routeHTTPRequest(headerString: String, bodyData: Data, remoteIP: String, connection: NWConnection) async {
+        let lines = headerString.components(separatedBy: "\r\n")
         guard let firstLine = lines.first else {
             connection.cancel()
             return
@@ -1286,6 +1296,23 @@ final class MacLLMServer: ObservableObject {
         let method = parts.count > 0 ? String(parts[0]).uppercased() : "GET"
         let rawPath = parts.count > 1 ? String(parts[1]) : "/"
         let cleanPath = rawPath.components(separatedBy: "?").first ?? "/"
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+                let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                headers[key] = value
+            }
+        }
+
+        // SECURITY [SEC-05]: Enforce LocalServerTrust (loopback IP, loopback Host, no forwarding headers, no cross-origin web pages).
+        guard LocalServerTrust.isTrustedLocalRequest(remoteIP: remoteIP, headers: headers) else {
+            sendJSONResponse(connection: connection, statusCode: 403, jsonObject: [
+                "error": ["message": "Forbidden: macLLM accepts trusted local loopback requests only.", "type": "permission_error"]
+            ])
+            return
+        }
 
         if method == "OPTIONS" {
             sendJSONResponse(connection: connection, statusCode: 204, jsonObject: [:])
@@ -1595,7 +1622,6 @@ final class MacLLMServer: ObservableObject {
             "Server: macLLM/1.0 (Apple-Metal-PagedAttention)",
             "X-MacLLM-Engine: Metal-PagedAttention-v1",
             "X-MacLLM-Seq-ID: \(seqId)",
-            "Access-Control-Allow-Origin: *",
             "\r\n"
         ].joined(separator: "\r\n")
 
@@ -1736,7 +1762,6 @@ final class MacLLMServer: ObservableObject {
             "Server: macLLM/1.0 (Apple-Metal-PagedAttention)",
             "X-MacLLM-Engine: Metal-PagedAttention-v1",
             "X-MacLLM-Prefix-Cache: HIT",
-            "Access-Control-Allow-Origin: *",
             "\r\n"
         ].joined(separator: "\r\n")
 
@@ -1838,6 +1863,7 @@ final class MacLLMServer: ObservableObject {
             case 200: return "OK"
             case 204: return "No Content"
             case 400: return "Bad Request"
+            case 403: return "Forbidden"
             case 404: return "Not Found"
             case 502: return "Bad Gateway"
             case 503: return "Service Unavailable"
@@ -1850,9 +1876,6 @@ final class MacLLMServer: ObservableObject {
             "Content-Length: \(body.count)",
             "Server: macLLM/1.0 (Apple-Metal-PagedAttention)",
             "X-MacLLM-Engine: Metal-PagedAttention-v1",
-            "Access-Control-Allow-Origin: *",
-            "Access-Control-Allow-Headers: Content-Type, Authorization",
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS",
             "Connection: close",
             "\r\n"
         ].joined(separator: "\r\n")

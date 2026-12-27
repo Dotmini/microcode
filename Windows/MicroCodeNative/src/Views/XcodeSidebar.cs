@@ -16,8 +16,16 @@ using MicroCode.UI;
 
 namespace MicroCode.Views
 {
-    public class XcodeSidebar : Grid
+    public class XcodeSidebar : Grid, IDisposable
     {
+        public void Dispose()
+        {
+            _app.Changed -= OnChanged;
+            try { if (_searchDebounce != null) _searchDebounce.Stop(); } catch { }
+            try { if (_searchCts != null) _searchCts.Cancel(); } catch { }
+            try { if (_searchCts != null) _searchCts.Dispose(); } catch { }
+            _searchCts = null;
+        }
         enum Tab { Project, SourceControl, Search, Issues }
         readonly AppState _app;
         Tab _tab = Tab.Project;
@@ -646,12 +654,25 @@ namespace MicroCode.Views
             {
                 using (var p = Process.Start(new ProcessStartInfo("git", args) { WorkingDirectory = cwd, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 }))
                 {
-                    var errTask = System.Threading.Tasks.Task.Run(() => { try { return p.StandardError.ReadToEnd(); } catch { return ""; } });
-                    string stdout = "";
-                    try { stdout = p.StandardOutput.ReadToEnd(); } catch { }
-                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return "git timed out"; }
-                    string stderr = errTask.Wait(2000) ? errTask.Result : "";
-                    return (stdout + "\n" + stderr).Trim();
+                    if (p == null) return "";
+                    var outTask = p.StandardOutput.ReadToEndAsync();
+                    var errTask = p.StandardError.ReadToEndAsync();
+                    if (!p.WaitForExit(15000))
+                    {
+                        try { p.Kill(); } catch { }
+                        try { p.StandardOutput.Close(); } catch { }
+                        try { p.StandardError.Close(); } catch { }
+                        return "git timed out";
+                    }
+                    if (!System.Threading.Tasks.Task.WhenAll(outTask, errTask).Wait(1500))
+                    {
+                        try { p.StandardOutput.Close(); } catch { }
+                        try { p.StandardError.Close(); } catch { }
+                        try { System.Threading.Tasks.Task.WhenAll(outTask, errTask).Wait(250); } catch { }
+                    }
+                    string stdout = outTask.Status == System.Threading.Tasks.TaskStatus.RanToCompletion ? (outTask.Result ?? "") : "";
+                    string stderr = errTask.Status == System.Threading.Tasks.TaskStatus.RanToCompletion ? (errTask.Result ?? "") : "";
+                    return (stdout + (stderr.Length > 0 ? "\n" + stderr : "")).Trim();
                 }
             }
             catch (Exception ex) { return ex.Message; }
@@ -663,12 +684,23 @@ namespace MicroCode.Views
             {
                 using (var p = Process.Start(new ProcessStartInfo("git", args) { WorkingDirectory = cwd, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 }))
                 {
-                    var errTask = System.Threading.Tasks.Task.Run(() => { try { return p.StandardError.ReadToEnd(); } catch { return ""; } });
-                    string stdout = "";
-                    try { stdout = p.StandardOutput.ReadToEnd(); } catch { }
-                    if (!p.WaitForExit(5000)) { try { p.Kill(); } catch { } return ""; }
-                    errTask.Wait(500);
-                    return stdout;
+                    if (p == null) return "";
+                    var outTask = p.StandardOutput.ReadToEndAsync();
+                    var errTask = p.StandardError.ReadToEndAsync();
+                    if (!p.WaitForExit(5000))
+                    {
+                        try { p.Kill(); } catch { }
+                        try { p.StandardOutput.Close(); } catch { }
+                        try { p.StandardError.Close(); } catch { }
+                        return "";
+                    }
+                    if (!System.Threading.Tasks.Task.WhenAll(outTask, errTask).Wait(1000))
+                    {
+                        try { p.StandardOutput.Close(); } catch { }
+                        try { p.StandardError.Close(); } catch { }
+                        try { System.Threading.Tasks.Task.WhenAll(outTask, errTask).Wait(250); } catch { }
+                    }
+                    return outTask.Status == System.Threading.Tasks.TaskStatus.RanToCompletion ? (outTask.Result ?? "") : "";
                 }
             }
             catch { return ""; }

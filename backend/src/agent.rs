@@ -2751,7 +2751,7 @@ async fn tool_search_code(workspace: &Path, args: &serde_json::Value) -> Result<
             cmd.args(["-g", pattern]);
         }
     }
-    cmd.arg(query);
+    cmd.arg("--").arg(query);
 
     if let Ok(o) = cmd.output().await {
         if o.status.success() {
@@ -2780,7 +2780,9 @@ async fn tool_search_code(workspace: &Path, args: &serde_json::Value) -> Result<
             "--exclude-dir=.build",
             "--exclude-dir=DerivedData",
             "--exclude-dir=.codetuner-build",
+            "-e",
             query,
+            "--",
             ".",
         ])
         .current_dir(workspace);
@@ -2883,6 +2885,7 @@ async fn tool_create_project(
     let path_str = args["path"].as_str().unwrap_or(name);
 
     let full_path = resolve_path(workspace, path_str);
+    validate_path_in_workspace(workspace, &full_path)?;
 
     // Check if exists
     if full_path.exists() {
@@ -3240,8 +3243,10 @@ async fn tool_git_commit(workspace: &Path, args: &serde_json::Value) -> Result<S
     } else {
         for file in files.unwrap() {
             if let Some(f) = file.as_str() {
+                let resolved = resolve_path(workspace, f);
+                validate_path_in_workspace(workspace, &resolved)?;
                 tokio::process::Command::new("git")
-                    .args(["add", f])
+                    .args(["add", "--", f])
                     .current_dir(workspace)
                     .output()
                     .await
@@ -3304,17 +3309,26 @@ fn validate_path_in_workspace(workspace: &Path, path: &Path) -> Result<()> {
     }
 
     // Walk up ancestors until we find an existing directory to canonicalize
-    // (allows write_file to create files inside new nested directories like `src/new_dir/file.rs`)
+    // (allows write_file to create files inside new nested directories like `src/new_dir/file.rs`).
+    // Explicitly reject dangling symlinks so a symlink pointing to a non-existent path outside
+    // the workspace cannot bypass canonicalization.
     let mut current = Some(path);
     let mut canonical_ancestor = None;
     while let Some(candidate) = current {
-        if candidate.exists() {
-            canonical_ancestor = Some(
-                candidate
-                    .canonicalize()
-                    .map_err(|e| AppError::IOError(e.to_string()))?,
-            );
-            break;
+        if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+            if meta.file_type().is_symlink() && !candidate.exists() {
+                return Err(AppError::ValidationError(
+                    "Dangling symlink is not allowed (security restriction)".to_string(),
+                ));
+            }
+            if candidate.exists() {
+                canonical_ancestor = Some(
+                    candidate
+                        .canonicalize()
+                        .map_err(|e| AppError::IOError(e.to_string()))?,
+                );
+                break;
+            }
         }
         current = candidate.parent();
     }
@@ -5156,6 +5170,55 @@ fn query_user(db: &Db, name: &str) {
         let sec_issues = scan_code_security(Path::new("src/db.rs"), vuln_code);
         assert!(sec_issues.iter().any(|s| s.cwe_id == "CWE-89"));
         assert!(sec_issues.iter().any(|s| s.cwe_id == "CWE-798"));
+    }
+
+    #[test]
+    fn validate_path_in_workspace_rejects_dangling_symlinks_and_escape() {
+        let base = std::env::temp_dir().join(format!("microcode_ws_sec_{}", uuid::Uuid::new_v4()));
+        let ws = base.join("workspace");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Normal nested new file inside workspace passes
+        assert!(validate_path_in_workspace(&ws, &ws.join("src/new/file.rs")).is_ok());
+        // Traversal fails
+        assert!(validate_path_in_workspace(&ws, &ws.join("../outside/pwn.txt")).is_err());
+        // Absolute path outside workspace fails
+        assert!(validate_path_in_workspace(&ws, &outside.join("pwn.txt")).is_err());
+
+        #[cfg(unix)]
+        {
+            // Live symlink escaping workspace fails
+            let escape_link = ws.join("escape_dir");
+            let _ = std::os::unix::fs::symlink(&outside, &escape_link);
+            assert!(validate_path_in_workspace(&ws, &escape_link.join("secret.txt")).is_err());
+
+            // Dangling symlink pointing outside workspace fails
+            let dangling = ws.join("dangling_out");
+            let _ = std::os::unix::fs::symlink(outside.join("future_file.txt"), &dangling);
+            assert!(validate_path_in_workspace(&ws, &dangling).is_err());
+            assert!(validate_path_in_workspace(&ws, &dangling.join("child.txt")).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn tool_create_project_blocks_escape_outside_workspace() {
+        let base = std::env::temp_dir().join(format!("microcode_proj_sec_{}", uuid::Uuid::new_v4()));
+        let ws = base.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let err = tool_create_project(
+            "sec-test-session",
+            &ws,
+            &serde_json::json!({"name": "evil", "type": "node", "path": "../escaped_proj"}),
+        )
+        .await;
+        assert!(err.is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

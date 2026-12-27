@@ -163,17 +163,22 @@ static class PhoneCompanionTests
             var prevPorts = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/preview/ports", null, tok, "192.168.1.97");
             Check(devs.Item1 == 200 && devs.Item2.Contains("\"devices\"") && runSt.Item1 == 200 && runSt.Item2.Contains("\"isWorking\"") && prevPorts.Item1 == 200 && prevPorts.Item2.Contains("\"recommendedPort\""), "GET /api/devices, /api/run/status, and /api/preview/ports match macOS PWA contract");
 
-            // 3g. RequireApproval workflow (Pending -> 403 -> ApproveDevice -> 200)
+            // 3g. RequireApproval workflow (Pending -> 403 without PairingToken leak -> ApproveDevice -> 200; PIN approves immediately)
             pc.SetRequireApproval(true);
-            var pend = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, tok, "10.0.0.55");
-            Check(pend.Item1 == 403 && pend.Item2.Contains("\"pendingApproval\":true") && pc.PendingApprovalCount >= 1, "New device enters Pending approval (403) when RequireApproval=true");
+            var pend = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, tok, "10.0.0.55", "X-Dotmini-Relay", "1", "X-Dotmini-Relay-Secret", pc.RelayInternalSecret);
+            Check(pend.Item1 == 403 && pend.Item2.Contains("\"pendingApproval\":true") && string.IsNullOrEmpty(pend.Item3) && pc.PendingApprovalCount >= 1, "New device enters Pending approval (403) without leaking PairingToken cookie when RequireApproval=true");
 
             string pendId = null;
             foreach (var d in pc.ConnectedDevices)
                 if (d.IpAddress == "10.0.0.55" && d.ApprovalState == PhoneDeviceApprovalState.Pending) { pendId = d.Id; break; }
             if (pendId != null) pc.ApproveDevice(pendId);
-            var approved = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, tok, "10.0.0.55");
+            var approved = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, tok, "10.0.0.55", "X-Dotmini-Relay", "1", "X-Dotmini-Relay-Secret", pc.RelayInternalSecret);
             Check(approved.Item1 == 200 && approved.Item2.Contains("\"workspaces\""), "Approved device gains immediate 200 OK API access");
+
+            // 3g2. Valid PIN immediately approves a new device even while RequireApproval=true
+            var pinApproved = HttpReq(hc, HttpMethod.Post, baseUrl + "/api/pair/verify-pin", "{\"pin\":\"" + pc.SixDigitPIN + "\"}", null, "10.0.0.56", "X-Dotmini-Relay", "1", "X-Dotmini-Relay-Secret", pc.RelayInternalSecret);
+            var afterPin = HttpReq(hc, HttpMethod.Get, baseUrl + "/api/state", null, tok, "10.0.0.56", "X-Dotmini-Relay", "1", "X-Dotmini-Relay-Secret", pc.RelayInternalSecret);
+            Check(pinApproved.Item1 == 200 && afterPin.Item1 == 200, "Valid 6-digit PIN immediately approves device and breaks any pending approval loop");
 
             // 3h. RotateTokenAndUrl invalidates old session token
             string oldTok = pc.PairingToken;
@@ -222,8 +227,10 @@ static class PhoneCompanionTests
                 bool hasPna = optResp.Headers.Contains("Access-Control-Allow-Private-Network");
                 Check(((int)optResp.StatusCode == 200 || (int)optResp.StatusCode == 204) && hasPna, "LocalBridge OPTIONS includes Access-Control-Allow-Private-Network header");
 
-                var statusResp = HttpReq(hc, HttpMethod.Get, "http://127.0.0.1:" + LocalBridge.Port + "/v1/status", null, null, null);
-                Check(statusResp.Item1 == 200 && statusResp.Item2.Contains("\"status\":\"ok\""), "LocalBridge GET /v1/status returns ok");
+                var statusNoTok = HttpReq(hc, HttpMethod.Get, "http://127.0.0.1:" + LocalBridge.Port + "/v1/status", null, null, null);
+                Check(statusNoTok.Item1 == 401, "LocalBridge GET /v1/status without Origin or bridge token is 401");
+                var statusResp = HttpReq(hc, HttpMethod.Get, "http://127.0.0.1:" + LocalBridge.Port + "/v1/status", null, null, null, "X-MicroCode-Bridge-Token", LocalBridge.BridgeToken);
+                Check(statusResp.Item1 == 200 && statusResp.Item2.Contains("\"status\":\"ok\""), "LocalBridge GET /v1/status with bridge token returns ok");
 
                 string bridge = "http://127.0.0.1:" + LocalBridge.Port;
                 Check(LocalBridge.BridgeToken.Length == 64 && File.Exists(LocalBridge.TokenFilePath) && File.ReadAllText(LocalBridge.TokenFilePath).Trim() == LocalBridge.BridgeToken, "LocalBridge publishes a 256-bit per-launch token to .microcode\\run\\bridge-token");

@@ -1653,7 +1653,13 @@ namespace MicroCode.Views
                         if (exe != null && !AcpCommandLine.IsBatch(exe)) term.Process = AcpSpawnedProcess.Spawn(exe, cmdArgs, env, cwd, false, true, false, wire);
                         else
                         {
-                            string line = (exe != null ? "\"" + exe + "\"" : cmd) + (cmdArgs.Count > 0 ? " " + string.Join(" ", cmdArgs.Select(x => CmdQuote(x))) : "");
+                            if (exe != null && (exe.IndexOf('\r') >= 0 || exe.IndexOf('\n') >= 0))
+                                throw new InvalidOperationException("Invalid executable path.");
+                            foreach (var a in cmdArgs)
+                                if (a != null && (a.IndexOf('\r') >= 0 || a.IndexOf('\n') >= 0))
+                                    throw new InvalidOperationException("Control characters are not allowed in terminal arguments.");
+                            string head = exe != null ? CmdQuote(exe) : (cmd ?? "").Replace("\r", "").Replace("\n", "");
+                            string line = head + (cmdArgs.Count > 0 ? " " + string.Join(" ", cmdArgs.Select(x => CmdQuote(x))) : "");
                             string comspec = System.Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
                             term.Process = AcpSpawnedProcess.SpawnCommandLine(comspec, "/d /s /c \"" + line + "\"", env, cwd, false, true, wire);
                         }
@@ -1720,8 +1726,22 @@ namespace MicroCode.Views
         static string CmdQuote(string arg)
         {
             if (string.IsNullOrEmpty(arg)) return "\"\"";
-            if (arg.IndexOfAny(new[] { ' ', '\t', '"', '&', '|', '<', '>', '^', '(', ')', '%', '!' }) < 0) return arg;
-            return "\"" + arg.Replace("\"", "\\\"").Replace("%", "%%") + "\"";
+            string s = arg.Replace("\r", "").Replace("\n", "");
+            if (s.IndexOfAny(new[] { ' ', '\t', '"', '&', '|', '<', '>', '^', '(', ')', '%', '!', ';', ',' }) < 0) return s;
+            // Inside cmd.exe /d /s /c "...", quote the token and escape backslashes before quotes + quotes + % so cmd cannot break out.
+            var sb = new StringBuilder("\"");
+            int bs = 0;
+            foreach (char c in s)
+            {
+                if (c == '\\') { bs++; continue; }
+                if (c == '"') { sb.Append('\\', bs * 2 + 1).Append('"'); bs = 0; continue; }
+                if (bs > 0) { sb.Append('\\', bs); bs = 0; }
+                if (c == '%') sb.Append("%%");
+                else sb.Append(c);
+            }
+            if (bs > 0) sb.Append('\\', bs * 2);
+            sb.Append('"');
+            return sb.ToString();
         }
 
         /// <summary>Optional 1-based `line` and `limit` per the ACP spec, clamped before any arithmetic (agent values may be huge).</summary>

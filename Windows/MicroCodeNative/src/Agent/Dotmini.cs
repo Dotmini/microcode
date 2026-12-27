@@ -117,11 +117,72 @@ namespace MicroCode.Views
             try { ServicePointManager.DefaultConnectionLimit = 64; } catch { }
             try { ServicePointManager.Expect100Continue = false; } catch { }
         }
+        static bool IsLoopbackOrLanHost(string host)
+        {
+            if (LocalServerTrust.IsLoopbackHost(host)) return true;
+            string h = (host ?? "").Trim().ToLowerInvariant().Trim('[', ']');
+            if (h.Length == 0) return false;
+            string machine = (Environment.MachineName ?? "").ToLowerInvariant();
+            if (machine.Length > 0 && (h == machine || h == machine + ".local" || h == machine + ".lan" || h == machine + ".home")) return true;
+            if (h.EndsWith(".local") || h.EndsWith(".lan") || h.EndsWith(".home") || h.EndsWith(".ts.net")) return true;
+            IPAddress ip;
+            if (IPAddress.TryParse(h, out ip))
+            {
+                if (IPAddress.IsLoopback(ip)) return true;
+                var b = ip.GetAddressBytes();
+                if (ip.AddressFamily == AddressFamily.InterNetwork && b.Length == 4)
+                {
+                    if (b[0] == 10) return true;
+                    if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+                    if (b[0] == 192 && b[1] == 168) return true;
+                    if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return true;
+                }
+                if (ip.AddressFamily == AddressFamily.InterNetworkV6 && b.Length == 16)
+                {
+                    if ((b[0] & 0xFE) == 0xFC) return true; // fc00::/7 ULA
+                    if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true; // fe80::/10 link-local
+                }
+            }
+            return false;
+        }
+
+        public static bool IsSafeExternalUrl(string url, out Uri parsed)
+        {
+            parsed = null;
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            Uri u;
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out u)) return false;
+            string sch = (u.Scheme ?? "").ToLowerInvariant();
+            if (sch == "https") { parsed = u; return true; }
+            if (sch == "http" && IsLoopbackOrLanHost(u.Host)) { parsed = u; return true; }
+            return false;
+        }
+
+        public static bool TryOpenExternalUrl(string url, out string error)
+        {
+            error = null;
+            Uri u;
+            if (!IsSafeExternalUrl(url, out u))
+            {
+                error = "Blocked unsafe or non-HTTPS URL.";
+                return false;
+            }
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
         public static void OpenExternalUrl(string url)
         {
-            if (string.IsNullOrWhiteSpace(url)) return;
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); }
-            catch { try { System.Diagnostics.Process.Start(url); } catch { } }
+            string unused;
+            TryOpenExternalUrl(url, out unused);
         }
         public static bool StandaloneAI;
         public static string AppVersion { get { return AppInfo.Version; } }
@@ -463,11 +524,29 @@ namespace MicroCode.Views
                 string ep; string tk;
                 qp.TryGetValue("endpoint", out ep);
                 qp.TryGetValue("token", out tk);
-                if (!string.IsNullOrEmpty(ep)) Defaults.Set("colabEndpoint", ep);
+                if (string.IsNullOrEmpty(ep)) return false;
+                Uri epUri;
+                if (!DotminiNet.IsSafeExternalUrl(ep, out epUri)) return false;
+                bool approved = false;
+                var app = Application.Current;
+                Action ask = () =>
+                {
+                    LocalBridge.BringToFront();
+                    var owner = app != null ? app.MainWindow : null;
+                    string msg = "Connect MicroCode to external Colab runtime?\n\nEndpoint: " + epUri.AbsoluteUri + "\n\nOnly approve if you explicitly started this connection.";
+                    var res = owner != null && owner.IsLoaded
+                        ? MessageBox.Show(owner, msg, "Confirm Colab Connection", MessageBoxButton.YesNo, MessageBoxImage.Question)
+                        : MessageBox.Show(msg, "Confirm Colab Connection", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                    approved = res == MessageBoxResult.Yes;
+                };
+                if (app != null && !app.Dispatcher.CheckAccess()) app.Dispatcher.Invoke(ask);
+                else if (app != null) ask();
+                if (!approved) return false;
+                Defaults.Set("colabEndpoint", epUri.AbsoluteUri);
                 if (!string.IsNullOrEmpty(tk)) Defaults.Set("colabToken", Dpapi.Protect(tk));
                 Defaults.Flush();
-                DotminiNet.Raise(() => { LocalBridge.BringToFront(); if (Changed != null) Changed(); });
-                return !string.IsNullOrEmpty(ep);
+                DotminiNet.Raise(() => { if (Changed != null) Changed(); });
+                return true;
             }
             if (host == "platform-connect" || path == "platform-connect")
             {
@@ -488,6 +567,12 @@ namespace MicroCode.Views
                 if (string.IsNullOrEmpty(token)) qp.TryGetValue("access_token", out token);
                 if (!string.IsNullOrEmpty(token))
                 {
+                    // SECURITY (Login CSRF): reject raw token deep-links unless a browser sign-in attempt is actively pending.
+                    if (!ConsumePendingBrowserSignIn())
+                    {
+                        LastError = "Ignored an unsolicited sign-in deep-link (no browser sign-in is in progress).";
+                        return false;
+                    }
                     string rt; qp.TryGetValue("refresh_token", out rt);
                     string expStr; qp.TryGetValue("expires_at", out expStr);
                     double exp = 0; double.TryParse(expStr ?? "", NumberStyles.Float, CultureInfo.InvariantCulture, out exp);
@@ -542,6 +627,21 @@ namespace MicroCode.Views
         }
 
         public static bool HasPendingOAuth { get { lock (_oauthGate) return _pendingOAuth != null && _pendingOAuth.Expires > DateTime.UtcNow; } }
+
+        static bool ConsumePendingBrowserSignIn()
+        {
+            bool ok = false;
+            lock (_oauthGate)
+            {
+                if (_pendingOAuth != null && _pendingOAuth.Expires > DateTime.UtcNow)
+                {
+                    _pendingOAuth = null;
+                    ok = true;
+                }
+            }
+            if (ok) CancelOAuthLoopback();
+            return ok;
+        }
 
         /// <summary>Validates a microcode://auth/callback?state=…&amp;code=… URL against the pending attempt and consumes it (one try,
         /// including failed or replayed exchanges). Returns {code, verifier}, or null when it is not ours.</summary>
@@ -655,7 +755,12 @@ namespace MicroCode.Views
                     client.SendTimeout = 5000;
                     var ns = client.GetStream();
                     var buf = new byte[32768];
-                    int read = await ns.ReadAsync(buf, 0, buf.Length);
+                    int read = 0;
+                    using (var readCts = new CancellationTokenSource(5000))
+                    using (readCts.Token.Register(() => { try { client.Close(); } catch { } }))
+                    {
+                        read = await ns.ReadAsync(buf, 0, buf.Length, readCts.Token);
+                    }
                     if (read <= 0) return false;
                     string raw = Encoding.UTF8.GetString(buf, 0, read);
                     int lineEnd = raw.IndexOf("\r\n", StringComparison.Ordinal);
@@ -1706,6 +1811,13 @@ namespace MicroCode.Views
             return p == "/mcp" || p.StartsWith("/mcp/") || p.StartsWith("/v1/mcp") || p.StartsWith("/v1/auth/deeplink") || p.StartsWith("/v1/computer-use") || p.StartsWith("/v1/run");
         }
 
+        /// <summary>Non-browser callers (Origin absent) must present the bridge token on auth/status routes too.</summary>
+        static bool RequiresBridgeTokenWithoutOrigin(string path)
+        {
+            string p = (path ?? "").Split('?')[0].ToLowerInvariant();
+            return p.StartsWith("/v1/auth/sync") || p.StartsWith("/v1/auth/deeplink") || p.StartsWith("/v1/status");
+        }
+
         public static bool Start()
         {
             if (_listener != null) return true;
@@ -1761,123 +1873,132 @@ namespace MicroCode.Views
                     var buf = new MemoryStream();
                     var tmp = new byte[8192];
                     int headerEnd = -1;
-                    while (headerEnd < 0 && buf.Length < 65536)
+                    using (var readCts = new CancellationTokenSource(5000))
+                    using (readCts.Token.Register(() => { try { c.Close(); } catch { } }))
                     {
-                        int n = await ns.ReadAsync(tmp, 0, tmp.Length);
-                        if (n <= 0) break;
-                        buf.Write(tmp, 0, n);
-                        headerEnd = Find(buf.GetBuffer(), (int)buf.Length);
-                    }
-                    if (headerEnd < 0) return;
-                    var all = buf.ToArray();
-                    string head = Encoding.ASCII.GetString(all, 0, headerEnd);
-                    var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
-                    var first = lines[0].Split(' ');
-                    if (first.Length < 2) return;
-                    string method = first[0].ToUpperInvariant(), path = first[1];
-                    var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var line in lines.Skip(1)) { int i = line.IndexOf(':'); if (i > 0) h[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim(); }
-                    int len = 0; string cl; if (h.TryGetValue("Content-Length", out cl)) int.TryParse(cl, out len);
-                    len = Math.Min(len, 1 << 20);
-                    int bodyStart = headerEnd + 4;
-                    var body = new MemoryStream();
-                    body.Write(all, bodyStart, all.Length - bodyStart);
-                    while (body.Length < len) { int n = await ns.ReadAsync(tmp, 0, tmp.Length); if (n <= 0) break; body.Write(tmp, 0, n); }
-                    string bodyText = Encoding.UTF8.GetString(body.ToArray());
-                    string origin; h.TryGetValue("Origin", out origin);
-                    string hostHeader; h.TryGetValue("Host", out hostHeader);
+                        while (headerEnd < 0 && buf.Length < 65536)
+                        {
+                            int n = await ns.ReadAsync(tmp, 0, tmp.Length, readCts.Token);
+                            if (n <= 0) break;
+                            buf.Write(tmp, 0, n);
+                            headerEnd = Find(buf.GetBuffer(), (int)buf.Length);
+                        }
+                        if (headerEnd < 0) return;
+                        var all = buf.ToArray();
+                        string head = Encoding.ASCII.GetString(all, 0, headerEnd);
+                        var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                        var first = lines[0].Split(' ');
+                        if (first.Length < 2) return;
+                        string method = first[0].ToUpperInvariant(), path = first[1];
+                        var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var line in lines.Skip(1)) { int i = line.IndexOf(':'); if (i > 0) h[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim(); }
+                        int len = 0; string cl; if (h.TryGetValue("Content-Length", out cl)) int.TryParse(cl, out len);
+                        len = Math.Max(0, Math.Min(len, 1 << 20));
+                        int bodyStart = headerEnd + 4;
+                        var body = new MemoryStream();
+                        body.Write(all, bodyStart, all.Length - bodyStart);
+                        while (body.Length < len)
+                        {
+                            int n = await ns.ReadAsync(tmp, 0, (int)Math.Min(tmp.Length, len - body.Length), readCts.Token);
+                            if (n <= 0) break;
+                            body.Write(tmp, 0, n);
+                        }
+                        string bodyText = Encoding.UTF8.GetString(body.ToArray());
+                        string origin; h.TryGetValue("Origin", out origin);
+                        string hostHeader; h.TryGetValue("Host", out hostHeader);
 
-                    string status, json, extra = "";
-                    if (!LoopbackHost(hostHeader)) { status = "403 Forbidden"; json = "{\"error\": \"Forbidden host\"}"; origin = null; }
-                    else if (origin != null && !AllowedOrigin(origin)) { status = "403 Forbidden"; json = "{\"error\": \"Origin not allowed\"}"; origin = null; }
-                    // the MCP tool surface and the deep-link hand-off are never available to web pages (even allow-listed ones)
-                    else if (origin != null && method != "OPTIONS" && IsPrivilegedRoute(path)) { status = "403 Forbidden"; json = "{\"error\": \"MCP and deep-link routes are not available to browser origins\"}"; }
-                    else if (method != "OPTIONS" && IsPrivilegedRoute(path) && !IsAuthorizedBridgeCaller(h)) { status = "401 Unauthorized"; json = "{\"error\": \"Missing or invalid MicroCode bridge token (see %USERPROFILE%\\\\.microcode\\\\run\\\\bridge-token)\"}"; }
-                    else if (method == "OPTIONS")
-                    {
-                        status = "200 OK"; json = "";
-                        string reqHdrs;
-                        string allowHdrs = (h.TryGetValue("Access-Control-Request-Headers", out reqHdrs) && !string.IsNullOrWhiteSpace(reqHdrs))
-                            ? reqHdrs
-                            : "Content-Type, Authorization, X-Dotmini-Bridge, Accept, X-Requested-With";
-                        extra = "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: " + allowHdrs + "\r\nAccess-Control-Max-Age: 600\r\n";
-                        if (origin == null) extra += "Access-Control-Allow-Private-Network: true\r\n";
-                    }
-                    else if (method == "POST" && path.StartsWith("/v1/auth/sync"))
-                    {
-                        var o = DJ.Obj(bodyText) ?? new Dictionary<string, object>();
-                        if ((DJ.Str(o, "action") ?? "sync").ToLowerInvariant() == "signout")
+                        string status, json, extra = "";
+                        if (!LoopbackHost(hostHeader)) { status = "403 Forbidden"; json = "{\"error\": \"Forbidden host\"}"; origin = null; }
+                        else if (origin != null && !AllowedOrigin(origin)) { status = "403 Forbidden"; json = "{\"error\": \"Origin not allowed\"}"; origin = null; }
+                        // the MCP tool surface and the deep-link hand-off are never available to web pages (even allow-listed ones)
+                        else if (origin != null && method != "OPTIONS" && IsPrivilegedRoute(path)) { status = "403 Forbidden"; json = "{\"error\": \"MCP and deep-link routes are not available to browser origins\"}"; }
+                        else if (method != "OPTIONS" && (IsPrivilegedRoute(path) || (origin == null && RequiresBridgeTokenWithoutOrigin(path))) && !IsAuthorizedBridgeCaller(h)) { status = "401 Unauthorized"; json = "{\"error\": \"Missing or invalid MicroCode bridge token (see %USERPROFILE%\\\\.microcode\\\\run\\\\bridge-token)\"}"; }
+                        else if (method == "OPTIONS")
                         {
-                            DotminiAuth.SignOut();
-                            status = "200 OK"; json = "{\"success\": true, \"authenticated\": false}";
+                            status = "200 OK"; json = "";
+                            string reqHdrs;
+                            string allowHdrs = (h.TryGetValue("Access-Control-Request-Headers", out reqHdrs) && !string.IsNullOrWhiteSpace(reqHdrs))
+                                ? reqHdrs
+                                : "Content-Type, Authorization, X-Dotmini-Bridge, Accept, X-Requested-With";
+                            extra = "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: " + allowHdrs + "\r\nAccess-Control-Max-Age: 600\r\n";
+                            if (origin == null) extra += "Access-Control-Allow-Private-Network: true\r\n";
                         }
-                        else
+                        else if (method == "POST" && path.StartsWith("/v1/auth/sync"))
                         {
-                            string access = (DJ.Str(o, "access_token") ?? DJ.Str(o, "token") ?? "").Trim();
-                            string refreshTok = DJ.Str(o, "refresh_token") ?? "";
-                            double expAt = DJ.Num(o, "expires_at") ?? 0;
-                            string dispName = DJ.Str(o, "display_name") ?? DJ.Str(o, "name") ?? "";
-                            bool looksLikeJwt = access.Split('.').Length >= 3;
-                            if (looksLikeJwt)
+                            var o = DJ.Obj(bodyText) ?? new Dictionary<string, object>();
+                            if ((DJ.Str(o, "action") ?? "sync").ToLowerInvariant() == "signout")
                             {
-                                // Acknowledge immediately so the browser's 1400ms fetch timeout never cancels auth sync
-                                var _ = Task.Run(async () =>
-                                {
-                                    bool synced = await DotminiAuth.IngestWebSession(access, refreshTok, expAt, dispName);
-                                    if (synced) DotminiNet.Raise(BringToFront);
-                                });
+                                DotminiAuth.SignOut();
+                                status = "200 OK"; json = "{\"success\": true, \"authenticated\": false}";
                             }
-                            var s = DotminiAuth.Session; var e = DotminiAuth.Entitlement;
-                            json = DJ.Ser(new Dictionary<string, object> {
-                                { "success", looksLikeJwt }, { "accepted", looksLikeJwt }, { "authenticated", s != null || looksLikeJwt }, { "synced_email", s != null ? s.Email : (DJ.Str(o, "email") ?? "") }, { "uid", s != null ? s.UserId : "" },
-                                { "plan", e.Plan }, { "role", e.Role }, { "app_version", DotminiNet.AppVersion }, { "error", DotminiAuth.LastError ?? "" } });
-                            status = looksLikeJwt ? "200 OK" : "401 Unauthorized";
+                            else
+                            {
+                                string access = (DJ.Str(o, "access_token") ?? DJ.Str(o, "token") ?? "").Trim();
+                                string refreshTok = DJ.Str(o, "refresh_token") ?? "";
+                                double expAt = DJ.Num(o, "expires_at") ?? 0;
+                                string dispName = DJ.Str(o, "display_name") ?? DJ.Str(o, "name") ?? "";
+                                bool looksLikeJwt = access.Split('.').Length >= 3;
+                                if (looksLikeJwt)
+                                {
+                                    // Acknowledge immediately so the browser's 1400ms fetch timeout never cancels auth sync
+                                    var _ = Task.Run(async () =>
+                                    {
+                                        bool synced = await DotminiAuth.IngestWebSession(access, refreshTok, expAt, dispName);
+                                        if (synced) DotminiNet.Raise(BringToFront);
+                                    });
+                                }
+                                var s = DotminiAuth.Session; var e = DotminiAuth.Entitlement;
+                                json = DJ.Ser(new Dictionary<string, object> {
+                                    { "success", looksLikeJwt }, { "accepted", looksLikeJwt }, { "authenticated", s != null || looksLikeJwt }, { "synced_email", s != null ? s.Email : (DJ.Str(o, "email") ?? "") }, { "uid", s != null ? s.UserId : "" },
+                                    { "plan", e.Plan }, { "role", e.Role }, { "app_version", DotminiNet.AppVersion }, { "error", DotminiAuth.LastError ?? "" } });
+                                status = looksLikeJwt ? "200 OK" : "401 Unauthorized";
+                            }
                         }
-                    }
-                    else if (method == "POST" && path.StartsWith("/v1/auth/deeplink"))
-                    {
-                        var o = DJ.Obj(bodyText) ?? new Dictionary<string, object>();
-                        string dlUrl = (DJ.Str(o, "url") ?? "").Trim();
-                        if (dlUrl.StartsWith("microcode://", StringComparison.OrdinalIgnoreCase) || dlUrl.StartsWith("codetuner://", StringComparison.OrdinalIgnoreCase))
+                        else if (method == "POST" && path.StartsWith("/v1/auth/deeplink"))
                         {
-                            // Acknowledge immediately so the short-lived protocol-handler instance exits cleanly
-                            // without timing out while network verification runs in the main window.
-                            DotminiNet.Raise(BringToFront);
-                            CollabDeepLink.Enqueue(dlUrl);
-                            json = "{\"success\": true, \"queued\": true}";
+                            var o = DJ.Obj(bodyText) ?? new Dictionary<string, object>();
+                            string dlUrl = (DJ.Str(o, "url") ?? "").Trim();
+                            if (dlUrl.StartsWith("microcode://", StringComparison.OrdinalIgnoreCase) || dlUrl.StartsWith("codetuner://", StringComparison.OrdinalIgnoreCase))
+                            {
+                                // Acknowledge immediately so the short-lived protocol-handler instance exits cleanly
+                                // without timing out while network verification runs in the main window.
+                                DotminiNet.Raise(BringToFront);
+                                CollabDeepLink.Enqueue(dlUrl);
+                                json = "{\"success\": true, \"queued\": true}";
+                                status = "200 OK";
+                            }
+                            else
+                            {
+                                json = "{\"success\": false, \"error\": \"Invalid deep link\"}";
+                                status = "400 Bad Request";
+                            }
+                        }
+                        else if (method == "POST" && (path == "/mcp" || path == "/v1/mcp"))
+                        {
+                            json = LocalBridge.McpRpcHandler != null
+                                ? LocalBridge.McpRpcHandler(bodyText)
+                                : "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"MCP handler not bound\"}}";
                             status = "200 OK";
                         }
-                        else
+                        else if (method == "GET" && (path == "/mcp" || path == "/v1/mcp"))
                         {
-                            json = "{\"success\": false, \"error\": \"Invalid deep link\"}";
-                            status = "400 Bad Request";
+                            json = DJ.Ser(new Dictionary<string, object> { { "status", "ok" }, { "protocol", "mcp-streamable-http" }, { "endpoint", "http://127.0.0.1:" + Port + "/mcp" } });
+                            status = "200 OK";
                         }
-                    }
-                    else if (method == "POST" && (path == "/mcp" || path == "/v1/mcp"))
-                    {
-                        json = LocalBridge.McpRpcHandler != null
-                            ? LocalBridge.McpRpcHandler(bodyText)
-                            : "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"MCP handler not bound\"}}";
-                        status = "200 OK";
-                    }
-                    else if (method == "GET" && (path == "/mcp" || path == "/v1/mcp"))
-                    {
-                        json = DJ.Ser(new Dictionary<string, object> { { "status", "ok" }, { "protocol", "mcp-streamable-http" }, { "endpoint", "http://127.0.0.1:" + Port + "/mcp" } });
-                        status = "200 OK";
-                    }
-                    else if (method == "GET" && (path.StartsWith("/v1/status") || path == "/v1/health"))
-                    {
-                        var s = DotminiAuth.Session;
-                        json = DJ.Ser(new Dictionary<string, object> { { "status", "ok" }, { "app", "MicroCode Native IDE (Windows)" }, { "authenticated", s != null }, { "email", s != null ? s.Email : "" }, { "app_version", DotminiNet.AppVersion } });
-                        status = "200 OK";
-                    }
-                    else { status = "404 Not Found"; json = "{\"error\": \"Not found\"}"; }
+                        else if (method == "GET" && (path.StartsWith("/v1/status") || path == "/v1/health"))
+                        {
+                            var s = DotminiAuth.Session;
+                            json = DJ.Ser(new Dictionary<string, object> { { "status", "ok" }, { "app", "MicroCode Native IDE (Windows)" }, { "authenticated", s != null }, { "email", s != null ? s.Email : "" }, { "app_version", DotminiNet.AppVersion } });
+                            status = "200 OK";
+                        }
+                        else { status = "404 Not Found"; json = "{\"error\": \"Not found\"}"; }
 
-                    var payload = Encoding.UTF8.GetBytes(json);
-                    string acao = origin != null ? "Access-Control-Allow-Origin: " + origin + "\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n" : "";
-                    var hdr = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\n" + acao + extra + "Content-Type: application/json\r\nContent-Length: " + payload.Length + "\r\nConnection: close\r\n\r\n");
-                    await ns.WriteAsync(hdr, 0, hdr.Length);
-                    if (payload.Length > 0) await ns.WriteAsync(payload, 0, payload.Length);
+                        var payload = Encoding.UTF8.GetBytes(json);
+                        string acao = origin != null ? "Access-Control-Allow-Origin: " + origin + "\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n" : "";
+                        var hdr = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\n" + acao + extra + "Content-Type: application/json\r\nContent-Length: " + payload.Length + "\r\nConnection: close\r\n\r\n");
+                        await ns.WriteAsync(hdr, 0, hdr.Length);
+                        if (payload.Length > 0) await ns.WriteAsync(payload, 0, payload.Length);
+                    }
                     await ns.FlushAsync();
                 }
                 catch { }

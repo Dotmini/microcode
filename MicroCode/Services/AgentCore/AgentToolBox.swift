@@ -2246,6 +2246,13 @@ struct APIStudioTool: AgentTool {
             guard let url = params["url"] as? String, !url.isEmpty else {
                 return "Error: 'url' parameter is required for api_studio execute."
             }
+            let resolvedURLStr = await MainActor.run { service.resolveVariables(url) }
+            guard let parsedURL = URL(string: resolvedURLStr.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                return "Error: Invalid URL '\(resolvedURLStr.prefix(200))'."
+            }
+            if let reason = WebFetchTool.rejectionReason(for: parsedURL) {
+                throw ToolBoxError.executionFailed("api_studio refused '\(resolvedURLStr.prefix(200))': \(reason)")
+            }
             let method = (params["method"] as? String ?? "GET").uppercased()
             let body = params["body"] as? String
             var headers: [String: String] = ["Content-Type": "application/json"]
@@ -2364,15 +2371,15 @@ struct DatabaseStudioTool: AgentTool {
 
         case "list_tables":
             let dbPath = resolveDBPath(params["path"] as? String, workspace: ws)
-            return try runSQLite(dbPath: dbPath, sql: "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name;")
+            return try await runSQLite(dbPath: dbPath, sql: "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name;")
 
         case "schema":
             let dbPath = resolveDBPath(params["path"] as? String, workspace: ws)
             if let table = params["table"] as? String, !table.isEmpty {
                 let safeTable = table.replacingOccurrences(of: "'", with: "''")
-                return try runSQLite(dbPath: dbPath, sql: "SELECT sql FROM sqlite_master WHERE name = '\(safeTable)';")
+                return try await runSQLite(dbPath: dbPath, sql: "SELECT sql FROM sqlite_master WHERE name = '\(safeTable)';")
             }
-            return try runSQLite(dbPath: dbPath, sql: "SELECT name, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name;")
+            return try await runSQLite(dbPath: dbPath, sql: "SELECT name, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name;")
 
         case "query":
             guard let sql = params["query"] as? String, !sql.isEmpty else {
@@ -2380,7 +2387,7 @@ struct DatabaseStudioTool: AgentTool {
             }
             if let rawPath = params["path"] as? String, !rawPath.isEmpty {
                 let dbPath = resolveDBPath(rawPath, workspace: ws)
-                return try runSQLite(dbPath: dbPath, sql: sql)
+                return try await runSQLite(dbPath: dbPath, sql: sql)
             }
             if DatabaseService.shared.activeConnectionId != nil {
                 let res = try await DatabaseService.shared.executeQuery(sql)
@@ -2389,7 +2396,7 @@ struct DatabaseStudioTool: AgentTool {
                 return "Columns: \(header)\nAffected Rows: \(res.affectedRows)\n\(rows)"
             }
             let dbPath = resolveDBPath(nil, workspace: ws)
-            return try runSQLite(dbPath: dbPath, sql: sql)
+            return try await runSQLite(dbPath: dbPath, sql: sql)
 
         default:
             return "Unknown database_studio action '\(action)'. Supported: discover, list_tables, schema, query"
@@ -2402,20 +2409,61 @@ struct DatabaseStudioTool: AgentTool {
         return (workspace as NSString).appendingPathComponent(input)
     }
 
-    private func runSQLite(dbPath: String, sql: String) throws -> String {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-        proc.arguments = ["-header", "-column", dbPath, sql]
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-        let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        if proc.terminationStatus != 0 {
-            throw NSError(domain: "DatabaseStudio", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: err.isEmpty ? "sqlite3 error" : err])
+    /// Rejects SQLite CLI dot-commands (`.shell`, `.system`, `.read`, `.output`, `.load`, etc.)
+    /// either at the start of the query (after whitespace/comments) or on any subsequent line (`\n.`).
+    static func containsSQLiteDotCommand(_ sql: String) -> Bool {
+        // 1. Check every line after trimming leading horizontal whitespace for dot-commands
+        let normalized = sql.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        for line in normalized.components(separatedBy: "\n") {
+            let trimmedLine = line.trimmingCharacters(in: .whitespaces)
+            if trimmedLine.hasPrefix(".") {
+                return true
+            }
+        }
+        // 2. Strip leading whitespace and SQL comments (-- ... and /* ... */), then verify it doesn't start with '.'
+        var s = normalized[...]
+        while true {
+            s = s.drop(while: { $0.isWhitespace })
+            if s.hasPrefix("--") {
+                if let nl = s.firstIndex(of: "\n") {
+                    s = s[s.index(after: nl)...]
+                } else {
+                    s = s[s.endIndex...]
+                    break
+                }
+            } else if s.hasPrefix("/*") {
+                if let close = s.range(of: "*/") {
+                    s = s[close.upperBound...]
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        return s.hasPrefix(".")
+    }
+
+    private func runSQLite(dbPath: String, sql: String) async throws -> String {
+        if Self.containsSQLiteDotCommand(sql) {
+            throw NSError(
+                domain: "DatabaseStudio",
+                code: 403,
+                userInfo: [NSLocalizedDescriptionKey: "Security: SQLite dot-commands (e.g. .shell, .system, .read) are not allowed."]
+            )
+        }
+        let result = try await SafeProcessRunner.runAsync(
+            executablePath: "/usr/bin/sqlite3",
+            arguments: ["-safe", "-header", "-column", dbPath, sql],
+            timeout: 30
+        )
+        if result.timedOut {
+            throw NSError(domain: "DatabaseStudio", code: 124, userInfo: [NSLocalizedDescriptionKey: "sqlite3 query timed out (30s limit)"])
+        }
+        let out = String(data: result.stdout, encoding: .utf8) ?? ""
+        let err = String(data: result.stderr, encoding: .utf8) ?? ""
+        if result.terminationStatus != 0 {
+            throw NSError(domain: "DatabaseStudio", code: Int(result.terminationStatus), userInfo: [NSLocalizedDescriptionKey: err.isEmpty ? "sqlite3 error" : err])
         }
         return out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "✅ Query executed successfully (0 rows returned)." : out
     }
@@ -4880,6 +4928,9 @@ struct ShellCommandTool: AgentTool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         
+        let controlSocketPath = WorkspaceStoragePaths.runtimeDirectory
+            .appendingPathComponent("mc-ssh-%C")
+            .path
         var args = [
             "-T",
             "-o", "ServerAliveInterval=15",
@@ -4887,7 +4938,7 @@ struct ShellCommandTool: AgentTool {
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ConnectTimeout=15",
             "-o", "ControlMaster=auto",
-            "-o", "ControlPath=/tmp/mc-ssh-%r@%h:%p",
+            "-o", "ControlPath=\(controlSocketPath)",
             "-o", "ControlPersist=10m",
             "-p", "\(server.port)"
         ]

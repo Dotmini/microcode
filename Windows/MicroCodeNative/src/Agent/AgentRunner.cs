@@ -1734,11 +1734,25 @@ namespace MicroCode.Views
                                 if (ct.IsCancellationRequested || sw.Elapsed.TotalSeconds > timeout)
                                 {
                                     try { Process.Start(new ProcessStartInfo("taskkill", "/T /F /PID " + proc.Id) { CreateNoWindow = true, UseShellExecute = false }).WaitForExit(3000); } catch { }
+                                    try { proc.StandardOutput.Close(); } catch { }
+                                    try { proc.StandardError.Close(); } catch { }
                                     ct.ThrowIfCancellationRequested();
                                     return "Error: command timed out after " + timeout + "s and was stopped.";
                                 }
                             }
-                            string res = (o.Result + (e.Result.Length > 0 ? (o.Result.Length > 0 ? "\n" : "") + "[stderr]\n" + e.Result : "")).Trim();
+                            bool drained = false;
+                            try { drained = Task.WhenAll(o, e).Wait(1500, ct); }
+                            catch (OperationCanceledException) { try { proc.StandardOutput.Close(); } catch { } try { proc.StandardError.Close(); } catch { } throw; }
+                            catch { }
+                            if (!drained)
+                            {
+                                try { proc.StandardOutput.Close(); } catch { }
+                                try { proc.StandardError.Close(); } catch { }
+                                try { Task.WhenAll(o, e).Wait(250); } catch { }
+                            }
+                            string outStr = o.Status == TaskStatus.RanToCompletion ? (o.Result ?? "") : "";
+                            string errStr = e.Status == TaskStatus.RanToCompletion ? (e.Result ?? "") : "";
+                            string res = (outStr + (errStr.Length > 0 ? (outStr.Length > 0 ? "\n" : "") + "[stderr]\n" + errStr : "")).Trim();
                             string body = "exit code " + proc.ExitCode + "\n" + (res.Length > 30000 ? "…\n" + res.Substring(res.Length - 30000) : res);
                             if (!InIsolation && Application.Current != null) Application.Current.Dispatcher.BeginInvoke(new Action(() => AppState.Shared.RefreshFileTree()));
                             return proc.ExitCode == 0 ? body : "Error: " + body;
@@ -2165,7 +2179,7 @@ namespace MicroCode.Views
                 case "manage_subagents":
                     return SubAgentHarness.ManageSubagents(Arg(a, "action"), Arg(a, "id"));
                 case "swarm_orchestrator":
-                    return SubAgentHarness.SwarmOrchestrator(a, Resolve("."));
+                    return SubAgentHarness.SwarmOrchestrator(a, Resolve("."), ct);
                 case "send_message":
                     return SubAgentHarness.SendMessage(Arg(a, "recipient"), Arg(a, "message")) ? "Delivered message to " + Arg(a, "recipient") : "Subagent not found: " + Arg(a, "recipient");
                 case "editor_control":
@@ -2191,20 +2205,49 @@ namespace MicroCode.Views
                 case "api_studio":
                 {
                     string mStr = Arg(a, "method").ToUpperInvariant(); if (mStr.Length == 0) mStr = "GET";
-                    var req = new HttpRequestMessage(new HttpMethod(mStr), Arg(a, "url"));
-                    string bd = Arg(a, "body");
-                    if (!string.IsNullOrEmpty(bd)) req.Content = new StringContent(bd, Encoding.UTF8, "application/json");
-                    var resp = FetchHttp.SendAsync(req, ct).GetAwaiter().GetResult();
-                    string rb = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                    return "HTTP " + (int)resp.StatusCode + " " + resp.ReasonPhrase + "\n" + (rb.Length > 15000 ? rb.Substring(0, 15000) : rb);
+                    string rawUrl = (Arg(a, "url") ?? "").Trim();
+                    Uri apiUri;
+                    if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out apiUri)) return "Error: api_studio requires a valid absolute URL.";
+                    string why = FetchRejection(apiUri);
+                    if (why != null) return "Error: api_studio refused '" + (rawUrl.Length > 200 ? rawUrl.Substring(0, 200) : rawUrl) + "': " + why;
+                    using (var req = new HttpRequestMessage(new HttpMethod(mStr), apiUri))
+                    {
+                        string bd = Arg(a, "body");
+                        if (!string.IsNullOrEmpty(bd)) req.Content = new StringContent(bd, Encoding.UTF8, "application/json");
+                        using (var resp = FetchHttp.SendAsync(req, ct).GetAwaiter().GetResult())
+                        {
+                            string rb = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                            return "HTTP " + (int)resp.StatusCode + " " + resp.ReasonPhrase + "\n" + (rb.Length > 15000 ? rb.Substring(0, 15000) : rb);
+                        }
+                    }
                 }
                 case "database_studio":
                 {
                     string conn = Arg(a, "connection"), sql = Arg(a, "sql");
-                    string pyScript = "import sqlite3, json; c = sqlite3.connect(" + Js.Serialize(Resolve(conn)) + "); r = c.execute(" + Js.Serialize(sql) + ").fetchall(); c.commit(); print(json.dumps(r[:200], default=str))";
+                    string pyScript = "import sqlite3, json; c = sqlite3.connect(" + Js.Serialize(Resolve(conn)) + "); c.set_authorizer(lambda act, a1, a2, db, tr: sqlite3.SQLITE_DENY if act == sqlite3.SQLITE_ATTACH else sqlite3.SQLITE_OK); r = c.execute(" + Js.Serialize(sql) + ").fetchall(); c.commit(); print(json.dumps(r[:200], default=str))";
                     var psi = new ProcessStartInfo("python", "-c " + McpConnection.Quote(pyScript)) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
-                    var p = Process.Start(psi); string so = p.StandardOutput.ReadToEnd(); string se = p.StandardError.ReadToEnd(); p.WaitForExit(15000);
-                    return p.ExitCode == 0 ? so : "SQL Error: " + se;
+                    using (var p = Process.Start(psi))
+                    {
+                        if (p == null) return "SQL Error: failed to launch python.";
+                        var o = p.StandardOutput.ReadToEndAsync();
+                        var e = p.StandardError.ReadToEndAsync();
+                        if (!p.WaitForExit(15000))
+                        {
+                            try { p.Kill(); } catch { }
+                            try { p.StandardOutput.Close(); } catch { }
+                            try { p.StandardError.Close(); } catch { }
+                            return "SQL Error: query timed out after 15s.";
+                        }
+                        if (!Task.WhenAll(o, e).Wait(1500))
+                        {
+                            try { p.StandardOutput.Close(); } catch { }
+                            try { p.StandardError.Close(); } catch { }
+                            try { Task.WhenAll(o, e).Wait(250); } catch { }
+                        }
+                        string so = o.Status == TaskStatus.RanToCompletion ? (o.Result ?? "") : "";
+                        string se = e.Status == TaskStatus.RanToCompletion ? (e.Result ?? "") : "";
+                        return p.ExitCode == 0 ? so : "SQL Error: " + se;
+                    }
                 }
                 case "computer_use":
                 {
@@ -2568,17 +2611,33 @@ namespace MicroCode.Views
         // ── web_fetch ──────────────────────────────────────────────────────────
         static readonly HttpClient FetchHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate }) { Timeout = TimeSpan.FromSeconds(60) };
 
-        /// <summary>WebFetchTool.rejectionReason: http(s) only, no cloud-metadata / link-local hosts, not MicroCode's own local control bridge.</summary>
+        /// <summary>WebFetchTool.rejectionReason: http(s) only, no cloud-metadata / link-local hosts, not MicroCode's own internal services.</summary>
         public static string FetchRejection(Uri url)
         {
             string scheme = url.Scheme.ToLowerInvariant();
             if (scheme != "http" && scheme != "https") return "only http(s) URLs are allowed";
             string host = (url.Host ?? "").ToLowerInvariant().Trim('[', ']');
             if (host.Length == 0) return "URL has no host";
-            var blocked = new HashSet<string> { "metadata.google.internal", "metadata", "instance-data", "0.0.0.0", "fd00:ec2::254" };
+            var blocked = new HashSet<string> { "metadata.google.internal", "metadata", "instance-data", "0.0.0.0", "::", "fd00:ec2::254" };
             if (blocked.Contains(host) || host.StartsWith("169.254.") || host.StartsWith("fe80:")) return "link-local / cloud metadata addresses are blocked";
-            bool loopback = host == "localhost" || host == "::1" || host.StartsWith("127.") || host.EndsWith(".localhost");
-            if (loopback && url.Port == LocalBridge.Port) return "MicroCode's local control bridge is not reachable from agent tools";
+            System.Net.IPAddress parsedIp;
+            bool loopback = host == "localhost" || host == "::1" || host.StartsWith("127.") || host.EndsWith(".localhost")
+                || host.StartsWith("::ffff:127.")
+                || (System.Net.IPAddress.TryParse(host, out parsedIp) && System.Net.IPAddress.IsLoopback(parsedIp));
+            if (loopback)
+            {
+                int port = url.Port;
+                bool isInternalPort = port == LocalBridge.Port
+                    || port == PhoneCompanionService.Shared.ListeningPort
+                    || (port >= 8470 && port <= 8515)
+                    || (SubscriptionGateway.Running && port == SubscriptionGateway.Port)
+                    || port == PnsOrchestrator.DefaultDaemonPort
+                    || port == PnsOrchestrator.CurrentDaemonPort
+                    || port == 11434
+                    || port == 11436
+                    || port == 20128;
+                if (isInternalPort) return "MicroCode's internal local services are not reachable from agent tools";
+            }
             return null;
         }
 

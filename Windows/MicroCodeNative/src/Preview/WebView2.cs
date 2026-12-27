@@ -482,6 +482,7 @@ namespace MicroCode.Views
                 s.set_IsStatusBarEnabled(0);
                 s.set_AreDevToolsEnabled(1);
                 s.set_IsWebMessageEnabled(1);
+                s.set_AreHostObjectsAllowed(0);
                 if (_userAgent != null) ApplyUserAgent();
                 WvToken tok;
                 var src = new WvSimpleHandler(() => { if (SourceChanged != null) SourceChanged(Source); }); _keep.Add(src); _web.add_SourceChanged(src, out tok);
@@ -490,8 +491,14 @@ namespace MicroCode.Views
                 var start = new WvSimpleHandler(() => { if (NavigationStarting != null) NavigationStarting(); }); _keep.Add(start); _web.add_NavigationStarting(start, out tok);
                 var crash = new WvSimpleHandler(() => { if (ProcessFailed != null) ProcessFailed(); }); _keep.Add(crash); _web.add_ProcessFailed(crash, out tok);
                 var done = new WvNavigationCompleted((ok, status) => { if (NavigationCompleted != null) NavigationCompleted(ok, status); }); _keep.Add(done); _web.add_NavigationCompleted(done, out tok);
-                // target=_blank / window.open stay inside the preview
-                var popup = new WvNewWindowRequested(uri => { if (!string.IsNullOrEmpty(uri)) Navigate(uri); }); _keep.Add(popup); _web.add_NewWindowRequested(popup, out tok);
+                // target=_blank / window.open stay inside the preview — strictly http(s) only (blocks file://, javascript:, custom URI schemes)
+                var popup = new WvNewWindowRequested(uri =>
+                {
+                    Uri nu;
+                    if (!string.IsNullOrWhiteSpace(uri) && Uri.TryCreate(uri.Trim(), UriKind.Absolute, out nu)
+                        && (string.Equals(nu.Scheme, "http", StringComparison.OrdinalIgnoreCase) || string.Equals(nu.Scheme, "https", StringComparison.OrdinalIgnoreCase)))
+                        Navigate(nu.AbsoluteUri);
+                }); _keep.Add(popup); _web.add_NewWindowRequested(popup, out tok);
                 var msg = new WvWebMessageReceived(json => { if (WebMessageReceived != null) WebMessageReceived(json); }); _keep.Add(msg); _web.add_WebMessageReceived(msg, out tok);
                 UpdateBounds();
                 c.set_ZoomFactor(_zoom);

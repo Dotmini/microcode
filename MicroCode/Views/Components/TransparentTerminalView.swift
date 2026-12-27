@@ -12,7 +12,7 @@ struct TransparentTerminalView: NSViewRepresentable {
     
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
+        config.preferences.setValue(false, forKey: "allowFileAccessFromFileURLs")
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -36,9 +36,12 @@ struct TransparentTerminalView: NSViewRepresentable {
         // For now, simpler to just reload if major config changes, or inject JS
         
         if let cmd = externalCommand {
-            // Execute command in terminal via xterm.js
-            let js = "socket.send('\(cmd)\\n');"
-            webView.evaluateJavaScript(js)
+            // Execute command in terminal via xterm.js using JSON encoding to prevent JS injection
+            if let encoded = try? JSONEncoder().encode(cmd + "\n"),
+               let jsonPayload = String(data: encoded, encoding: .utf8) {
+                let js = "if (typeof socket !== 'undefined') { socket.send(\(jsonPayload)); }"
+                webView.evaluateJavaScript(js)
+            }
             
             DispatchQueue.main.async {
                 self.externalCommand = nil
@@ -63,11 +66,19 @@ struct TransparentTerminalView: NSViewRepresentable {
         }
     }
     
+    private func jsonStringLiteral(_ value: String) -> String {
+        if let data = try? JSONEncoder().encode(value),
+           let literal = String(data: data, encoding: .utf8) {
+            return literal
+        }
+        return "\"\""
+    }
+
     private func generateHTML() -> String {
         // Theme Colors
-        let fg = theme.editorText.toHex
-        let bg = theme.editorBackground.toHex
-        let cursor = theme.keywordColor.toHex
+        let fgLiteral = jsonStringLiteral(theme.editorText.toHex)
+        let cursorLiteral = jsonStringLiteral(theme.keywordColor.toHex)
+        let fontFamilyLiteral = jsonStringLiteral("\(fontFamily), menlo, monospace")
         
         // Background should be transparent for the "Transparent" effect, or semi-transparent
         
@@ -90,15 +101,15 @@ struct TransparentTerminalView: NSViewRepresentable {
             <script>
               // XTerm Setup
               const term = new Terminal({
-                fontFamily: '\(fontFamily), menlo, monospace',
+                fontFamily: \(fontFamilyLiteral),
                 fontSize: \(fontSize),
                 cursorBlink: true,
                 macOptionIsMeta: true,
                 allowTransparency: true,
                 theme: {
                   background: '#00000000', // Fully transparent
-                  foreground: '\(fg)',
-                  cursor: '\(cursor)',
+                  foreground: \(fgLiteral),
+                  cursor: \(cursorLiteral),
                   selectionBackground: 'rgba(255, 255, 255, 0.3)'
                 }
               });

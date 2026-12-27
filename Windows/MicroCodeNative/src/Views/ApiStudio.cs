@@ -88,6 +88,58 @@ namespace MicroCode.Views
             }
         }
 
+        const string DpapiPrefix = "dpapi:";
+
+        static string ProtectSecret(string plain)
+        {
+            if (string.IsNullOrEmpty(plain)) return plain ?? "";
+            if (plain.StartsWith(DpapiPrefix, StringComparison.Ordinal)) return plain;
+            string enc = Dpapi.Protect(plain);
+            return string.IsNullOrEmpty(enc) ? "" : (DpapiPrefix + enc);
+        }
+
+        static string UnprotectSecret(string stored)
+        {
+            if (string.IsNullOrEmpty(stored)) return stored ?? "";
+            if (!stored.StartsWith(DpapiPrefix, StringComparison.Ordinal)) return stored;
+            return Dpapi.Unprotect(stored.Substring(DpapiPrefix.Length)) ?? "";
+        }
+
+        static ApiAuth ProtectAuthCopy(ApiAuth a)
+        {
+            if (a == null) return new ApiAuth();
+            var c = a.Clone();
+            c.BearerToken = ProtectSecret(c.BearerToken);
+            c.BasicPassword = ProtectSecret(c.BasicPassword);
+            c.ApiKeyValue = ProtectSecret(c.ApiKeyValue);
+            return c;
+        }
+
+        static void UnprotectAuthInPlace(ApiAuth a)
+        {
+            if (a == null) return;
+            a.BearerToken = UnprotectSecret(a.BearerToken);
+            a.BasicPassword = UnprotectSecret(a.BasicPassword);
+            a.ApiKeyValue = UnprotectSecret(a.ApiKeyValue);
+        }
+
+        static ApiRequest ProtectRequestCopy(ApiRequest r)
+        {
+            if (r == null) return null;
+            return new ApiRequest
+            {
+                Id = r.Id, Name = r.Name, Method = r.Method, Url = r.Url, Body = r.Body, ContentType = r.ContentType,
+                Headers = r.Headers, Auth = ProtectAuthCopy(r.Auth), QueryParams = r.QueryParams,
+                Timeout = r.Timeout, FollowRedirects = r.FollowRedirects, Timestamp = r.Timestamp
+            };
+        }
+
+        static bool IsSensitiveEnvKey(string key)
+        {
+            string k = (key ?? "").ToLowerInvariant();
+            return k.Contains("key") || k.Contains("secret") || k.Contains("token") || k.Contains("pass") || k.Contains("pwd") || k.Contains("auth") || k.Contains("private");
+        }
+
         public void EnsureLoaded()
         {
             string dir = StorageDir;
@@ -96,6 +148,9 @@ namespace MicroCode.Views
             History = Read<List<ApiHistoryEntry>>(Path.Combine(dir, "history.json")) ?? new List<ApiHistoryEntry>();
             Collections = Read<List<ApiCollection>>(Path.Combine(dir, "collections.json")) ?? new List<ApiCollection>();
             Environments = Read<List<ApiEnvironment>>(Path.Combine(dir, "environments.json")) ?? new List<ApiEnvironment>();
+            foreach (var h in History) if (h != null && h.Request != null) UnprotectAuthInPlace(h.Request.Auth);
+            foreach (var c in Collections) if (c != null && c.Requests != null) foreach (var r in c.Requests) if (r != null) UnprotectAuthInPlace(r.Auth);
+            foreach (var env in Environments) if (env != null && env.Variables != null) foreach (var kv in env.Variables) if (kv != null) kv.Value = UnprotectSecret(kv.Value);
             if (Collections.Count == 0) Collections.Add(new ApiCollection { Name = "Default Collection" });
             if (Environments.Count == 0)
                 Environments.Add(new ApiEnvironment { Name = "Development", Variables = new List<ApiKV> { new ApiKV { Key = "base_url", Value = "http://localhost:3000" }, new ApiKV { Key = "api_key", Value = "" } } });
@@ -116,9 +171,20 @@ namespace MicroCode.Views
                 string dir = StorageDir;
                 Directory.CreateDirectory(dir);
                 foreach (var e in Environments) e.IsActive = e.Id == ActiveEnvironmentId;
-                Defaults.WriteAtomic(Path.Combine(dir, "history.json"), Js.Serialize(History));
-                Defaults.WriteAtomic(Path.Combine(dir, "collections.json"), Js.Serialize(Collections));
-                Defaults.WriteAtomic(Path.Combine(dir, "environments.json"), Js.Serialize(Environments));
+                var safeHistory = History.Select(h => h == null ? null : new ApiHistoryEntry { Id = h.Id, Request = ProtectRequestCopy(h.Request), Status = h.Status, Duration = h.Duration, Timestamp = h.Timestamp }).ToList();
+                var safeCols = Collections.Select(c => c == null ? null : new ApiCollection { Id = c.Id, Name = c.Name, Timestamp = c.Timestamp, Requests = (c.Requests ?? new List<ApiRequest>()).Select(ProtectRequestCopy).ToList() }).ToList();
+                var safeEnvs = Environments.Select(e => e == null ? null : new ApiEnvironment
+                {
+                    Id = e.Id, Name = e.Name, IsActive = e.IsActive,
+                    Variables = (e.Variables ?? new List<ApiKV>()).Select(v => v == null ? null : new ApiKV
+                    {
+                        Id = v.Id, Key = v.Key, IsEnabled = v.IsEnabled,
+                        Value = IsSensitiveEnvKey(v.Key) ? ProtectSecret(v.Value) : v.Value
+                    }).ToList()
+                }).ToList();
+                Defaults.WriteAtomic(Path.Combine(dir, "history.json"), Js.Serialize(safeHistory));
+                Defaults.WriteAtomic(Path.Combine(dir, "collections.json"), Js.Serialize(safeCols));
+                Defaults.WriteAtomic(Path.Combine(dir, "environments.json"), Js.Serialize(safeEnvs));
             }
             catch (Exception ex) { Debug.WriteLine("api-client save: " + ex.Message); }
         }

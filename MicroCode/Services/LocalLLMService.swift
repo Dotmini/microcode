@@ -3359,7 +3359,7 @@ class LocalLLMService: ObservableObject {
         proc.executableURL = URL(fileURLWithPath: ollamaBin)
         proc.arguments = ["serve"]
         var env = ProcessInfo.processInfo.environment
-        env["OLLAMA_HOST"] = "0.0.0.0:11434"
+        env["OLLAMA_HOST"] = "127.0.0.1:11434"
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         proc.environment = env
         proc.standardOutput = Pipe()
@@ -3575,10 +3575,10 @@ class LocalLLMService: ObservableObject {
 
         if let mlxBin = mlxServerBinaryPath {
             proc.executableURL = URL(fileURLWithPath: mlxBin)
-            proc.arguments = ["--model", modelDirectory.path, "--host", "0.0.0.0", "--port", String(port)]
+            proc.arguments = ["--model", modelDirectory.path, "--host", "127.0.0.1", "--port", String(port)]
         } else {
             proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/python3")
-            proc.arguments = ["-m", "mlx_lm.server", "--model", modelDirectory.path, "--host", "0.0.0.0", "--port", String(port)]
+            proc.arguments = ["-m", "mlx_lm.server", "--model", modelDirectory.path, "--host", "127.0.0.1", "--port", String(port)]
         }
 
         let errPipe = Pipe()

@@ -19,19 +19,16 @@ class SimulatorManager {
     // MARK: - iOS Simulators
     
     func listIOSSimulators() async throws -> [SimulatorDevice] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["simctl", "list", "devices", "-j"]
-        
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        
-        try process.run()
-        process.waitUntilExit()
-        
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-        let devices = json["devices"] as! [String: [[String: Any]]]
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: "/usr/bin/xcrun",
+            arguments: ["simctl", "list", "devices", "-j"],
+            timeout: 20
+        )
+        guard !res.timedOut, res.terminationStatus == 0 else { return [] }
+        guard let json = try JSONSerialization.jsonObject(with: res.stdout) as? [String: Any],
+              let devices = json["devices"] as? [String: [[String: Any]]] else {
+            return []
+        }
         
         var simulators: [SimulatorDevice] = []
         
@@ -58,40 +55,34 @@ class SimulatorManager {
     }
     
     func bootSimulator(udid: String) async throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["simctl", "boot", udid]
-        
-        try process.run()
-        process.waitUntilExit()
-        
-        if process.terminationStatus != 0 {
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: "/usr/bin/xcrun",
+            arguments: ["simctl", "boot", udid],
+            timeout: 30
+        )
+        if res.timedOut || res.terminationStatus != 0 {
             throw SimulatorError.bootFailed
         }
     }
     
     func installApp(appPath: String, udid: String) async throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["simctl", "install", udid, appPath]
-        
-        try process.run()
-        process.waitUntilExit()
-        
-        if process.terminationStatus != 0 {
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: "/usr/bin/xcrun",
+            arguments: ["simctl", "install", udid, appPath],
+            timeout: 60
+        )
+        if res.timedOut || res.terminationStatus != 0 {
             throw SimulatorError.installFailed
         }
     }
     
     func launchApp(bundleId: String, udid: String) async throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["simctl", "launch", udid, bundleId]
-        
-        try process.run()
-        process.waitUntilExit()
-        
-        if process.terminationStatus != 0 {
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: "/usr/bin/xcrun",
+            arguments: ["simctl", "launch", udid, bundleId],
+            timeout: 30
+        )
+        if res.timedOut || res.terminationStatus != 0 {
             throw SimulatorError.launchFailed
         }
     }
@@ -170,21 +161,13 @@ class SimulatorManager {
             return []
         }
         
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: emulatorPath)
-        process.arguments = ["-list-avds"]
-        
-        let pipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = errorPipe
-        
         do {
-            try process.run()
-            process.waitUntilExit()
-            
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
+            let res = try await SafeProcessRunner.runAsync(
+                executablePath: emulatorPath,
+                arguments: ["-list-avds"],
+                timeout: 15
+            )
+            let output = String(data: res.stdout, encoding: .utf8) ?? ""
             
             let emulatorNames = output.components(separatedBy: "\n")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -207,18 +190,12 @@ class SimulatorManager {
             return []
         }
         
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: adbPath)
-        process.arguments = ["devices", "-l"]
-        
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        
-        try process.run()
-        process.waitUntilExit()
-        
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: data, encoding: .utf8) ?? ""
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: adbPath,
+            arguments: ["devices", "-l"],
+            timeout: 15
+        )
+        let output = String(data: res.stdout, encoding: .utf8) ?? ""
         
         var devices: [(name: String, id: String)] = []
         
@@ -259,19 +236,13 @@ class SimulatorManager {
     // MARK: - Flutter Emulators
     
     func listFlutterEmulators() async throws -> [(name: String, id: String)] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/local/bin/flutter") // Common path, should ideally be dynamic
-        process.arguments = ["emulators"]
-        
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        
         do {
-            try process.run()
-            process.waitUntilExit()
-            
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
+            let res = try await SafeProcessRunner.runAsync(
+                executablePath: "/usr/local/bin/flutter",
+                arguments: ["emulators"],
+                timeout: 15
+            )
+            let output = String(data: res.stdout, encoding: .utf8) ?? ""
             
             // Example output:
             // apple_ios_simulator • iOS Simulator • apple • ios
@@ -301,14 +272,12 @@ class SimulatorManager {
     // MARK: - Device Creation
     
     func createIOSSimulator(name: String, deviceTypeId: String, runtimeId: String) async throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["simctl", "create", name, deviceTypeId, runtimeId]
-        
-        try process.run()
-        process.waitUntilExit()
-        
-        if process.terminationStatus != 0 {
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: "/usr/bin/xcrun",
+            arguments: ["simctl", "create", name, deviceTypeId, runtimeId],
+            timeout: 30
+        )
+        if res.timedOut || res.terminationStatus != 0 {
             throw SimulatorError.creationFailed("Failed to create iOS Simulator")
         }
     }
@@ -322,58 +291,44 @@ class SimulatorManager {
         }
         
         let avdManagerPath = "\(androidHome)/tools/bin/avdmanager"
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: avdManagerPath)
         // echo "no" | avdmanager create avd -n name -k package
-        process.arguments = ["create", "avd", "-n", name, "-k", package, "-f"]
-        
-        // Provide "no" to the prompt about custom hardware profile
-        let inputPipe = Pipe()
-        process.standardInput = inputPipe
-        
-        try process.run()
-        if let d = "no\n".data(using: .utf8) {
-            try? inputPipe.fileHandleForWriting.write(contentsOf: d)
-        }
-        process.waitUntilExit()
-        
-        if process.terminationStatus != 0 {
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: avdManagerPath,
+            arguments: ["create", "avd", "-n", name, "-k", package, "-f"],
+            stdinData: Data("no\n".utf8),
+            timeout: 60
+        )
+        if res.timedOut || res.terminationStatus != 0 {
             throw SimulatorError.creationFailed("Failed to create Android Emulator. Ensure the system image '\(package)' is installed.")
         }
     }
     
     func listAvailableRuntimes() async throws -> [String] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["simctl", "list", "runtimes", "-j"]
-        
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        
-        try process.run()
-        process.waitUntilExit()
-        
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-        let runtimes = json["runtimes"] as! [[String: Any]]
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: "/usr/bin/xcrun",
+            arguments: ["simctl", "list", "runtimes", "-j"],
+            timeout: 20
+        )
+        guard !res.timedOut, res.terminationStatus == 0 else { return [] }
+        guard let json = try JSONSerialization.jsonObject(with: res.stdout) as? [String: Any],
+              let runtimes = json["runtimes"] as? [[String: Any]] else {
+            return []
+        }
         
         return runtimes.compactMap { $0["identifier"] as? String }
     }
     
     func listAvailableDeviceTypes() async throws -> [(name: String, id: String)] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["simctl", "list", "devicetypes", "-j"]
-        
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        
-        try process.run()
-        process.waitUntilExit()
-        
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-        let deviceTypes = json["devicetypes"] as! [[String: Any]]
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: "/usr/bin/xcrun",
+            arguments: ["simctl", "list", "devicetypes", "-j"],
+            timeout: 20
+        )
+        guard !res.timedOut, res.terminationStatus == 0 else { return [] }
+        guard let json = try JSONSerialization.jsonObject(with: res.stdout) as? [String: Any],
+              let deviceTypes = json["devicetypes"] as? [[String: Any]] else {
+            return []
+        }
         
         return deviceTypes.compactMap { 
             guard let name = $0["name"] as? String, let id = $0["identifier"] as? String else { return nil }
@@ -384,40 +339,28 @@ class SimulatorManager {
     // MARK: - Build Operations
     
     func buildXcodeProject(projectPath: String, scheme: String, configuration: String) async throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcodebuild")
-        process.arguments = [
-            "-project", projectPath,
-            "-scheme", scheme,
-            "-configuration", configuration,
-            "-sdk", "iphonesimulator"
-        ]
+        let res = try await SafeProcessRunner.runAsync(
+            executablePath: "/usr/bin/xcodebuild",
+            arguments: [
+                "-project", projectPath,
+                "-scheme", scheme,
+                "-configuration", configuration,
+                "-sdk", "iphonesimulator"
+            ],
+            timeout: 300
+        )
+        let outStr = String(data: res.stdout, encoding: .utf8) ?? ""
+        let errStr = String(data: res.stderr, encoding: .utf8) ?? ""
+        let combined = errStr.isEmpty ? outStr : (outStr.isEmpty ? errStr : "\(outStr)\n\(errStr)")
         
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        
-        var output = ""
-        
-        let handle = pipe.fileHandleForReading
-        handle.readabilityHandler = { fileHandle in
-            let data = fileHandle.availableData
-            if data.isEmpty { fileHandle.readabilityHandler = nil; return } // EOF: stop, or the handler spins at 100% CPU
-            if let text = String(data: data, encoding: .utf8) {
-                output += text
-            }
+        if res.timedOut {
+            throw SimulatorError.buildFailed("xcodebuild timed out (300s limit)\n\(combined)")
+        }
+        if res.terminationStatus != 0 {
+            throw SimulatorError.buildFailed(combined)
         }
         
-        try process.run()
-        process.waitUntilExit()
-        
-        handle.readabilityHandler = nil
-        
-        if process.terminationStatus != 0 {
-            throw SimulatorError.buildFailed(output)
-        }
-        
-        return output
+        return combined
     }
 }
 

@@ -4,12 +4,52 @@
 
 use crate::error::{AppError, Result};
 use crate::models::FileInfo;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use walkdir::WalkDir;
 
-/// Rejects path traversal (`..`), null bytes, and sensitive OS/credential locations.
+/// Resolves the deepest existing ancestor via `canonicalize()` and re-appends any non-existent
+/// suffix components, rejecting dangling symlinks so symlink tricks cannot bypass path checks.
+fn resolve_canonical_path_for_check(path: &Path) -> Result<PathBuf> {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+
+    loop {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !current.exists() {
+                    return Err(AppError::BadRequest(format!(
+                        "Dangling symlink is not allowed: {}",
+                        path.display()
+                    )));
+                }
+                if current.exists() {
+                    let mut resolved = current
+                        .canonicalize()
+                        .map_err(|e| AppError::IOError(e.to_string()))?;
+                    for comp in suffix.into_iter().rev() {
+                        resolved.push(comp);
+                    }
+                    return Ok(resolved);
+                }
+            }
+            Err(_) => {}
+        }
+
+        match current.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                if !current.pop() {
+                    return Ok(path.to_path_buf());
+                }
+            }
+            None => return Ok(path.to_path_buf()),
+        }
+    }
+}
+
+/// Rejects path traversal (`..`), null bytes, symlink escapes, and sensitive OS/credential locations.
 fn validate_safe_file_path(path: &str, is_mutation: bool) -> Result<()> {
     if path.trim().is_empty() || path.contains('\0') {
         return Err(AppError::BadRequest("Invalid file path".to_string()));
@@ -23,34 +63,55 @@ fn validate_safe_file_path(path: &str, is_mutation: bool) -> Result<()> {
         }
     }
 
-    let normalized = path.replace('\\', "/");
+    let raw_lower = path.replace('\\', "/").to_lowercase();
+    let canonical = resolve_canonical_path_for_check(path_obj)?;
+    let canonical_lower = canonical
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
+
     let blocked_segments = [
         "/.ssh/",
         "/.aws/",
         "/.gnupg/",
         "/.kube/",
-        "/Library/Keychains/",
+        "/library/keychains/",
         "/etc/shadow",
         "/etc/sudoers",
         "/etc/master.passwd",
+        "/private/etc/shadow",
+        "/private/etc/sudoers",
+        "/private/etc/master.passwd",
     ];
-    for seg in blocked_segments {
-        if normalized.contains(seg) || normalized.ends_with(seg.trim_end_matches('/')) {
-            return Err(AppError::BadRequest(format!(
-                "Access to sensitive path is restricted: {}",
-                path
-            )));
+    for candidate in [&raw_lower, &canonical_lower] {
+        for seg in blocked_segments {
+            if candidate.contains(seg) || candidate.ends_with(seg.trim_end_matches('/')) {
+                return Err(AppError::BadRequest(format!(
+                    "Access to sensitive path is restricted: {}",
+                    path
+                )));
+            }
         }
     }
 
     if is_mutation {
-        let system_roots = ["/System/", "/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/etc/"];
-        for root in system_roots {
-            if normalized.starts_with(root) {
-                return Err(AppError::BadRequest(format!(
-                    "Modifying system directory is restricted: {}",
-                    path
-                )));
+        let system_roots = [
+            "/system/",
+            "/bin/",
+            "/sbin/",
+            "/usr/bin/",
+            "/usr/sbin/",
+            "/etc/",
+            "/private/etc/",
+        ];
+        for candidate in [&raw_lower, &canonical_lower] {
+            for root in system_roots {
+                if candidate.starts_with(root) || candidate == root.trim_end_matches('/') {
+                    return Err(AppError::BadRequest(format!(
+                        "Modifying system directory is restricted: {}",
+                        path
+                    )));
+                }
             }
         }
     }
@@ -341,5 +402,39 @@ mod tests {
         // Delete file
         delete_file(test_path).await.unwrap();
         assert!(!exists(test_path).await);
+    }
+
+    #[test]
+    fn test_validate_safe_file_path_case_insensitive_and_symlinks() {
+        // Case-insensitive macOS APFS bypass attempts must be blocked
+        assert!(validate_safe_file_path("/Users/test/.SSH/id_rsa", false).is_err());
+        assert!(validate_safe_file_path("/Users/test/library/KEYCHAINS/login.keychain-db", false).is_err());
+        assert!(validate_safe_file_path("/ETC/sudoers", false).is_err());
+        assert!(validate_safe_file_path("/system/Library/CoreServices/foo", true).is_err());
+        assert!(validate_safe_file_path("/etc/hosts", true).is_err());
+
+        // Symlink pointing to sensitive path or dangling symlink must be blocked
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!("microcode_fileops_sec_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&base).unwrap();
+
+            let link_to_etc = base.join("etc_link");
+            let _ = std::os::unix::fs::symlink("/etc", &link_to_etc);
+            let target_via_link = link_to_etc.join("hosts");
+            assert!(
+                validate_safe_file_path(target_via_link.to_str().unwrap(), true).is_err(),
+                "Symlink to /etc must be rejected for mutation"
+            );
+
+            let dangling = base.join("dangling_link");
+            let _ = std::os::unix::fs::symlink("/nonexistent_secret_path_xyz", &dangling);
+            assert!(
+                validate_safe_file_path(dangling.to_str().unwrap(), true).is_err(),
+                "Dangling symlink must be rejected"
+            );
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

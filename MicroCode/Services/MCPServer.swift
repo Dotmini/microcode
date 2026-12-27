@@ -1431,8 +1431,8 @@ class MCPServer: ObservableObject {
 
     // MARK: - Bridge authentication
 
-    /// Ports of MicroCode's own local control surfaces; agent tools (web_fetch) must never reach them.
-    nonisolated static let reservedLocalControlPorts: Set<Int> = [18888]
+    /// Ports of MicroCode's own local control surfaces; agent tools (web_fetch / api_studio) must never reach them.
+    nonisolated static let reservedLocalControlPorts: Set<Int> = [3000, 3001, 8470, 8471, 8475, 11434, 11436, 18888, 20128]
 
     /// Per-launch secret required by native (non-browser) callers of the tool-executing routes.
     /// Published to `~/.microcode/run/bridge-token` (0600) for trusted local clients such as mcp-server.py.
@@ -1571,6 +1571,8 @@ class MCPServer: ObservableObject {
             if requestString.uppercased().hasPrefix("OPTIONS ") {
                 let headEnd = requestString.range(of: "\r\n\r\n")?.lowerBound ?? requestString.endIndex
                 let lines = String(requestString[..<headEnd]).components(separatedBy: "\r\n")
+                let reqParts = (lines.first ?? "").components(separatedBy: " ")
+                let optPath = reqParts.count >= 2 ? reqParts[1] : "/"
                 var hdrs: [String: String] = [:]
                 for line in lines.dropFirst() {
                     if let colon = line.firstIndex(of: ":") {
@@ -1578,10 +1580,15 @@ class MCPServer: ObservableObject {
                             String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
                     }
                 }
+                let isSensitiveAuthOrStatus = optPath.hasPrefix("/v1/auth/sync") || optPath.hasPrefix("/v1/status")
+                let originAllowed: Bool = {
+                    guard let origin = hdrs["origin"] else { return true }
+                    return isSensitiveAuthOrStatus ? Self.isDotminiWebOrigin(origin) : Self.isAllowedBridgeOrigin(origin)
+                }()
                 let fastData: Data
                 if !Self.isLoopbackHostHeader(hdrs["host"]) {
                     fastData = ("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\": \"Forbidden host\"}").data(using: .utf8) ?? Data()
-                } else if let origin = hdrs["origin"], !Self.isAllowedBridgeOrigin(origin) {
+                } else if !originAllowed {
                     fastData = ("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"error\": \"Origin not allowed\"}").data(using: .utf8) ?? Data()
                 } else {
                     let acao = hdrs["origin"].map { "Access-Control-Allow-Origin: \($0)\r\nVary: Origin\r\n" } ?? ""
@@ -1605,14 +1612,26 @@ class MCPServer: ObservableObject {
 
     // MARK: - Bridge request policy (loopback bridge hardening)
 
+    /// Strict Dotmini HTTPS web origin check (`https://dotmini.net` and `https://*.dotmini.net`).
+    /// Used for sensitive browser bridge routes (`/v1/auth/sync`, `/v1/status`) so arbitrary local web servers
+    /// on `http://localhost:*` cannot read account/billing status or overwrite the active session.
+    nonisolated static func isDotminiWebOrigin(_ origin: String) -> Bool {
+        guard let comps = URLComponents(string: origin),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(),
+              comps.path.isEmpty || comps.path == "/" else { return false }
+        return scheme == "https" && (host == "dotmini.net" || host.hasSuffix(".dotmini.net"))
+    }
+
     /// Origins a *browser* may call this bridge from: the Dotmini web properties (account sync / "open on Mac") and local dev servers.
     nonisolated static func isAllowedBridgeOrigin(_ origin: String) -> Bool {
+        if isDotminiWebOrigin(origin) { return true }
         guard let comps = URLComponents(string: origin), let scheme = comps.scheme?.lowercased(),
               let host = comps.host?.lowercased(), comps.path.isEmpty || comps.path == "/" else { return false }
         if host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1" {
             return scheme == "http" || scheme == "https"
         }
-        return scheme == "https" && (host == "dotmini.net" || host.hasSuffix(".dotmini.net"))
+        return false
     }
 
     /// Defeats DNS-rebinding: a rebinding page reaches 127.0.0.1 but still carries the attacker's hostname in `Host`.
@@ -1674,6 +1693,12 @@ class MCPServer: ObservableObject {
         // SECURITY GATE 3: the MCP tool surface (write_file / edit_file / run_terminal / execute_code / computer-use ...) is never available to web pages.
         if isBrowserRequest && (path.hasPrefix("/v1/mcp") || path.hasPrefix("/v1/computer-use")) {
             return bridgeJSON(status: "403 Forbidden", body: "{\"error\": \"MCP and Computer Use tools are not available to browser origins\"}", origin: corsOrigin)
+        }
+        // SECURITY GATE 3b [SEC-10]: `/v1/auth/sync` and `/v1/status` are restricted to `https://*.dotmini.net` browser origins only (never `http://localhost:*`).
+        if let origin = browserOrigin,
+           (path.hasPrefix("/v1/auth/sync") || path.hasPrefix("/v1/status")),
+           !Self.isDotminiWebOrigin(origin) {
+            return bridgeJSON(status: "403 Forbidden", body: "{\"error\": \"Origin not allowed for auth/status route\"}", origin: nil)
         }
 
         // SECURITY GATE 4: native callers of tool-executing routes must present the per-launch bridge token.
@@ -1873,8 +1898,26 @@ class MCPServer: ObservableObject {
     // MARK: - Gemini Spark & Dotmini Cloud MCP Helpers
 
     func getGeminiSparkURL() -> String {
-        let token = UserDefaults.standard.string(forKey: "dotmini_cloud_token") ?? "mc_live_\(String(UUID().uuidString.prefix(8).lowercased()))"
-        UserDefaults.standard.set(token, forKey: "dotmini_cloud_token")
+        let secretAccount = "dotmini_cloud_token"
+        var token = KeychainManager.shared.readIntegrationSecret(account: secretAccount) ?? ""
+        if token.isEmpty, let legacy = UserDefaults.standard.string(forKey: "dotmini_cloud_token") {
+            UserDefaults.standard.removeObject(forKey: "dotmini_cloud_token")
+            // Only preserve legacy tokens that already have >= 256 bits (64 hex chars after prefix)
+            if legacy.hasPrefix("mc_live_") && legacy.count >= 72 {
+                token = legacy
+                _ = KeychainManager.shared.saveIntegrationSecret(token, account: secretAccount)
+            }
+        }
+        if token.isEmpty {
+            var bytes = [UInt8](repeating: 0, count: 32)
+            if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+                bytes = (0..<32).map { _ in UInt8.random(in: .min ... .max) }
+            }
+            let hex = bytes.map { String(format: "%02x", $0) }.joined()
+            token = "mc_live_\(hex)"
+            _ = KeychainManager.shared.saveIntegrationSecret(token, account: secretAccount)
+            UserDefaults.standard.removeObject(forKey: "dotmini_cloud_token")
+        }
         return "https://api.dotmini.net/v1/mcp?token=\(token)"
     }
 

@@ -2516,7 +2516,23 @@ public class SubscriptionAuthManager: ObservableObject {
     private var cachedCopilotSessionToken: String?
     private var cachedCopilotSourceToken: String?
     private var copilotTokenExpiresAt: Date?
+    private var copilotPollTask: Task<Void, Never>?
     private let copilotLock = NSLock()
+
+    public func cancelCopilotDeviceFlow() {
+        let existing: Task<Void, Never>? = copilotLock.withLock {
+            let t = copilotPollTask
+            copilotPollTask = nil
+            return t
+        }
+        existing?.cancel()
+    }
+
+    private func clearCopilotPollTask() {
+        copilotLock.withLock {
+            copilotPollTask = nil
+        }
+    }
     
     public func getCopilotSessionToken(githubToken: String) async throws -> String {
         copilotLock.lock()
@@ -2578,7 +2594,12 @@ public class SubscriptionAuthManager: ObservableObject {
         onSuccess: @escaping (SubscriptionAccount) -> Void,
         onError: @escaping (String) -> Void
     ) {
-        Task {
+        cancelCopilotDeviceFlow()
+        let task = Task { [weak self] in
+            guard let self = self else { return }
+            defer {
+                self.clearCopilotPollTask()
+            }
             do {
                 let clientId = "01ab8ac9400c4e429b23" // Official GitHub Copilot Client ID
                 var req = URLRequest(url: URL(string: "https://github.com/login/device/code")!)
@@ -2589,6 +2610,7 @@ public class SubscriptionAuthManager: ObservableObject {
                 req.httpBody = body.data(using: .utf8)
                 
                 let (data, resp) = try await URLSession.shared.data(for: req)
+                guard !Task.isCancelled else { return }
                 guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let deviceCode = json["device_code"] as? String,
@@ -2599,8 +2621,8 @@ public class SubscriptionAuthManager: ObservableObject {
                     return
                 }
                 
-                let interval = (json["interval"] as? Double) ?? 5.0
-                let expiresIn = (json["expires_in"] as? Double) ?? 900.0
+                let interval = max(5.0, (json["interval"] as? Double) ?? 5.0)
+                let expiresIn = max(60.0, (json["expires_in"] as? Double) ?? 900.0)
                 
                 // Copy user code to clipboard automatically
                 await MainActor.run {
@@ -2611,8 +2633,9 @@ public class SubscriptionAuthManager: ObservableObject {
                 
                 // Poll for completion
                 let startTime = Date()
-                while Date().timeIntervalSince(startTime) < expiresIn {
-                    try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                while !Task.isCancelled && Date().timeIntervalSince(startTime) < expiresIn {
+                    try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
                     
                     var pollReq = URLRequest(url: URL(string: "https://github.com/login/oauth/access_token")!)
                     pollReq.httpMethod = "POST"
@@ -2624,12 +2647,13 @@ public class SubscriptionAuthManager: ObservableObject {
                     if let (pollData, pollResp) = try? await URLSession.shared.data(for: pollReq),
                        let pollHttp = pollResp as? HTTPURLResponse, pollHttp.statusCode == 200,
                        let pollJson = try? JSONSerialization.jsonObject(with: pollData) as? [String: Any] {
+                        guard !Task.isCancelled else { return }
                         
                         if let error = pollJson["error"] as? String {
                             if error == "authorization_pending" {
                                 continue
                             } else if error == "slow_down" {
-                                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                                try await Task.sleep(nanoseconds: 5_000_000_000)
                                 continue
                             } else {
                                 await MainActor.run { onError("GitHub authorization error: \(error)") }
@@ -2660,10 +2684,17 @@ public class SubscriptionAuthManager: ObservableObject {
                     }
                 }
                 
+                guard !Task.isCancelled else { return }
                 await MainActor.run { onError("GitHub authorization timed out. Please try again.") }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run { onError(error.localizedDescription) }
             }
+        }
+        copilotLock.withLock {
+            copilotPollTask = task
         }
     }
     

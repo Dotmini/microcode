@@ -604,8 +604,12 @@ class YourCloudKernel: ComputeKernel {
                         let parts = trimmed.split(separator: "=", maxSplits: 1).map(String.init)
                         if parts.count == 2 {
                             let k = parts[0].trimmingCharacters(in: .whitespaces)
+                            guard k.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) != nil else {
+                                continue
+                            }
                             let v = parts[1].trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                            envExports += "export \(k)=\"\(v)\"\n"
+                            let quotedV = "'" + v.replacingOccurrences(of: "'", with: "'\\''") + "'"
+                            envExports += "export \(k)=\(quotedV)\n"
                         }
                     }
                 }

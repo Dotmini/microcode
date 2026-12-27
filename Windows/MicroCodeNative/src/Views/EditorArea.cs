@@ -15,7 +15,7 @@ using MicroCode.UI;
 
 namespace MicroCode.Views
 {
-    public class EditorArea : Grid
+    public class EditorArea : Grid, IDisposable
     {
         readonly AppState _app;
         readonly Border _tabs = new Border(), _body = new Border(), _console = new Border();
@@ -23,6 +23,14 @@ namespace MicroCode.Views
         readonly Dictionary<Guid, bool> _mdRendered = new Dictionary<Guid, bool>();
         DebugArea _debug;
         readonly Dictionary<Guid, InlineEditBar> _inline = new Dictionary<Guid, InlineEditBar>();
+
+        public void Dispose()
+        {
+            _app.Changed -= OnChanged;
+            if (_debug != null) { try { _debug.Dispose(); } catch { } _debug = null; }
+            _editors.Clear();
+            _inline.Clear();
+        }
 
         /// <summary>The window's editor area (Team Collaboration patches remote ot1 operations into its open editors).</summary>
         public static EditorArea Current { get; private set; }
@@ -341,7 +349,7 @@ namespace MicroCode.Views
     }
 
     /// <summary>DebugArea: resizable bottom panel with OUTPUT / TERMINAL / PROBLEMS / ANALYSIS.</summary>
-    public class DebugArea : Grid
+    public class DebugArea : Grid, IDisposable
     {
         readonly AppState _app;
         double _height = Defaults.Num("mc_debug_area_height", 240);
@@ -351,6 +359,8 @@ namespace MicroCode.Views
         TerminalView _terminal;
         ProblemsView _problems;
         AnalysisView _analysis;
+        Action<string> _appChangedHandler;
+        Action _lspChangedHandler;
 
         public DebugArea(AppState app)
         {
@@ -374,7 +384,6 @@ namespace MicroCode.Views
             SetRow(_toolbar, 1); Children.Add(_toolbar);
             var div = V.Line(t.Separator, true); SetRow(div, 2); Children.Add(div);
             SetRow(_stage, 3); Children.Add(_stage);
-            app.Changed += w => { if (w == "consoleOutput" && _output != null) { _output.Text = Out(); _output.ScrollToEnd(); _output.Foreground = OutColor(); } };
             // PROBLEMS follows new build output and LSP diagnostics (published on the language server's reader thread)
             bool problemsQueued = false;
             Action refreshProblems = () =>
@@ -383,11 +392,23 @@ namespace MicroCode.Views
                 problemsQueued = true;
                 Dispatcher.BeginInvoke(new Action(() => { problemsQueued = false; if (IsLoaded) Render(); }), System.Windows.Threading.DispatcherPriority.Background);
             };
-            app.Changed += w => { if (w == "consoleOutput" && _app.SelectedConsoleTab == 2) refreshProblems(); };
-            Action lspChanged = () => Dispatcher.BeginInvoke(refreshProblems);
-            LspManager.DiagnosticsChanged += lspChanged;
-            Unloaded += delegate { LspManager.DiagnosticsChanged -= lspChanged; };
-            Loaded += delegate { LspManager.DiagnosticsChanged -= lspChanged; LspManager.DiagnosticsChanged += lspChanged; };
+            _appChangedHandler = w =>
+            {
+                if (w == "consoleOutput" && _output != null) { _output.Text = Out(); _output.ScrollToEnd(); _output.Foreground = OutColor(); }
+                if (w == "consoleOutput" && _app.SelectedConsoleTab == 2) refreshProblems();
+            };
+            app.Changed += _appChangedHandler;
+            _lspChangedHandler = () => Dispatcher.BeginInvoke(refreshProblems);
+            LspManager.DiagnosticsChanged += _lspChangedHandler;
+            Unloaded += delegate { LspManager.DiagnosticsChanged -= _lspChangedHandler; };
+            Loaded += delegate { LspManager.DiagnosticsChanged -= _lspChangedHandler; LspManager.DiagnosticsChanged += _lspChangedHandler; };
+        }
+
+        public void Dispose()
+        {
+            if (_appChangedHandler != null) _app.Changed -= _appChangedHandler;
+            if (_lspChangedHandler != null) LspManager.DiagnosticsChanged -= _lspChangedHandler;
+            if (_terminal != null) { try { _terminal.Dispose(); } catch { } _terminal = null; }
         }
 
         string Out() { return string.IsNullOrEmpty(_app.ConsoleOutput) ? "No output yet. Run code with Ctrl+R" : _app.ConsoleOutput; }
@@ -459,7 +480,7 @@ namespace MicroCode.Views
     }
 
     /// <summary>Shell session using Win32 ConPTY (fallback to redirected stdio PowerShell) for the TERMINAL tab.</summary>
-    public class TerminalView : Grid
+    public class TerminalView : Grid, IDisposable
     {
         readonly string _cwd;
         TerminalSession _session;
@@ -529,6 +550,7 @@ namespace MicroCode.Views
         public void Clear() { _buf.Clear(); _out.Text = ""; }
         public string Recent() { var s = _buf.ToString(); return s.Length > 4000 ? s.Substring(s.Length - 4000) : s; }
         public void Restart() { try { if (_session != null) _session.Dispose(); } catch { } _session = null; Clear(); Start(); }
+        public void Dispose() { try { if (_session != null) _session.Dispose(); } catch { } _session = null; }
     }
 
     /// <summary>
@@ -665,9 +687,19 @@ namespace MicroCode.Views
             if (string.IsNullOrWhiteSpace(url)) return;
             url = url.Trim();
             string lower = url.ToLowerInvariant();
-            if (lower.StartsWith("http://") || lower.StartsWith("https://") || lower.StartsWith("mailto:"))
+            if (lower.StartsWith("http://") || lower.StartsWith("https://"))
             {
-                try { Process.Start(url); } catch (Exception ex) { Debug.WriteLine("open link: " + ex.Message); }
+                DotminiNet.OpenExternalUrl(url);
+                return;
+            }
+            if (lower.StartsWith("mailto:"))
+            {
+                Uri mu;
+                if (Uri.TryCreate(url, UriKind.Absolute, out mu) && string.Equals(mu.Scheme, "mailto", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { Process.Start(new ProcessStartInfo(mu.AbsoluteUri) { UseShellExecute = true }); }
+                    catch (Exception ex) { Debug.WriteLine("open link: " + ex.Message); }
+                }
                 return;
             }
             if (url.StartsWith("#")) return; // in-page anchors

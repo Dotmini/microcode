@@ -1270,37 +1270,30 @@ struct InteractiveCodePreviewView: View {
         let relPath = String(targetURL.path.dropFirst(rootPrefix.count))
         
         DispatchQueue.global(qos: .utility).async {
-            let process = Process()
-            let pipe = Pipe()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            process.arguments = ["status", "--porcelain", "--", relPath]
-            process.currentDirectoryURL = gitRoot
-            process.standardOutput = pipe
-            process.standardError = Pipe()
-            try? process.run()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else {
+            guard let statusRes = try? SafeProcessRunner.runSync(
+                executablePath: "/usr/bin/git",
+                arguments: ["status", "--porcelain", "--", relPath],
+                currentDirectoryURL: gitRoot,
+                timeout: 10
+            ), !statusRes.timedOut, statusRes.terminationStatus == 0 else {
                 DispatchQueue.main.async {
                     self.hasGitDiff = false
                     self.gitDiffContent = nil
                 }
                 return
             }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let status = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let status = String(data: statusRes.stdout, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             
             if !status.isEmpty {
-                let showProcess = Process()
-                let showPipe = Pipe()
-                showProcess.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-                showProcess.arguments = ["show", "HEAD:\(relPath)"]
-                showProcess.currentDirectoryURL = gitRoot
-                showProcess.standardOutput = showPipe
-                showProcess.standardError = Pipe()
-                try? showProcess.run()
-                showProcess.waitUntilExit()
-                let oldData = showPipe.fileHandleForReading.readDataToEndOfFile()
-                let oldText = (showProcess.terminationStatus == 0) ? (String(data: oldData, encoding: .utf8) ?? "") : ""
+                let showRes = try? SafeProcessRunner.runSync(
+                    executablePath: "/usr/bin/git",
+                    arguments: ["show", "HEAD:\(relPath)"],
+                    currentDirectoryURL: gitRoot,
+                    timeout: 10
+                )
+                let oldText = (showRes?.timedOut == false && showRes?.terminationStatus == 0)
+                    ? (String(data: showRes?.stdout ?? Data(), encoding: .utf8) ?? "")
+                    : ""
                 
                 let attr = try? FileManager.default.attributesOfItem(atPath: targetURL.path)
                 let fileSize = (attr?[.size] as? NSNumber)?.int64Value ?? 0

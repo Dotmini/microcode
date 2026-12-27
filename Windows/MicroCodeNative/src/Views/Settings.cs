@@ -71,9 +71,22 @@ namespace MicroCode.Views
         public static void Run(AppState app, string args)
         {
             if (app.WorkspaceFolder == null) return;
-            app.ConsoleOutput = "$ git " + args + "\n" + GitPanel.Git(app.WorkspaceFolder, args + " 2>&1") + "\n";
+            string ws = app.WorkspaceFolder;
+            app.ConsoleOutput = "$ git " + args + "\nRunning…\n";
             app.ConsoleVisible = true; app.SelectedConsoleTab = 0;
             app.Notify("console"); app.Notify("consoleOutput");
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                string output = StudioProcess.Run("git", args, ws, 15000, null).Combined;
+                var cur = Application.Current;
+                Action apply = () =>
+                {
+                    app.ConsoleOutput = "$ git " + args + "\n" + output + "\n";
+                    app.Notify("consoleOutput");
+                };
+                if (cur != null) cur.Dispatcher.BeginInvoke(apply);
+                else apply();
+            });
         }
 
         public static void Commit(AppState app) { CommitSheet.Show(app); }

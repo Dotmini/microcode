@@ -1301,36 +1301,28 @@ public struct AgentEcosystemConfigView: View {
         testExecutionOutputs[type] = "Executing \(cmd) --version…"
 
         Task.detached(priority: .userInitiated) {
-            let proc = Process()
-            let pipe = Pipe()
-            let errPipe = Pipe()
-
-            if cmd.hasPrefix("/") {
-                proc.executableURL = URL(fileURLWithPath: cmd)
-            } else {
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                proc.arguments = [cmd, "--version"]
-            }
-
-            if proc.arguments == nil || proc.arguments!.isEmpty {
-                proc.arguments = ["--version"]
-            }
-
-            proc.standardOutput = pipe
-            proc.standardError = errPipe
+            let executablePath = cmd.hasPrefix("/") ? cmd : "/usr/bin/env"
+            let arguments = cmd.hasPrefix("/") ? ["--version"] : [cmd, "--version"]
 
             do {
-                try proc.run()
-                proc.waitUntilExit()
-                let outData = pipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                let outStr = String(data: outData, encoding: .utf8) ?? ""
-                let errStr = String(data: errData, encoding: .utf8) ?? ""
-                let res = !outStr.isEmpty ? outStr : errStr
+                let res = try SafeProcessRunner.runSync(
+                    executablePath: executablePath,
+                    arguments: arguments,
+                    timeout: 10
+                )
+                let outStr = String(data: res.stdout, encoding: .utf8) ?? ""
+                let errStr = String(data: res.stderr, encoding: .utf8) ?? ""
+                let message: String
+                if res.timedOut {
+                    message = "Timed out after 10s while running \(cmd) --version."
+                } else {
+                    let combined = !outStr.isEmpty ? outStr : errStr
+                    message = combined.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
 
                 await MainActor.run {
                     self.isTestingExecution[type] = false
-                    self.testExecutionOutputs[type] = res.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.testExecutionOutputs[type] = message.isEmpty ? "Exited with status \(res.terminationStatus)" : message
                 }
             } catch {
                 await MainActor.run {
